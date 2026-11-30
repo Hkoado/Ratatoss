@@ -149,7 +149,17 @@ def read_runs(path):
     return runs
 
 
-def apply_run_evidence(runs, evidence):
+def read_transfer_targets(path):
+    targets_by_run = defaultdict(set)
+    with path.open(encoding="utf-8-sig", newline="") as source:
+        for row in csv.DictReader(source, strict=True):
+            target = row["target_peer"].strip()
+            if target:
+                targets_by_run[row["run_id"].strip()].add(target)
+    return targets_by_run
+
+
+def apply_run_evidence(runs, evidence, transfer_targets):
     """Attach controller-clock receipts and derive makespan for new evidence."""
     if not isinstance(evidence, dict):
         raise ValueError("Run evidence must be a JSON object keyed by run ID")
@@ -185,7 +195,11 @@ def apply_run_evidence(runs, evidence):
             len(set(targets)) != len(targets)
         ):
             raise ValueError(f"Run {run_id!r}: expected_targets must contain distinct target IDs")
-        if not isinstance(receipts, dict) or receipts.keys() - set(targets):
+        target_ids = set(targets)
+        undeclared = transfer_targets.get(run_id, set()) - target_ids
+        if undeclared:
+            raise ValueError(f"Run {run_id!r}: expected_targets omits transfers.csv target_peer: {sorted(undeclared)}")
+        if not isinstance(receipts, dict) or receipts.keys() - target_ids:
             raise ValueError(f"Run {run_id!r}: receipts must be keyed by expected target ID")
 
         fixture = run["conditions"]["fixture_sha256"].lower()
@@ -209,6 +223,8 @@ def apply_run_evidence(runs, evidence):
         makespan = None
         if started is not None and len(receipts) == len(targets):
             makespan = max(receipt["elapsed_ms"] for receipt in target_receipts.values())
+        elif run["status"] == "pass":
+            raise ValueError(f"Run {run_id!r}: pass requires a start time and a verified receipt for every expected target")
         measurements = run["measurements"]
         if measurements["makespan_ms"] is not None and measurements["makespan_ms"] != makespan:
             raise ValueError(f"Run {run_id!r}: CSV makespan does not match the verified destination receipts")
@@ -355,7 +371,7 @@ def summarize_runs(runs_path, transfers_path, configurations, *, run_evidence=No
 
     runs = read_runs(runs_path)
     if run_evidence is not None:
-        apply_run_evidence(runs, run_evidence)
+        apply_run_evidence(runs, run_evidence, read_transfer_targets(transfers_path))
     warmups = [run for run in runs if run["repeat"] == 0]
     measured = [run for run in runs if run["repeat"] != 0]
     by_run, controls = index_configurations(

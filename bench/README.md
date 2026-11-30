@@ -26,7 +26,8 @@ Khi ghi kết quả mới, cung cấp thêm JSON hiện vật theo `run_id` cho 
 ```
 
 - Lấy mốc bắt đầu khi phát lệnh chạy sau consent. Ghi thời điểm Controller nhận receipt đã xác minh SHA-256 toàn tệp của từng đích sau lưu bền. Hai mốc phải dùng cùng đồng hồ monotonic của Controller, theo mili giây nguyên.
-- Khai đủ các đích dự kiến từ đầu. Bỏ đích chưa có receipt hợp lệ khỏi `receipts` và ghi lý do trong `notes` của CSV. Nếu thiếu mốc bắt đầu, dùng `started_monotonic_ms: null`. Nếu thiếu mốc bắt đầu hoặc receipt của bất kỳ đích nào, để trống `makespan_ms` trong CSV. Báo cáo xuất `null` cho makespan và giữ các receipt đã quan sát. Khi đủ mốc, báo cáo tính makespan từ receipt cuối cùng và kiểm tra giá trị CSV nếu đã điền.
+- Khai đủ các đích dự kiến từ đầu. Mọi `target_peer` không trống trong `transfers.csv` phải có trong `expected_targets` của cùng lượt, kể cả các lần truyền thất bại. Giữ cả các đích dự kiến mà chưa có lần truyền.
+- Với `--run-evidence`, lượt `pass` cần mốc bắt đầu và receipt đã xác minh của mọi đích dự kiến. Với lượt lỗi hoặc timeout, bỏ đích chưa có receipt hợp lệ khỏi `receipts`, dùng `started_monotonic_ms: null` nếu thiếu mốc bắt đầu và ghi lý do trong `notes` của CSV. Nếu thiếu mốc bắt đầu hoặc receipt của bất kỳ đích nào, để trống `makespan_ms` trong CSV. Báo cáo xuất `null` cho makespan và giữ các receipt đã quan sát. Khi đủ mốc, báo cáo tính makespan từ receipt cuối cùng và kiểm tra giá trị CSV nếu đã điền.
 - `relay_payload_bytes` là byte payload thực sự gửi qua relay, tính một lần ở đầu gửi cho mỗi lần truyền. `retry_count` là số lần thử lại đã thực hiện. Chỉ dùng `0` khi đã xác minh không có payload relay hoặc retry. Bỏ trường hoặc dùng `null` khi chưa đo và ghi lý do trong `notes`. Không suy ra byte payload relay từ byte trên dây WAN.
 - Ghi một mục hiện vật cho mỗi lượt đo đã thực hiện, kể cả `fail` và `timeout`. Có thể ghi lượt warmup. Giữ `blocked` và `not_run` trong CSV, với lý do và các số đo còn trống.
 
