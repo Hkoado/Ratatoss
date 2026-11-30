@@ -9,7 +9,7 @@
 | `goodput-samples` | `pass` | [goodput-samples.json](goodput-samples.json) và log thô trong `runs/`, `received/` |
 | `bottleneck-groups` | `blocked` | [bottleneck-groups.json](bottleneck-groups.json): chưa có lượt đồng thời chồng đủ lâu, LAN B↔C chưa đo trên hai máy |
 
-**Quyết định của chủ dự án (01/12/2026).** Cổng mở #10 chỉ còn yêu cầu `goodput-samples` ([cấu hình](../../../.github/issue-readiness.json)). `bottleneck-groups` vẫn giữ `blocked` trong báo cáo này và chuyển thành điều kiện nghiệm thu của #10: scheduler nhận năng lực nhóm nghẽn từ số đo hoặc cấu hình đã khóa cho ca thử, như AGENTS.md quy định. Không giá trị năng lực nào được suy ra từ ca đo này. Ca đồng thời `--repeat 30` và LAN B↔C hai máy (#104) là nguồn số đo cho phần đó.
+**Quyết định của chủ dự án (01/12/2026).** Cổng mở #10 chỉ còn yêu cầu `goodput-samples` ([cấu hình](../../../.github/issue-readiness.json)). `bottleneck-groups` vẫn giữ `blocked` trong báo cáo này và chuyển thành điều kiện nghiệm thu của #10: scheduler nhận năng lực nhóm nghẽn từ số đo hoặc cấu hình đã khóa cho ca thử, như AGENTS.md quy định. Không giá trị năng lực nào được suy ra từ ca đo này. Ca đồng thời `--repeat 30` đã hủy, nên số đo cho phần đó cần lấy trong nghiệm thu #10, cùng LAN B↔C hai máy (#104).
 
 ## Profile đã khóa
 
@@ -23,18 +23,20 @@
 
 ## Kết quả
 
-Số liệu sinh bằng [runner/summarize.py](runner/summarize.py) từ log thô. Goodput lấy theo mốc phía A (TX), setup lấy theo phía nhận (RX). Chỉ tính các lượt chạy một mình qua relay, có payload SHA-256 khớp giữa TX và RX.
+Số liệu sinh bằng [runner/summarize.py](runner/summarize.py) từ log thô. Goodput lấy theo mốc phía A (TX), setup lấy theo phía nhận (RX). Chỉ tính các lượt chạy một mình qua relay, TX và RX đều `ok`, có payload SHA-256 khớp giữa hai đầu.
+
+`received/` gồm mọi log RX đã gửi trên #102. Mỗi tệp được đối chiếu với SHA-256 người gửi công bố trước khi lưu. Log của D được gửi theo CRLF và lưu LF theo `.gitattributes`. SHA-256 CRLF của bản 17, 27 và 30 dòng đều khớp giá trị Bảo công bố. A→D giảm từ 12,8 xuống 6,45 Mbit/s khi có đủ log: ba lượt tuần tự đầu ca nhanh hơn các lượt `--repeat` sau đó, và số mới khớp các số đo riêng của D trên #102.
 
 | Tuyến | Mẫu dùng | Setup RX trung vị | Goodput TX trung vị | Khoảng goodput |
 | --- | ---: | ---: | ---: | --- |
-| A→B | 17 | 3.806 ms | 27,3 Mbit/s | 15,8–39,2 Mbit/s |
+| A→B | 46 | 3.800 ms | 30,7 Mbit/s | 15,8–39,9 Mbit/s |
 | A→C | 1 | 9.377 ms | 23,9 Mbit/s | một mẫu |
-| A→D | 3 | 4.480 ms | 12,8 Mbit/s | 8,9–17,1 Mbit/s |
+| A→D | 19 | 4.137 ms | 6,45 Mbit/s | 3,6–17,1 Mbit/s |
 | B→C | 3 | 560 ms | 5,72 Gbit/s | `same-host-docker` |
 | C→B | 3 | 559 ms | 4,18 Gbit/s | `same-host-docker` |
 
 - A→C và B↔C chạy trên cùng Mac với B. Số B↔C không đại diện LAN hai máy, phần đó thuộc #104.
-- **Đường trực tiếp từ A**: 3/3 lượt A→D và 3/3 lượt A→B chạy `--direct-only` đều kết thúc với `DIRECT_PATH_UNAVAILABLE`. B dùng bản `croc-direct` darwin-arm64 tự dựng (SHA-256 `a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747`, chưa ghim). Hai tuyến cùng hỏng, nên trong ca này A không xuyên được NAT. Bản dựng đã chặn đúng việc lùi về relay. Các lượt này không có setup hay goodput. Trong sản phẩm, relay vẫn là đường dự phòng sau khi chính đích xác nhận, theo [ADR 0003](../../../spec/governance/adr/0003-direct-transfer-preference.md#xác-nhận-khi-chuyển-qua-relay).
+- **Đường trực tiếp từ A**: 3/3 lượt A→D và 3/3 lượt A→B chạy `--direct-only` đều kết thúc với `DIRECT_PATH_UNAVAILABLE`. B dùng bản `croc-direct` darwin-arm64 tự dựng (SHA-256 `a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747`, chưa ghim). Hai tuyến cùng hỏng, nên trong ca này A không xuyên được NAT. Bản dựng đã chặn đúng việc lùi về relay. Các lượt này không có setup hay goodput. Log RX phía B ([A-B-receive-direct.jsonl](received/A-B-receive-direct.jsonl)) ghi 6 batch, đều `failed` và không có payload: batch 1 báo `DIRECT_PATH_UNAVAILABLE`, batch 2–6 chạy sau khi sender A đã dừng. Trong sản phẩm, relay vẫn là đường dự phòng sau khi chính đích xác nhận, theo [ADR 0003](../../../spec/governance/adr/0003-direct-transfer-preference.md#xác-nhận-khi-chuyển-qua-relay).
 - Lượt ghi `failed` hoặc thiếu log RX vẫn nằm trong log thô và trong `rows` của từng tuyến, không được tính vào trung vị.
 
 ## Lượt loại bỏ
@@ -48,7 +50,7 @@ Croc 11.6.5 chọn phòng relay theo bốn ký tự đầu của mã. Trước c
 - **Máy nhận dùng chung B/C**: chưa chạy A→B và A→C đồng thời.
 - **Slot**: mới có cấu hình 1 RX/1 TX, chưa có số đo.
 
-Ca tiếp theo đề xuất: A→B và A→D cùng chạy `--repeat 30` (mỗi tuyến 3–6 phút) để hai tuyến chắc chắn chồng nhau mà không phải canh giờ. Ưu tiên đường trực tiếp khi lập được. Nếu không, ghi rõ `path=relay`.
+Ca đồng thời `--repeat 30` (nhãn `concurrent-AB-direct-AD-relay`) đã hủy giữa chừng ngày 01/12/2026. Hồ sơ chỉ lưu phần A→B `--direct-only` của ca này, và không batch nào có payload nhận. Báo cáo này chốt từ dữ liệu đã có, không chạy thêm ca nào. Số đo cho các mục trên thuộc phần nghiệm thu của #10.
 
 ## Chạy lại
 

@@ -92,9 +92,12 @@ def main() -> None:
                 "transport": record.get("transport", "relay"),
             })
         usable = [row for row in rows if row["use"] in ("sequential", "solo-within-repeat")
-                  and row["transport"] == "relay" and row["tx_status"] == "ok" and row["payload_match"]]
-        rx_side = {r["platform"]: (r["croc_version"], r["croc_sha256"]) for r in rx_records
-                   if r.get("route") == route}
+                  and row["transport"] == "relay" and row["tx_status"] == "ok" and row["payload_match"]
+                  and row["rx_status"] == "ok"]
+        # One entry per distinct Croc build: B and D also ran croc-direct, which
+        # must not overwrite their upstream 11.6.5 pin.
+        rx_side = sorted({(r["platform"], r["croc_version"], r["croc_sha256"]) for r in rx_records
+                          if r.get("route") == route})
         routes[route] = {
             "transport": sorted({row["transport"] for row in rows}),
             "relay": "Croc default public relay, --no-local, --no-compress",
@@ -104,7 +107,7 @@ def main() -> None:
                 "tx": {"platform": records[0]["platform"], "version": records[0]["croc_version"],
                        "sha256": records[0]["croc_sha256"]},
                 "rx": [{"platform": platform, "version": version, "sha256": digest}
-                       for platform, (version, digest) in sorted(rx_side.items())],
+                       for platform, version, digest in rx_side],
             },
             "first_started_at": min(row["started_at"] for row in rows),
             "last_started_at": max(row["started_at"] for row in rows),
@@ -218,8 +221,8 @@ def main() -> None:
                 "status": "blocked",
                 "reason": ("No concurrent A->B + A->D run overlapped long enough to measure the shared A "
                            "uplink: about 2.8 s across two batch pairs after the relay-room fix. LAN B<->C "
-                           "has no two-machine measurement (#104). Needs a concurrent --repeat 30 session, "
-                           "preferably on the direct path."),
+                           "has no two-machine measurement (#104). The concurrent --repeat 30 session was "
+                           "cancelled; these measurements move to the acceptance criteria of #10."),
                 "evidence": {"bottleneck-groups.json": lf_sha256(ROOT / "bottleneck-groups.json")},
             },
         }

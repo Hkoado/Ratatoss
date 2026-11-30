@@ -27,9 +27,9 @@
         }
       ],
       "solo_tx_goodput_bps_median": {
-        "A-B": 27268854,
+        "A-B": 30695789.5,
         "A-C": 23853895,
-        "A-D": 12817945
+        "A-D": 6447713
       },
       "capacity_bps": null,
       "note": "All A-side samples went through the public Croc relay, so a shared limit seen in concurrent runs may sit at the relay rather than at A's uplink."

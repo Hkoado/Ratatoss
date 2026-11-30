@@ -3,12 +3,15 @@
     "goodput-samples": {
       "status": "pass",
       "evidence": {
-        "goodput-samples.json": "83dac70758ef2fc0098c9ef6b6688cb7b1daac187a0e2c6837be51124fe184e6",
+        "goodput-samples.json": "c9ab0731c6e330da9aabf45f80f6784a71e6dd81df219a41681d0dd9157347c1",
+        "received/A-B-receive-direct.jsonl": "66bb3716200eb2bc42d6952f5fe31afa4be06c383ec54de37695f6a10b10d70c",
         "received/A-B-receive-r2.jsonl": "f6846a40c4fa12e7674c0452962bc8b23d06fd4081b12c0b73784723d2fa1b1c",
+        "received/A-B-receive-repeat-2.jsonl": "9b402a568db1ad147565cb3db4b7b58ee82d2e3ad2cd99d4931ac209630960df",
+        "received/A-B-receive-repeat-3.jsonl": "26c4162749f266bb8bcce871bffb9ff59722ce687267d62937942623b426052d",
         "received/A-B-receive-repeat.jsonl": "1637fdfdb870b21a09bd97b5e96cce1365bec299e7787579d1cfab2bdb24bbd0",
-        "received/A-B-receive.jsonl": "00d0dedc8c708cf2746e4d28074545082441e33d3b1c4857671d114b2c9d8976",
+        "received/A-B-receive.jsonl": "5650924654f75d247809d4695e4d67d6504bd41b6b90356d3e1627c7b0023756",
         "received/A-C-receive.jsonl": "bbbcca96f2148c74924e834951193b6bdd4e23f4591af0181f63ab1e80baaef3",
-        "received/A-D-receive.jsonl": "71d539a0502e52eb8f02bd30fab496c43f91138c8f6ce3aeb99c6a532a17d5e0",
+        "received/A-D-receive.jsonl": "712e45faeab3528834e915f4c094ad229919cba07cf7b48804923c7b23d6fc58",
         "received/docker-bc-profile.json": "e0ce7d7417d6666aafb5a64d7a7eff3361e007f64af73ec1436eeabe023e33f3",
         "received/docker-bc-samples.jsonl": "3b9c71e43fddae5b16ec5894e732e2e8c4fa7bb0b9831b31a93b0c0884d2f81f",
         "runs/A-B-send.jsonl": "b441146db86afa4ed72c8e3e34712b5ac8cb3aa114e8eb6a81cd4e7079d6c11e",
@@ -19,9 +22,9 @@
     },
     "bottleneck-groups": {
       "status": "blocked",
-      "reason": "No concurrent A->B + A->D run overlapped long enough to measure the shared A uplink: about 2.8 s across two batch pairs after the relay-room fix. LAN B<->C has no two-machine measurement (#104). Needs a concurrent --repeat 30 session, preferably on the direct path.",
+      "reason": "No concurrent A->B + A->D run overlapped long enough to measure the shared A uplink: about 2.8 s across two batch pairs after the relay-room fix. LAN B<->C has no two-machine measurement (#104). The concurrent --repeat 30 session was cancelled; these measurements move to the acceptance criteria of #10.",
       "evidence": {
-        "bottleneck-groups.json": "f56ad98f9a62a48bc01d2e732b371b43847847d89db4c8448677c3ba9f972ad0"
+        "bottleneck-groups.json": "8a00906a95003d8cb6c3ac71eff449713fee41674e3e88b7218c15ab4ad99b0f"
       }
     }
   }
