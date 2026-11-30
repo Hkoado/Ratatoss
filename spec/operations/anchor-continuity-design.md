@@ -48,9 +48,9 @@ Chỉ xét thành viên online, có danh sách thành viên của job (ADR 0004)
 - Anchor `ACTIVE` thấy advertise có cặp cao hơn thì xuống `DEPUTY`, ngừng cấp lease và hủy lease chưa chạy. Lease đang chạy của nó được bên thắng coi là lease cũ theo quy tắc lease thay thế dưới đây.
 - Lease cũ chạy tới hết `lease_remaining_ms`; không gia hạn, không mở phiên mới.
 - Giữ bất biến một lần giao còn hiệu lực cho mỗi `(job, đích, batch)` ([Lưu trữ và phục hồi](../../docs/storage-and-recovery.md#sqlite-và-thứ-tự-commit)). Anchor mới chỉ cấp lease thay thế khi:
-  - cả đầu gửi và đầu nhận của lease cũ đã báo dừng qua reconcile (`fail`, hủy, hoặc không còn trong lease đang chạy), hoặc
+  - cả đầu gửi và đầu nhận của lần giao cũ đã reconcile theo cặp `(anchor_epoch, rank_key)` mới và không báo lần giao nào còn chạy cho batch đó. Thành viên thấy cặp cao hơn thì dừng mọi lần giao của anchor thấp hơn, xóa mã Croc chưa dùng và bỏ staging trước khi reconcile; hoặc
   - lease cũ hết hạn: hạn = lúc anchor mới nhận báo cáo + `lease_remaining_ms`, tính bằng đồng hồ đơn điệu của anchor mới. Không có báo cáo nào về lease cũ thì chờ `PREPARE_LEASE_MS` cộng `lease_ms` dài nhất của profile, tính từ lúc `ACTIVE`, để phủ cả lần giao còn `OFFERED`.
-- Lần giao `OFFERED` của anchor cũ: đích chỉ gọi `ready` cho assignment mang cặp `(anchor_epoch, rank_key)` cao nhất đã thấy và bỏ assignment của anchor thấp hơn. Anchor thấy cặp cao hơn thì từ chối `ready` và mọi chuyển trạng thái lease, kể cả khi scheduler của nó bị stall nhưng API còn chạy. Đích đã reconcile với anchor mới mà không báo lần giao `RUNNING` cho batch đó thì batch được cấp lại ngay.
+- Lần giao `OFFERED` của anchor cũ: đích chỉ gọi `ready` cho assignment mang cặp `(anchor_epoch, rank_key)` cao nhất đã thấy và bỏ assignment của anchor thấp hơn. Anchor thấy cặp cao hơn thì từ chối `ready` và mọi chuyển trạng thái lease, kể cả khi scheduler của nó bị stall nhưng API còn chạy. Báo cáo của riêng đích không đủ: `ready` có thể đã commit ở anchor cũ, đầu gửi đã nhận mã, còn response tới đích bị mất. Mọi nhánh cấp lại đều dùng cùng điều kiện ở trên.
 - Ngoại lệ duy nhất là phân vùng mạng (§8), cần duyệt.
 - ACK muộn giữ quy tắc hiện hành ([giao thức](../../docs/control-protocol.md#thử-lại-và-lỗi-api)); batch chỉ vào inventory khi hash khớp.
 
@@ -74,7 +74,7 @@ Chuyển mốc qua bàn giao và khởi động lại:
 
 - Anchor phát `offline_elapsed_ms` của từng thành viên vắng trong mỗi advertise. Mọi thành viên giữ bản sao mới nhất kèm mốc nhận theo đồng hồ đơn điệu của mình.
 - Anchor mới: `offline_elapsed = giá trị trong advertise gần nhất + thời gian đã trôi từ lúc nhận`. Qua nhiều lần bàn giao, mỗi anchor tiếp tục phát giá trị đã cộng dồn.
-- Node lưu bản sao vào DB cùng giờ hệ thống lúc lưu. Sau khởi động lại, cộng thêm khoảng giờ hệ thống đã trôi; khoảng âm tính là 0.
+- Node lưu bản sao vào DB. Sau khởi động lại không cộng khoảng giờ hệ thống đã trôi, vì đồng hồ có thể nhảy và không xác minh được. Ưu tiên bản sao còn đếm liên tục của thành viên online trong advertise kế tiếp; không có thì dùng giá trị đã lưu, không cộng khoảng máy tắt.
 - Thiếu mọi bằng chứng: `offline_elapsed = OFFLINE_AFTER_S` tại lúc `ACTIVE`. Hạn có thể dài hơn chính sách, không bao giờ ngắn hơn; ghi lý do vào log và telemetry.
 
 Quay lại trước hạn thì xóa mốc offline và giao tiếp phần thiếu. Khi mọi máy cùng offline, không có anchor để tính hạn; job dừng, người dùng có thể hủy, hạn tính lại khi có anchor `ACTIVE`.
@@ -106,7 +106,7 @@ Theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#thiết-k�
 ## 10. Hợp đồng đề xuất
 
 - API: `POST /v1/anchor/advertise` (mang `offline_elapsed_ms` của thành viên vắng), `POST /v1/anchor/claim`, `GET /v1/jobs/{job_id}/anchor`; thêm `anchor_epoch` vào assignment và reconcile; reconcile mang `running_leases` kèm `lease_remaining_ms`, consent và `relay_confirmations`; mã lỗi `STALE_EPOCH`, `NOT_ANCHOR`; lý do kết thúc offer `PEER_TIMEOUT`, `SOURCE_TIMEOUT`.
-- Controller DB: `jobs.anchor_epoch`, `jobs.designated_anchor_id`, `anchor_claims(job_id, epoch, device_id, boot_id, rank_key, claimed_at_ms, evidence_sha256)`, bản sao `offline_elapsed_ms` theo thành viên kèm giờ lưu, mốc `offline_since_ms` theo thành viên của job.
+- Controller DB: `jobs.anchor_epoch`, `jobs.designated_anchor_id`, `anchor_claims(job_id, epoch, device_id, boot_id, rank_key, claimed_at_ms, evidence_sha256)`, bản sao `offline_elapsed_ms` theo thành viên, mốc `offline_since_ms` theo thành viên của job.
 - Node DB: `local_jobs.anchor_role`, `anchor_epoch_seen`, `anchor_claim_intent`.
 - Cấu hình: `RATATOSS_CLAIM_GRACE_S`, `RATATOSS_ANCHOR_COOLDOWN_S`, `RATATOSS_ANCHOR_STALL_S`, `RATATOSS_PEER_RETURN_TIMEOUT_S`.
 - Tăng phiên bản schema và có đường nâng cấp, theo cách đã làm với `relay_consents` ([DB README](../db/README.md#controller)).
