@@ -17,7 +17,8 @@ from uuid import uuid4
 
 from ratatoss._croc_process import WindowsChild
 from ratatoss.transport import (
-    COMMON_FLAGS, CROC_VERSION, WINDOWS_X64_SHA256, Batch, CrocAdapter, CrocError,
+    COMMON_FLAGS, CROC_VERSION, DIRECT_ONLY_VERSION, DIRECT_ONLY_WINDOWS_X64_SHA256,
+    WINDOWS_X64_SHA256, Batch, CrocAdapter, CrocError,
     RelayProfile, child_environment, sha256_file,
 )
 
@@ -126,7 +127,7 @@ async def run_case(label, adapter, fixture, destination, cases, rooms, *, first=
     return case, batch
 
 
-def check_success(case, destination, first, *, tailcat=False):
+def check_success(case, destination, first, *, tailcat=False, direct_only=False):
     roles = case["roles"]
     for outcome in roles.values():
         require(outcome["status"] == "ok" and outcome["process"]["exit_code"] == 0, "LAB_CHILD_FAILED")
@@ -147,11 +148,14 @@ def check_success(case, destination, first, *, tailcat=False):
                 "LAB_TAILCAT_SUMMARY_MISSING")
         require(tx["sent"] == rx["received"] and tx["sent"] >= FIXTURE_SIZE,
                 "LAB_TAILCAT_BYTES_MISMATCH")
+        if direct_only:
+            require(all(side.get("direct_only") is True and side.get("derp_data_bytes") == 0
+                        for side in (tx, rx)), "LAB_DIRECT_ONLY_EVIDENCE_MISSING")
     case["status"] = "pass"
 
 
 async def simulate(executable, fixture, area, report, *, tailcat=False, start_first="rx",
-                   rendezvous=None):
+                   rendezvous=None, direct_only=False):
     require(fixture.stat().st_size == FIXTURE_SIZE, "LAB_FIXTURE_SIZE_MISMATCH")
     require(sha256_file(fixture) == FIXTURE_SHA256, "LAB_FIXTURE_HASH_MISMATCH")
     password = None if rendezvous else secrets.token_hex(24)
@@ -159,13 +163,15 @@ async def simulate(executable, fixture, area, report, *, tailcat=False, start_fi
     profile = RelayProfile(
         rendezvous or f"{HOST}:{PORTS[0]}", password, 100_000_000, setup_ms, 200, 200,
         transport="derp" if tailcat else "relay", no_compress=tailcat,
+        direct_only=direct_only,
     )
     report["profile"] = {
         "name": "lab-windows-public-rendezvous" if rendezvous else "lab-windows-loopback",
         "endpoint": profile.endpoint,
         "min_goodput_bps": profile.min_goodput_bps, "setup_ms": profile.setup_ms,
         "verify_commit_ms": profile.verify_commit_ms, "margin_ms": profile.margin_ms,
-        "route": "unknown", "transport": profile.transport, "start_gap_s": START_GAP_S,
+        "route": "unknown", "transport": profile.transport, "direct_only": direct_only,
+        "start_gap_s": START_GAP_S,
     }
     if not rendezvous:
         report["profile"]["ports"] = PORTS
@@ -175,7 +181,7 @@ async def simulate(executable, fixture, area, report, *, tailcat=False, start_fi
     adapter_root.mkdir()
     adapter = CrocAdapter(executable, adapter_root, profile, observe_payload=tailcat)
     report["croc"] = {
-        "version": CROC_VERSION, "sha256": sha256_file(executable),
+        "version": DIRECT_ONLY_VERSION if direct_only else CROC_VERSION, "sha256": sha256_file(executable),
         "probes_passed": ["--version", "--help", "send --help", "relay --help"],
     }
     clipboard = ctypes.windll.user32.GetClipboardSequenceNumber
@@ -200,7 +206,7 @@ async def simulate(executable, fixture, area, report, *, tailcat=False, start_fi
                 f"{first}-first", adapter, fixture, dest, cases, rooms, first=first,
                 timeout=TAILCAT_TIMEOUT_S if tailcat else TIMEOUT_S,
             )
-            check_success(case, dest, first, tailcat=tailcat)
+            check_success(case, dest, first, tailcat=tailcat, direct_only=direct_only)
         if tailcat:
             return
 
@@ -257,9 +263,12 @@ def main():
     parser.add_argument("--tailcat", action="store_true", help="run a pinned 32 MiB transfer through Tailcat")
     parser.add_argument("--start-first", choices=("rx", "tx"), help="first peer for the Tailcat smoke (default rx)")
     parser.add_argument("--rendezvous", help="approved Tailcat host:port using Croc's public relay password")
+    parser.add_argument("--direct-only", action="store_true", help="require the patched Windows Croc direct-only build")
     args = parser.parse_args()
     if (args.start_first or args.rendezvous) and not args.tailcat:
         parser.error("--start-first and --rendezvous require --tailcat")
+    if args.direct_only and not (args.tailcat and args.rendezvous):
+        parser.error("--direct-only requires --tailcat and --rendezvous")
     if os.name != "nt":
         parser.error("This profile requires Windows")
     report = {
@@ -268,7 +277,7 @@ def main():
         "commit": subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip(),
         "tree_clean": not subprocess.check_output(["git", "status", "--porcelain"], text=True).strip(),
         "fixture": {"bytes": FIXTURE_SIZE, "expected_sha256": FIXTURE_SHA256},
-        "expected_croc_sha256": WINDOWS_X64_SHA256,
+        "expected_croc_sha256": DIRECT_ONLY_WINDOWS_X64_SHA256 if args.direct_only else WINDOWS_X64_SHA256,
         "cases": [],
     }
     with args.report.open("x", encoding="utf-8") as output:
@@ -277,7 +286,7 @@ def main():
                 asyncio.run(simulate(
                     args.croc, args.fixture, Path(temp), report,
                     tailcat=args.tailcat, start_first=args.start_first or "rx",
-                    rendezvous=args.rendezvous,
+                    rendezvous=args.rendezvous, direct_only=args.direct_only,
                 ))
             report["status"] = "pass"
         except CrocError as exc:
