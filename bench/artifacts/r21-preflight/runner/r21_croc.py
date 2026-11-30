@@ -8,6 +8,10 @@ once on the console for the operator to hand over out of band.
     python r21_croc.py send    --croc PATH --route A-D --size 8000000 --mode relay
     python r21_croc.py receive --croc PATH --route A-D --mode relay
 
+With ``--repeat N`` on both ends, the route runs N batches back to back from
+one shared code; batch k uses ``<code>-k``. Concurrent routes then stay busy
+long enough to overlap without hand timing.
+
 Each run appends one JSON line to ``runs/<route>-<role>.jsonl`` with the Croc
 version and SHA-256, mode, batch size, timestamps, setup_ms, transfer_ms,
 goodput_bps and status. Croc output is reduced to fixed messages; raw lines,
@@ -122,9 +126,29 @@ def main() -> int:
     parser.add_argument("--size", type=int, default=8_000_000, help="batch bytes (send only)")
     parser.add_argument("--label", default="", help="free text, e.g. concurrent-with-A-B")
     parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--repeat", type=int, default=1,
+                        help="back-to-back batches; batch k uses code '<code>-k' (k from 1)")
     args = parser.parse_args()
+    if args.repeat < 1:
+        parser.error("--repeat must be at least 1")
 
     croc = args.croc.resolve()
+    version, croc_hash = croc_version(croc), sha256(croc)
+    if args.role == "send":
+        base = os.environ.get("CROC_SECRET") or f"r21-{secrets.token_hex(12)}"
+        print(f"\nCroc code (share out of band, do not paste in GitHub): {base}\n", flush=True)
+    else:
+        base = os.environ.get("CROC_SECRET") or input("Croc code from sender: ").strip()
+    failed = 0
+    for index in range(1, args.repeat + 1):
+        code = base if args.repeat == 1 else f"{base}-{index}"
+        record = run_batch(args, croc, version, croc_hash, code, index)
+        failed += record["status"] != "ok"
+    return 1 if failed else 0
+
+
+def run_batch(args: argparse.Namespace, croc: Path, version: str, croc_hash: str,
+              code: str, index: int) -> dict:
     record = {
         "issue": 102,
         "route": args.route,
@@ -133,15 +157,17 @@ def main() -> int:
         "relay": "default" if args.relay is None else "custom",
         "label": args.label,
         "platform": sys.platform,
-        "croc_version": croc_version(croc),
-        "croc_sha256": sha256(croc),
-        "started_at": now(),
+        "croc_version": version,
+        "croc_sha256": croc_hash,
     }
+    if args.repeat > 1:
+        record["repeat_index"] = index
+        record["repeat_total"] = args.repeat
     extra = FLAGS + (["--relay", args.relay] if args.relay else [])
     workdir = Path(tempfile.mkdtemp(prefix="r21-"))
     try:
         if args.role == "send":
-            code = os.environ.get("CROC_SECRET") or f"r21-{secrets.token_hex(12)}"
+            record["started_at"] = now()
             payload = workdir / "batch.bin"
             with payload.open("wb") as handle:
                 remaining = args.size
@@ -151,12 +177,22 @@ def main() -> int:
                     remaining -= step
             record["size"] = args.size
             record["payload_sha256"] = sha256(payload)
-            print(f"\nCroc code (share out of band, do not paste in GitHub): {code}\n", flush=True)
             send_args = extra + ["send"] + (["--no-local"] if args.mode == "relay" else []) + [payload.name]
             result = run_croc(croc, send_args, code, workdir, args.timeout)
         else:
-            code = os.environ.get("CROC_SECRET") or input("Croc code from sender: ").strip()
-            result = run_croc(croc, extra, code, workdir, args.timeout)
+            # In repeat mode the sender opens batch k only after batch k-1
+            # ends, so give it a moment and retry while no payload has moved.
+            attempts = 0
+            while True:
+                attempts += 1
+                if index > 1:
+                    time.sleep(1.5)
+                record["started_at"] = now()
+                result = run_croc(croc, extra, code, workdir, args.timeout)
+                if result["exit_code"] == 0 or result["last_percent"] > 0 or attempts >= 5 or index == 1:
+                    break
+            if args.repeat > 1:
+                record["attempts"] = attempts
             received = [path for path in workdir.iterdir() if path.is_file()]
             if received:
                 record["size"] = received[0].stat().st_size
@@ -175,8 +211,8 @@ def main() -> int:
     out = out_dir / f"{args.route}-{args.role}.jsonl"
     with out.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(record, sort_keys=True) + "\n")
-    print(json.dumps(record, indent=2, sort_keys=True))
-    return 0 if record["status"] == "ok" else 1
+    print(json.dumps(record, indent=2, sort_keys=True), flush=True)
+    return record
 
 
 if __name__ == "__main__":
