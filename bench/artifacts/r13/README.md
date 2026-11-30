@@ -13,3 +13,5 @@ Controller dùng HTTPS loopback, các Node A/B/C dùng API HTTP loopback, mỗi 
 | [Smoke với Node B đóng gói](windows-loopback-packaged-b.json) | Launcher khởi động B từ bản `onedir`. B dùng Croc đi kèm để nhận và chuyển tiếp batch 0. Controller ghi đủ 4 ACK, SHA-256 đích B/C khớp và phiên tab mới vẫn thấy kết quả. |
 
 [Manifest bộ cài Windows](windows-installer-manifest.json) ghi phiên bản đầu vào build, SHA-256 và trạng thái chữ ký. Bản build dùng commit `dfd96e2`. Đã đối chiếu SHA-256 file bộ cài với manifest. Trên cùng commit, `python -m unittest discover -s tests -v` đạt 303 ca. Các ca cài trên máy sạch, LAN/WAN nhiều máy và xác nhận relay trong sản phẩm theo [ADR 0003](../../../spec/governance/adr/0003-direct-transfer-preference.md) còn chờ.
+
+Các lượt Croc thật ở trên ghi nhận hành vi của commit trước khi khóa relay trong ứng dụng. Sau khi thêm khóa, controller vẫn nhận quyết định của đích và Agent vẫn xử lý offer. Ca tích hợp hiện hành dùng adapter mô phỏng. Các phép kiểm bổ sung qua API ở [`test_node_agent.py`](../../../tests/test_node_agent.py) kiểm tra controller từ chối cấp mã từ lease cũ và Node từ chối mở adapter khi controller cũ cấp việc.

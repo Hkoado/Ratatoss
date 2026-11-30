@@ -117,11 +117,14 @@ class NodeAgent:
         piece_size: int = DEFAULT_PIECE_SIZE, batch_size: int = DEFAULT_BATCH_SIZE,
         heartbeat_s: float = 5.0, poll_s: float = 1.0, status_s: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
+        enable_synthetic_links: bool = False,
     ):
         self.store = store
         self._anonymous = client
         self.adapters = adapters
-        self.budgets = dict(budgets)
+        # Configured Croc links can relay file data. Keep them unavailable until
+        # the Node can check the destination's authorization under ADR 0003.
+        self.budgets = dict(budgets) if enable_synthetic_links else {}
         self.rx_slots = rx_slots
         self.tx_slots = tx_slots
         self.download_dir = download_dir

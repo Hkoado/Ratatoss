@@ -12,7 +12,7 @@ from starlette.concurrency import run_in_threadpool
 
 from . import connections, idempotency, leases
 from .api import respond
-from .common import IDEMPOTENCY_CONFLICT, Reply, decode_body, error, payload_sha256
+from .common import IDEMPOTENCY_CONFLICT, Reply, decode_body, error, payload_sha256, utc
 from .registry import SQLITE_MAX_INTEGER, Registry, RegistryError, is_uuid4, validate_job
 from .runtime import ControllerRuntime
 
@@ -235,15 +235,22 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
 
     @router.get("/devices/me/assignments")
     async def list_assignments(request: Request):
-        return await run(request, lambda r, d, _, _replay: leases.list_assignments(r, d, runtime.codes),
-                         refresh=True)
+        def apply(registry, device_id, _body, _replay):
+            if not runtime.dispatch_profiles:
+                return {"server_time": utc(registry.now_ms), "assignments": []}
+            return leases.list_assignments(registry, device_id, runtime.codes)
+        return await run(request, apply, refresh=True)
 
     @router.post("/assignments/{assignment_id}/ready")
     async def ready(assignment_id: str, request: Request):
+        def apply(registry, device_id, _body, replay):
+            profiles = runtime.dispatch_profiles
+            if not profiles:
+                raise RegistryError(409)
+            return leases.ready(registry, device_id, assignment_id, runtime.codes, profiles, replay=replay)
+
         return await run(
-            request, lambda r, d, _, replay: leases.ready(
-                r, d, assignment_id, runtime.codes, runtime.config.lease_profiles, replay=replay,
-            ),
+            request, apply,
             resource_id=assignment_id, durable=True, recheck_on_replay=True, resource="assignment",
         )
 

@@ -31,7 +31,7 @@ from ratatoss.controller import issue_enrollment_code
 from ratatoss.controller.config import ControllerConfig
 from ratatoss.controller.leases import LeaseProfile
 from ratatoss.controller.runtime import ControllerRuntime, wall_clock_ms
-from ratatoss.controller.schedule import FixedSchedule
+from ratatoss.controller.schedule import FixedSchedule, issue_assignments
 from ratatoss.controller.service import create_service
 from ratatoss.controller_client import ControllerClient, ControllerError
 from ratatoss.database import open_database
@@ -114,6 +114,8 @@ class _FakeAdapter:
 class Lab(unittest.TestCase):
     """Controller service on loopback with a mutable topology."""
 
+    enable_synthetic_dispatch = True
+
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.db_path = self.root / "controller.sqlite3"
@@ -121,7 +123,8 @@ class Lab(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
         self.routes = {}
-        self.runtime = ControllerRuntime(self.db_path, self.config())
+        self.runtime = ControllerRuntime(self.db_path, self.config(),
+                                         enable_synthetic_links=self.enable_synthetic_dispatch)
         app = create_service(self.runtime, pair_code_key=pairing_tests.CODE_KEY, tick_seconds=0.05)
         self.controller = pairing_tests.ControllerServer(self.db_path, wall_clock_ms, app=app)
         self.addCleanup(self.controller.close)
@@ -147,6 +150,7 @@ class Lab(unittest.TestCase):
             budgets={LINK: BUDGET}, rx_slots=1, tx_slots=1, download_dir=downloads,
             max_source_bytes=1 << 20, heartbeat_s=0.2, poll_s=0.05, status_s=0.2,
             piece_size=PIECE, batch_size=BATCH,
+            enable_synthetic_links=True,
         )
         defaults.update(options)
         return NodeAgent(store, self.client(), **defaults)
@@ -214,6 +218,27 @@ class AgentFlowTests(Lab):
                 "SELECT 1 FROM audit WHERE result_code = 'NO_SLOT'") is not None)
             self.assertEqual(self.croc.spawns["b", "RX"], 0)
             self.assertIsNone(b.store.local_job(job_id))
+
+        asyncio.run(scenario())
+
+    def test_node_blocks_relay_from_legacy_controller_after_offer_acceptance(self):
+        def unexpected_adapter(_link):
+            self.fail("An unapproved relay must not initialize the adapter")
+
+        async def scenario():
+            a, b = await self.enrolled("a", "b", b={
+                "enable_synthetic_links": False, "adapters": unexpected_adapter,
+            })
+            self.connect(a, b)
+            self.routes[a.credentials.device_id, b.credentials.device_id] = LINK
+            await a.create_job(self.source_file(BATCH), [b.credentials.device_id])
+            await drive([a, b], lambda: any(o["state"] == "PENDING" for o in b.offers))
+            await b.decide_offer(b.offers[0]["offer_id"], "ACCEPT", False)
+            await drive([a, b], lambda: self.row(
+                "SELECT 1 FROM audit WHERE result_code = 'NO_SLOT'") is not None)
+            self.assertEqual(self.row("SELECT state FROM offers")[0], "ACCEPTED")
+            self.assertEqual(self.croc.spawns["b", "RX"], 0)
+            self.assertEqual(self.croc.spawns["a", "TX"], 0)
 
         asyncio.run(scenario())
 
@@ -389,6 +414,39 @@ class AgentFlowTests(Lab):
             self.runtime.startup()  # Clears boot IDs as a controller restart would.
             a._next_heartbeat = 0
             await drive([a], lambda: member()[1] > before[1] and member()[0] == member()[1])
+
+        asyncio.run(scenario())
+
+
+class RelayDispatchTests(Lab):
+    enable_synthetic_dispatch = False
+
+    def test_offer_acceptance_cannot_issue_relay_lease_or_unlock_existing_assignment(self):
+        async def scenario():
+            a, b = (self.agent(name) for name in ("a", "b"))
+            for agent, name in ((a, "A"), (b, "B")):
+                await agent.enroll(self.enrollment_code(), name)
+            self.connect(a, b)
+            self.routes[a.credentials.device_id, b.credentials.device_id] = LINK
+            created = await a.create_job(self.source_file(BATCH), [b.credentials.device_id])
+            await drive([a, b], lambda: any(o["state"] == "PENDING" for o in b.offers))
+            await b.decide_offer(b.offers[0]["offer_id"], "ACCEPT", False)
+            await drive([a, b], lambda: created["job_id"] in a.reconciled & b.reconciled)
+            self.assertEqual(self.row("SELECT state FROM offers")[0], "ACCEPTED")
+            self.assertEqual(self.runtime.tick(), [])
+            self.assertIsNone(self.row("SELECT 1 FROM assignments"))
+
+            # Simulate an assignment already persisted by an older scheduler.
+            with self.runtime.transaction() as registry:
+                assignment_id, = issue_assignments(
+                    registry, self.runtime.config.schedule, self.runtime.config.lease_profiles,
+                )
+            self.assertEqual(b.client.get("/v1/devices/me/assignments")["assignments"], [])
+            with self.assertRaises(ControllerError) as denied:
+                b.client.post(f"/v1/assignments/{assignment_id}/ready", key=str(uuid4()))
+            self.assertEqual(denied.exception.status, 409)
+            self.assertEqual(self.row("SELECT state FROM assignments")[0], "OFFERED")
+            self.assertEqual(self.croc.spawns["b", "RX"], 0)
 
         asyncio.run(scenario())
 

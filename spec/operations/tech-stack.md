@@ -50,6 +50,8 @@ Khi triển khai loader, kiểm tra kiểu, miền giá trị, quan hệ giữa 
 
 `ratatoss serve --config node.toml` bật Agent. Không có `--config` thì Node đọc `RATATOSS_NODE_CONFIG`, rồi `node.toml` trong thư mục dữ liệu. Không có tệp nào thì Node chạy chế độ starter. Đường dẫn tương đối tính từ thư mục chứa TOML. Tên link phải trùng link trong cấu hình controller, vì assignment mang tên link ở `relay_profile`.
 
+Controller và Agent giữ các profile có thể chở dữ liệu qua relay ở trạng thái tắt trong bản tích hợp này. Ghi danh, ghép cặp, tạo offer và xác nhận nhận tệp vẫn hoạt động. Kiểm thử lịch cố định dùng link mô phỏng. Mở đường dữ liệu thật sau khi có xác minh quyền chuyển relay của từng đích theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md).
+
 ```toml
 [controller]
 url = "https://controller.lab:9443"   # HTTPS, không có thông tin xác thực hay đường dẫn
