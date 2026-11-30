@@ -11,6 +11,7 @@
 | Mục | Phạm vi |
 | --- | --- |
 | [Quản trị](governance/README.md) | Thứ tự thẩm quyền, quy tắc bằng chứng, quy trình đề xuất thay đổi và kiểm tra tệp gốc |
+| [Danh tính, khám phá và controller trên máy gửi](governance/adr/0004-device-identity-discovery.md) | Đề xuất cho #98: danh tính cục bộ, ghép bằng mã một lần, kênh điều khiển Tailcat, controller theo máy gửi |
 | [Phân phối tệp lớn và chuyển relay](governance/adr/0003-direct-transfer-preference.md) | Gieo batch qua peer, ưu tiên theo từng đích, tái sử dụng kết nối và xác nhận relay |
 | [Thứ tự tích hợp PLARS](governance/adr/0002-plars-integration-order.md) | Quyết định R1.3 → R2.1 → R1.4 → R2.2 cho bản chính thức |
 | [Phạm vi phát hành](governance/adr/0001-single-release.md) | Bản chính thức có PLARS, nghiệm thu và phần mở rộng |

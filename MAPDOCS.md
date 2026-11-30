@@ -12,7 +12,7 @@ Khi triển khai, đọc phần yêu cầu liên quan trong brief, phần kế h
 
 ## Tuyến theo ticket
 
-Với truyền tệp lớn, lựa chọn PLARS và xác nhận chuyển relay, áp dụng [ADR 0003](spec/governance/adr/0003-direct-transfer-preference.md) cùng các tài liệu theo tuyến dưới đây.
+Với truyền tệp lớn, lựa chọn PLARS và xác nhận chuyển relay, áp dụng [ADR 0003](spec/governance/adr/0003-direct-transfer-preference.md) cùng các tài liệu theo tuyến dưới đây. Với danh tính thiết bị, ghép cặp không cần quản trị viên và controller trên máy gửi (#98), áp dụng [ADR 0004](spec/governance/adr/0004-device-identity-discovery.md) sau khi được duyệt.
 
 | Tuyến | Ticket | Đọc trước trong tuyến |
 | --- | --- | --- |
