@@ -38,6 +38,7 @@ def main():
     parser.add_argument("--fixture", type=Path, help="Pinned fixture from machine A; required for TX")
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--start-at", type=datetime.fromisoformat, help="Start at this ISO 8601 time with offset")
+    parser.add_argument("--case", choices=("direct", "no-direct-path"), default="direct")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("timeout must be positive")
@@ -62,6 +63,8 @@ def main():
     work.mkdir(mode=0o700)
     env = {key: val for key, val in os.environ.items() if not key.startswith(("CROC_", "TS_DEBUG_"))}
     env.update(CROC_SECRET=secret, CROC_CONFIG_DIR=str(work / "config"))
+    if args.case == "no-direct-path" and args.role == "rx":
+        env["TS_DEBUG_NEVER_DIRECT_UDP"] = "true"
     argv = [str(binary), "--debug", "--direct-only", "--no-update-check", "--disable-clipboard",
             "--relay", CHECK.RENDEZVOUS]
     if args.role == "tx":
@@ -84,6 +87,8 @@ def main():
                   started_at=started_at.isoformat(timespec="milliseconds"),
                   finished_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                   elapsed_ms=round(1000 * (time.monotonic() - started)), fixture_name=FIXTURE)
+    if args.case != "direct":
+        report.update(case=args.case, direct_udp_disabled=args.role == "rx")
     received = work / FIXTURE
     if args.role == "rx" and received.is_file():
         report.update(fixture_bytes=received.stat().st_size, fixture_sha256=CHECK.sha256(received))
@@ -91,9 +96,13 @@ def main():
         report.update(fixture_bytes=FIXTURE_BYTES, fixture_sha256=FIXTURE_HASH)
     counters = report["counters"] or {}
     result = report["summary"] or {}
-    passed = (exit_code == 0 and counters.get("direct_only") is True
-              and counters.get("derp_data_bytes") == 0 and result.get("path") == "direct"
-              and report.get("fixture_sha256") == FIXTURE_HASH)
+    enforced = counters.get("direct_only") is True and counters.get("derp_data_bytes") == 0
+    if args.case == "no-direct-path":
+        passed = (exit_code not in (0, None) and enforced
+                  and (args.role == "tx" or report.get("fixture_sha256") != FIXTURE_HASH))
+    else:
+        passed = (exit_code == 0 and enforced and result.get("path") == "direct"
+                  and report.get("fixture_sha256") == FIXTURE_HASH)
     report["status"] = "pass" if passed else "timeout" if exit_code is None else "fail"
     data = json.dumps(report, indent=2) + "\n"
     (work / "report.json").write_text(data, encoding="utf-8")
