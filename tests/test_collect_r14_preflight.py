@@ -33,14 +33,15 @@ def session_record():
             "evidence": ["installer-manifest.json"],
         },
         "nodes": {
-            "A": node_record(peers=("B", "C"), evidence=("node-a.log",)),
+            "A": node_record(peers=("B", "C", "D"), evidence=("node-a.log",)),
             "B": node_record(peers=("A", "C"), evidence=("node-b.log",)),
-            "C": node_record(peers=("B",), evidence=("node-c.log",)),
+            "C": node_record(peers=("A", "B"), evidence=("node-c.log",)),
             "D": node_record(peers=("A",), evidence=("node-d.log",)),
         },
         "lan_bc": {
             "croc_version": "11.6.5",
             "croc_sha256": CROC_SHA,
+            "machine_ids": {"B": "lab-b-windows-11", "C": "lab-c-windows-11"},
             "config": {
                 "relay": "private-lan:9010",
                 "route": "direct",
@@ -48,12 +49,18 @@ def session_record():
             },
             "directions": {
                 "b-to-c": {
+                    "from": "B",
+                    "to": "C",
+                    "route": "direct",
                     "bytes": 33554432,
                     "payload_sha256": PAYLOAD_SHA,
                     "elapsed_ms": 1250.5,
                     "evidence": ["lan-b-to-c.log"],
                 },
                 "c-to-b": {
+                    "from": "C",
+                    "to": "B",
+                    "route": "direct",
                     "bytes": 33554432,
                     "payload_sha256": PAYLOAD_SHA,
                     "elapsed_ms": 1310.0,
@@ -94,6 +101,12 @@ class TestCollectR14Preflight(unittest.TestCase):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8", newline="\n")
+        return path
+
+    def write_bytes(self, name, data):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
         return path
 
     def write_session(self, record=None):
@@ -196,13 +209,163 @@ class TestCollectR14Preflight(unittest.TestCase):
         self.write("lan-b-to-c.log", "CROC_SECRET=1234-word-word\n")
         check = self.collect(session)["checks"]["measured-lan-bc"]
         self.assertEqual(check["status"], "blocked")
-        self.assertIn("still contains", check["reason"])
+        self.assertIn("CROC_SECRET is not redacted", check["reason"])
+        self.assertNotIn("1234-word-word", check["reason"])
+        self.assertNotIn("(?i)", check["reason"])
 
     def test_redacted_marker_keeps_the_evidence(self):
         session = self.write_session()
         self.write("node-b.log", "CROC_SECRET=<redacted> relay password=<redacted>\n")
         report = self.collect(session)
         self.assertEqual(report["checks"]["same-installer-abcd"]["status"], "pass")
+
+    def collect_fails(self, session, output=None):
+        completed = subprocess.run(
+            [sys.executable, str(self.script), "--session", str(session),
+             "--output", str(output or self.output)],
+            capture_output=True, text=True, encoding="utf-8")
+        self.assertNotEqual(completed.returncode, 0)
+        return completed
+
+    # Review of #111: a secret next to a masked field on the same line still leaks.
+    def test_masked_field_does_not_hide_a_secret_on_the_same_line(self):
+        session = self.write_session()
+        self.write("node-b.log", "token=<redacted> CROC_SECRET=1234-word-word\n")
+        check = self.collect(session)["checks"]["same-installer-abcd"]
+        self.assertEqual(check["status"], "blocked")
+        self.assertIn("CROC_SECRET is not redacted", check["reason"])
+
+    def test_quoted_json_secret_field_is_scanned(self):
+        session = self.write_session()
+        self.write("node-b.log", '{"token": "abc123", "relay_password": "<redacted>"}\n')
+        check = self.collect(session)["checks"]["same-installer-abcd"]
+        self.assertIn("token is not redacted", check["reason"])
+
+    def test_croc_code_on_its_own_command_line_is_scanned(self):
+        session = self.write_session()
+        self.write("lan-b-to-c.log", "On the other computer run:\n    croc 1234-alpha-beta-gamma\n")
+        check = self.collect(session)["checks"]["measured-lan-bc"]
+        self.assertIn("Croc code is not redacted", check["reason"])
+
+    def test_utf16_log_without_bom_is_scanned(self):
+        session = self.write_session()
+        self.write_bytes("lan-c-to-b.log", "CROC_SECRET=1234-word-word\r\n".encode("utf-16-le"))
+        check = self.collect(session)["checks"]["measured-lan-bc"]
+        self.assertEqual(check["status"], "blocked")
+        self.assertIn("CROC_SECRET is not redacted", check["reason"])
+
+    def test_utf16_log_with_bom_and_masked_fields_is_kept(self):
+        session = self.write_session()
+        self.write_bytes("lan-c-to-b.log", "CROC_SECRET=<redacted> hoàn tất\r\n".encode("utf-16"))
+        self.assertEqual(self.collect(session)["checks"]["measured-lan-bc"]["status"], "pass")
+        self.assertEqual(self.check().returncode, 0)
+
+    def test_undecodable_text_evidence_blocks_the_check(self):
+        session = self.write_session()
+        self.write_bytes("lan-c-to-b.log", b"\xff\x00\xfe\x01\x80")
+        check = self.collect(session)["checks"]["measured-lan-bc"]
+        self.assertIn("cannot be decoded and scanned", check["reason"])
+
+    # Review of #111: B and C must be two machines and each direction needs its route.
+    def test_same_machine_for_b_and_c_blocks_the_lan_check(self):
+        record = session_record()
+        record["lan_bc"]["machine_ids"] = {"B": "lab-mac", "C": "LAB-MAC"}
+        check = self.collect(self.write_session(record))["checks"]["measured-lan-bc"]
+        self.assertEqual(check["status"], "blocked")
+        self.assertIn("two different machines", check["reason"])
+
+    def test_missing_machine_ids_block_the_lan_check(self):
+        record = session_record()
+        del record["lan_bc"]["machine_ids"]
+        check = self.collect(self.write_session(record))["checks"]["measured-lan-bc"]
+        self.assertIn("machine_ids", check["reason"])
+
+    def test_unknown_route_blocks_the_lan_check(self):
+        record = session_record()
+        record["lan_bc"]["config"]["route"] = "unknown"
+        record["lan_bc"]["directions"]["b-to-c"]["route"] = "unknown"
+        check = self.collect(self.write_session(record))["checks"]["measured-lan-bc"]
+        self.assertEqual(check["status"], "blocked")
+        self.assertIn("unknown path is not a measured LAN transfer", check["reason"])
+        self.assertIn("b-to-c needs the observed route", check["reason"])
+
+    def test_direction_route_must_match_the_locked_config(self):
+        record = session_record()
+        record["lan_bc"]["directions"]["c-to-b"]["route"] = "relay"
+        check = self.collect(self.write_session(record))["checks"]["measured-lan-bc"]
+        self.assertIn("c-to-b took the relay route but the locked config is direct",
+                      check["reason"])
+
+    def test_swapped_direction_endpoints_block_the_lan_check(self):
+        record = session_record()
+        record["lan_bc"]["directions"]["b-to-c"].update({"from": "C", "to": "B"})
+        check = self.collect(self.write_session(record))["checks"]["measured-lan-bc"]
+        self.assertIn("b-to-c must travel from B to C", check["reason"])
+
+    # Review of #111: a ring of one-sided pairs is not a confirmed pair.
+    def test_one_sided_pair_ring_blocks_the_installer_check(self):
+        record = session_record()
+        for node, peer in (("A", "B"), ("B", "C"), ("C", "D"), ("D", "A")):
+            record["nodes"][node]["paired_with"] = [peer]
+        check = self.collect(self.write_session(record))["checks"]["same-installer-abcd"]
+        self.assertEqual(check["status"], "blocked")
+        for node in "ABCD":
+            self.assertIn(f"node {node} has no peer that confirms the pair at both ends",
+                          check["reason"])
+
+    def test_one_confirmed_pair_per_node_is_enough(self):
+        record = session_record()
+        record["nodes"]["A"]["paired_with"] = ["B", "D"]
+        record["nodes"]["B"]["paired_with"] = ["A"]
+        record["nodes"]["C"]["paired_with"] = ["D", "B"]
+        record["nodes"]["D"]["paired_with"] = ["C"]
+        check = self.collect(self.write_session(record))["checks"]["same-installer-abcd"]
+        self.assertEqual(check["status"], "pass", check.get("reason"))
+
+    # Review of #111: the report must sit next to the session it was built from.
+    def test_output_outside_the_session_folder_is_rejected(self):
+        session = self.write_session()
+        output = self.root / "elsewhere" / "readiness.json"
+        completed = self.collect_fails(session, output)
+        self.assertIn("--output must be written next to --session", completed.stderr)
+        self.assertFalse(output.exists())
+
+    # Review of #111: a symlink that leaves the folder is rejected after resolving.
+    def link_outside(self, name):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        target = Path(outside.name) / name
+        link = self.root / name
+        target.write_bytes(link.read_bytes())
+        link.unlink()
+        try:
+            link.symlink_to(target)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks are not available here: {exc}")
+
+    def test_symlinked_evidence_outside_the_folder_is_rejected(self):
+        session = self.write_session()
+        self.link_outside("node-b.log")
+        check = self.collect(session)["checks"]["same-installer-abcd"]
+        self.assertEqual(check["status"], "blocked")
+        self.assertIn("evidence must stay in the session folder: node-b.log", check["reason"])
+
+    def test_check_rejects_symlinked_evidence_outside_the_folder(self):
+        self.collect(self.write_session())
+        self.link_outside("node-c.log")
+        completed = self.check()
+        self.assertEqual(completed.returncode, 1)
+        self.assertIn("node-c.log must stay in the report folder", completed.stdout)
+
+    # Review of #111: NaN and Infinity are not durations.
+    def test_non_finite_elapsed_ms_blocks_the_lan_check(self):
+        for value in (float("nan"), float("inf")):
+            with self.subTest(value=value):
+                record = session_record()
+                record["lan_bc"]["directions"]["c-to-b"]["elapsed_ms"] = value
+                check = self.collect(self.write_session(record))["checks"]["measured-lan-bc"]
+                self.assertEqual(check["status"], "blocked")
+                self.assertIn("c-to-b needs a finite positive elapsed_ms", check["reason"])
 
     def test_handoff_cases_keep_status_and_evidence(self):
         report = self.collect(self.write_session())
