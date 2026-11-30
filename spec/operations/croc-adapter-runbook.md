@@ -1,5 +1,7 @@
 # Runbook adapter Croc thật
 
+Lệnh Croc và profile trong runbook phục vụ các ca đo có cấu hình đã khóa. Chính sách sản phẩm theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md). DERP dùng để dò đường. Dữ liệu tệp qua relay cần xác nhận của đúng đích. Croc v11.6.5 với `--transport derp` vẫn có thể gửi dữ liệu qua DERP. Theo dõi cơ chế chặn và tái sử dụng kết nối tại [#89](https://github.com/Hkoado/Ratatoss/issues/89).
+
 ## Khóa bản thử
 
 Dùng binary upstream [Croc v11.6.5](https://github.com/schollz/croc/releases/tag/v11.6.5) cho cổng 0 và làm ứng viên MVP. Chọn asset đúng OS/kiến trúc, đối chiếu SHA-256 gói với nguồn phát hành nếu có, ghi digest executable sau giải nén, và đối chiếu lại sau khi cài lên từng node. Digest tự tính để nhận diện binary cần được ghi riêng với digest kiểm chứng từ nhà phát hành. Dùng đường dẫn tuyệt đối tới binary trong thư mục chỉ tài khoản quản trị bản cài có quyền sửa. Trước khi thử, ghi `--version`, `--help`, `send --help` và `relay --help` từ đúng executable, chạy với môi trường sạch. Dừng khi lệch phiên bản, digest đã khóa hoặc cú pháp xác nhận. Không dùng cơ chế tự cập nhật cho ca chạy đã khóa.
@@ -51,12 +53,26 @@ Issue #60 · R1.4 · Tuyến `integration`. Kịch bản này dùng profile th�
    ```
 
 3. Dùng số byte vào theo giao thức và họ địa chỉ tại socket của B để xác định đường payload A→B. Ghi riêng lưu lượng phản hồi B→A. Lưu sự kiện Tailcat `path=…` đã phân loại kèm mốc monotonic ở từng đầu khi có thể. Một sự kiện `path=` chỉ mô tả tuyến quan sát tại đầu báo. Dòng tóm tắt cho biết trạng thái cuối phiên. Khi thiếu bằng chứng cho một chiều, ghi `unknown`.
-4. Croc dùng TCP 9009 để ghép phiên trong ca này. `--transport derp` chọn Tailcat và tắt fallback sang relay dữ liệu Croc. Tailcat có thể giữ luồng trên DERP nếu đường UDP trực tiếp chưa khả dụng. Với ca tái hiện, có thể giữ lượt để đo và ghi `derp` nếu dữ liệu thực sự qua DERP. Với ca vận hành ưu tiên tốc độ, dùng ngân sách chờ đã khóa cho profile. Khi hết ngân sách mà payload vẫn qua DERP, so thời gian còn lại của phiên với thời gian thiết lập lại, truyền và xác minh qua profile relay được duyệt. Chỉ chuyển tuyến khi dự kiến hoàn tất sớm hơn. [Tài liệu Croc v11.6.5](https://github.com/schollz/croc/blob/v11.6.5/README.md#data-transport-selection) · [Các lượt DERP và relay đã đo](../../bench/artifacts/r14-preflight/tailcat/README.md#các-lượt-ab)
+4. Croc dùng TCP 9009 để ghép phiên trong ca này. `--transport derp` chọn Tailcat và tắt fallback sang relay dữ liệu Croc. Tailcat có thể giữ luồng trên DERP nếu đường UDP trực tiếp chưa khả dụng. Trong ca lab đã duyệt để tái hiện #60, có thể giữ lượt và ghi `derp` nếu dữ liệu thực sự qua DERP. Trong luồng sản phẩm, chỉ mở quyền gửi dữ liệu qua relay sau khi đích xác nhận theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#xác-nhận-khi-chuyển-qua-relay). [Tài liệu Croc v11.6.5](https://github.com/schollz/croc/blob/v11.6.5/README.md#data-transport-selection) · [Các lượt DERP và relay đã đo](../../bench/artifacts/r14-preflight/tailcat/README.md#các-lượt-ab)
 5. Kiểm kích thước và SHA-256 toàn tệp ở đích. Lưu goodput payload, đường đi, mốc thiết lập và mốc xác minh theo các tín hiệu quan sát được. Trong ca tích hợp có nhiều đích, lấy ACK xác minh của đích cuối để tính makespan theo đồng hồ monotonic của controller. [Runbook thử nghiệm](../../docs/experiments.md#thu-thập-và-lưu-bằng-chứng)
 
 Để đưa profile vào allowlist tích hợp, duyệt kênh ghép phiên và relay được phép, khóa phiên bản, cấu hình đường truyền và ngân sách slot, rồi kiểm từ hai đầu theo quy trình tích hợp. Trong profile thử #60, kênh ghép Croc và DERP đều dùng dịch vụ công cộng. [Trạng thái đầu vào R2.2](../../bench/artifacts/r22-preflight/readiness.json)
 
 Trong lượt #60 lúc 02:11 ngày 28/11/2026 (UTC+7), A→B chuyển đủ 32 MiB, khớp SHA-256 và đạt **5,47 MiB/s**. Payload đến B trực tiếp qua UDP/IPv6. Chiều phản hồi B→A đi qua DERP khoảng 4,15 giây đầu rồi chuyển sang UDP/IPv6. Đây là kết quả trên mạng thử đã ghi trong hồ sơ. [Profile Tailcat và bộ chạy](../../bench/artifacts/r14-preflight/tailcat/README.md) · [Số đo lượt 02:11](../../bench/artifacts/r14-preflight/tailcat/2026-11-28-0211-concurrent.json)
+
+### Dùng profile ở adapter Windows
+
+Issue #78 · R0.1 · Tuyến `transport`. Với tuyến WAN đã xác minh, cấu hình `RelayProfile(…, transport="derp")` ở adapter để TX yêu cầu Tailcat kể cả khi batch chỉ có 32 MiB. RX dùng cùng điểm ghép phiên và Croc tự nhận lựa chọn từ TX. Điểm ghép có thể là IPv4 hoặc tên DNS đã duyệt kèm cổng. Chỉ dùng `password=None` khi profile đã duyệt dùng mật khẩu công khai mặc định của bản ghim. Dùng `no_compress=True` khi tái hiện ca #60. [Adapter Croc](../../ratatoss/transport.py)
+
+Profile cũ mặc định dùng `transport="relay"`. Tùy chọn `transport="auto"` để Croc tự chọn trong phiên. Ở Croc v11.6.5 trên WAN, `auto` thử Tailcat từ **128 MiB trong một phiên Croc**. Chọn profile trước khi mở assignment, với ngân sách setup, truyền, xác minh và margin của tuyến đã đo. Nếu phải đổi profile, đồng bộ cả hai đầu bằng assignment mới. [Ngưỡng trong mã nguồn Croc](https://github.com/schollz/croc/blob/v11.6.5/src/croc/tailcat_negotiation.go#L209-L240) · [Giao thức phân công](../../docs/control-protocol.md#phân-công-và-báo-cáo)
+
+Với Tailcat, adapter đọc output Croc trong bộ nhớ và chỉ giữ `tailcat_summary` gồm đường cuối tại đầu báo, số luồng và bộ đếm byte Tailcat. Dựa vào socket từng chiều ở bước 3 để xác nhận đường payload. SHA-256 và điều kiện publish áp dụng cho mọi profile. [Adapter Croc](../../ratatoss/transport.py)
+
+Chạy smoke với binary Windows và fixture 32 MiB đã ghim. Cờ `--tailcat` mặc định mở RX trước và kiểm SHA-256 cùng số luồng, byte Tailcat ở hai đầu. Dùng `--start-first tx` để thử thứ tự ngược. Hai đầu chạy trên cùng máy Windows. Lệnh mẫu dùng kênh ghép công cộng đã chạy thành công trong #78. Khi bỏ `--rendezvous`, smoke mở relay loopback. Ca chẩn đoán Tailcat với relay loopback thất bại ở bước thiết lập. [Fixture và pin](croc-lab.md) · [Hiện vật smoke #78](../../bench/artifacts/r01-tailcat-adapter/README.md)
+
+```powershell
+python -m scripts.croc_smoke --croc $croc --fixture $fixture --work-parent $lab --report $report --tailcat --rendezvous 1.getcroc.com:9009
+```
 
 ## Preflight ngân sách lease chạy
 
