@@ -1,15 +1,20 @@
 """Loopback HTTP surface for the Node: static UI, read-only state and guarded actions."""
 
+import errno
 import hashlib
 import hmac
 import json
 import secrets
+import shutil
+import tempfile
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from starlette.requests import ClientDisconnect
 
 from .settings import DEFAULT_NODE_PORT, LOOPBACK
 
@@ -156,7 +161,7 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None) -> FastAPI:
 
         app.add_api_route(route, endpoint, methods=["POST"])
 
-    from .agent import AgentError, is_uuid4
+    from .agent import AgentError, is_uuid4, safe_file_name
 
     def uuid_param(params, name):
         if not is_uuid4(params[name]):
@@ -175,6 +180,56 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None) -> FastAPI:
         if not targets or not all(is_uuid4(target) for target in targets) or not path.is_absolute():
             raise _BadRequest()
         return await agent.create_job(path, targets)
+
+    @app.post("/api/jobs/upload")
+    async def upload_job(request: Request):
+        if agent is None:
+            return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
+        if agent.credentials is None:
+            return _error(409, "NOT_ENROLLED", "Ghi danh thiết bị trước.")
+        try:
+            names = request.headers.getlist("x-ratatoss-file-name")
+            target_headers = request.headers.getlist("x-ratatoss-targets")
+            lengths = request.headers.getlist("content-length")
+            if (len(names) != 1 or len(target_headers) != 1 or len(lengths) != 1
+                    or request.headers.getlist("content-type") != ["application/octet-stream"]
+                    or not lengths[0].isascii() or not lengths[0].isdecimal()):
+                raise _BadRequest()
+            name = unquote(names[0], encoding="utf-8", errors="strict")
+            targets = json.loads(target_headers[0])
+            size = int(lengths[0])
+            if (name in ("", ".", "..") or any(char in name for char in ("/", "\\", "\x00"))
+                    or not isinstance(targets, list) or not targets
+                    or not all(is_uuid4(target) for target in targets)
+                    or len(set(targets)) != len(targets)):
+                raise _BadRequest()
+            if size > agent.max_source_bytes:
+                return _error(413, "SOURCE_TOO_LARGE", "Tệp vượt quá giới hạn dung lượng của Node.")
+
+            root = agent.store.root
+            # The upload and its immutable source snapshot overlap during import.
+            if shutil.disk_usage(root).free < 2 * size:
+                return _error(507, "NO_SPACE", "Không đủ chỗ để nhập tệp.")
+            with tempfile.TemporaryDirectory(prefix=".upload-", dir=root) as directory:
+                path = Path(directory) / safe_file_name(name)
+                received = 0
+                with path.open("xb") as stream:
+                    async for chunk in request.stream():
+                        received += len(chunk)
+                        if received > size:
+                            raise _BadRequest()
+                        stream.write(chunk)
+                if received != size:
+                    raise _BadRequest()
+                return JSONResponse(await agent.create_job(path, targets))
+        except (_BadRequest, ClientDisconnect, ValueError):
+            return _error(400, "INVALID_REQUEST")
+        except AgentError as exc:
+            return _error(exc.status, exc.code, exc.message)
+        except OSError as exc:
+            if exc.errno == errno.ENOSPC:
+                return _error(507, "NO_SPACE", "Không đủ chỗ để nhập tệp.")
+            return _error(400, "SOURCE_NOT_AVAILABLE", "Không nhập được tệp nguồn.")
 
     async def decide_pair(params, body):
         if body["decision"] not in ("CONFIRM", "REJECT"):

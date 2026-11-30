@@ -64,7 +64,7 @@ class NodeConfig:
     links: Mapping[str, RelayLink] = field(default_factory=dict)
 
     @classmethod
-    def load(cls, path: Path) -> "NodeConfig":
+    def load(cls, path: Path, *, bundled_croc: Path | None = None) -> "NodeConfig":
         path = Path(path).resolve()
         with path.open("rb") as stream:
             raw = tomllib.load(stream)
@@ -119,7 +119,9 @@ class NodeConfig:
                 _file(link["password_file"], base, f"links.{name}.password_file"),
             )
         if links and executable is None:
-            raise ValueError("Relay links require croc.executable")
+            if bundled_croc is None:
+                raise ValueError("Relay links require croc.executable")
+            executable = local_absolute_path(bundled_croc, "bundled Croc executable")
         return cls(url, ca_file, display_name, rx_slots, tx_slots, download_dir, max_source_bytes,
                    executable, MappingProxyType(links))
 

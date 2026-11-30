@@ -75,7 +75,7 @@ margin_ms = 500
 adapter_timeout_ms = 180000
 ```
 
-Agent dùng ngân sách của link để kiểm lease còn lại ngay trước khi mở Croc, cùng cách tính với [preflight lease](../../ratatoss/lease_profile.py). Adapter Croc được dựng khi link được dùng lần đầu và tự kiểm binary ghim. Token thiết bị nằm trong `controller-credentials.json` quyền `0600` cạnh `node.sqlite3`. UI không bao giờ nhận token, mật khẩu relay hay mã Croc.
+Trong bộ cài Windows, có thể bỏ `[croc]` để launcher dùng `croc.exe` đi kèm. Lệnh CLI chạy từ mã nguồn cần khai báo đường dẫn tuyệt đối của executable khi có link. Agent dùng ngân sách của link để kiểm lease còn lại ngay trước khi mở Croc, cùng cách tính với [preflight lease](../../ratatoss/lease_profile.py). Adapter Croc được dựng khi link được dùng lần đầu và tự kiểm binary ghim. Token thiết bị nằm trong `controller-credentials.json` quyền `0600` cạnh `node.sqlite3`. UI không bao giờ nhận token, mật khẩu relay hay mã Croc.
 
 ## Topology và ngân sách lease của controller
 

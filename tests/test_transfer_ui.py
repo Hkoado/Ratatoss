@@ -104,7 +104,7 @@ class TransferUITests(unittest.TestCase):
     def test_foundation_static_entry_points_match_the_existing_source(self):
         # Hash text after universal newline conversion for LF and CRLF checkouts.
         expected = {
-            "index.html": "277c5ccd1316514a7c0d5df71df4f33ccd09160b1355df29163edb4d0c2770ac",
+            "index.html": "e0c88cdf507a248d5d1583c934d7e665723d60d20d5b58cce33610ec0f097522",
             "style.css": "d155c4cace48c1f5ff59d812d2fb4bc38374990053ea8e98972fc249b8e8ea24",
         }
         for name, digest in expected.items():

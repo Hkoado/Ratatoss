@@ -13,6 +13,8 @@ Khi triển khai giao diện thật, dùng UI Kit làm chuẩn hình thức và 
 
 Dùng runtime và điểm vào hiện tại của dự án cho đến khi có quyết định kiến trúc mới. Các màn hình cần dữ liệu thật phải đọc trạng thái từ Node. Hiển thị dữ liệu mô phỏng với nhãn **DEMO**, và chỉ hiển thị **Đã xác minh** khi có xác nhận theo hợp đồng. Luồng mở web từ bản cài tuân theo [đặc tả bộ cài Windows](operations/windows-installer.md).
 
+Màn **Gửi** lấy một tệp từ bộ chọn của trình duyệt và gửi nội dung theo luồng qua API loopback. Node kiểm giới hạn byte và chỗ trống trước khi nhập, tạo bản chụp đã kiểm hash rồi mới công bố lượt gửi cho các đích đã chọn. Tệp nhập tạm được dọn sau khi xử lý. [Brief v1.3 §6.1](../docs/source/Ratatoss_Project_Brief_v1.3.md#61-một-ứng-dụng-giao-diện-web-chạy-tại-máy) · [UX §Gửi](../docs/ux.md#gửi)
+
 ## Màn Nhận và Tiến độ (#70)
 
 Mở trực tiếp [`ratatoss/static/preview/transfer.html`](../ratatoss/static/preview/transfer.html)

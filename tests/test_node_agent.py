@@ -19,6 +19,7 @@ import unittest
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
+from urllib.parse import quote
 from uuid import uuid4
 
 import uvicorn
@@ -392,16 +393,19 @@ class Browser:
         self.cookie = None
         self.csrf = None
 
-    def request(self, method, path, body=None, *, origin=True, csrf=True, cookie=True):
-        headers = {}
+    def request(self, method, path, body=None, *, origin=True, csrf=True, cookie=True, extra_headers=None):
+        headers = dict(extra_headers or {})
         if origin:
             headers["Origin"] = f"http://127.0.0.1:{self.port}"
         if csrf and self.csrf:
             headers["X-Ratatoss-CSRF"] = self.csrf
         if cookie and self.cookie:
             headers["Cookie"] = self.cookie
-        payload = None if body is None else json.dumps(body).encode()
-        if payload is not None:
+        payload = body
+        if isinstance(body, bytes):
+            headers["Content-Type"] = "application/octet-stream"
+        elif body is not None:
+            payload = json.dumps(body).encode()
             headers["Content-Type"] = "application/json"
         with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)) as connection:
             connection.request(method, path, body=payload, headers=headers)
@@ -461,7 +465,7 @@ class EndToEndTests(Lab):
         b.post(f"/api/pairs/{opened['pair_id']}/decision", {"decision": "CONFIRM"})
 
     def test_three_nodes_enroll_pair_send_and_forward_through_the_local_api(self):
-        nodes = {name: self.node(name) for name in ("a", "b", "c")}
+        nodes = {name: self.node(name, max_source_bytes=3 * BATCH + 100) for name in ("a", "b", "c")}
         ids = {}
         for name, (server, browser) in nodes.items():
             result = browser.post("/api/enroll", {"enrollment_code": self.enrollment_code(),
@@ -480,16 +484,28 @@ class EndToEndTests(Lab):
             self.routes[ids[source], ids[target]] = LINK
         self.runtime.config = self.config(lan_peers=(ids["b"], ids["c"]))
 
-        path = self.source_file(3 * BATCH + 100)
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        created = a.post("/api/jobs", {"path": str(path), "target_device_ids": [ids["b"], ids["c"]]})
+        filename = "tệp thử.bin"
+        payload = self.source_file(3 * BATCH + 100).read_bytes()
+        digest = hashlib.sha256(payload).hexdigest()
+        headers = {"X-Ratatoss-File-Name": quote(filename),
+                   "X-Ratatoss-Targets": json.dumps([ids["b"], ids["c"]])}
+        status, _, _ = a.request("POST", "/api/jobs/upload", payload, csrf=False, extra_headers=headers)
+        self.assertEqual(status, 403)
+        invalid = headers | {"X-Ratatoss-File-Name": "..%2Fdemo.bin"}
+        status, _, _ = a.request("POST", "/api/jobs/upload", payload, extra_headers=invalid)
+        self.assertEqual(status, 400)
+        status, error, _ = a.request("POST", "/api/jobs/upload", payload + b"!", extra_headers=headers)
+        self.assertEqual((status, error["error"]["code"]), (413, "SOURCE_TOO_LARGE"))
+        status, created, _ = a.request("POST", "/api/jobs/upload", payload, extra_headers=headers)
+        self.assertEqual(status, 200, created)
+        self.assertEqual(list((self.root / "a").glob(".upload-*")), [])
         self.assertTrue(created["published"])
         job_id = created["job_id"]
 
         for browser, forward in ((b, True), (c, False)):
             offer = wait(lambda: next((o for o in browser.state()["offers"] if o["state"] == "PENDING"), None))
             self.assertEqual((offer["file_name"], offer["size_bytes"], offer["source_name"]),
-                             ("demo.bin", path.stat().st_size, "Node A"))
+                             (filename, len(payload), "Node A"))
             browser.post(f"/api/offers/{offer['offer_id']}/decision",
                          {"decision": "ACCEPT", "allow_forward": forward})
 
@@ -499,12 +515,12 @@ class EndToEndTests(Lab):
 
         wait(lambda: done(b) and done(c), timeout=30)
         for name in "bc":
-            delivered = self.root / f"downloads-{name}" / "demo.bin"
+            delivered = self.root / f"downloads-{name}" / filename
             self.assertEqual(hashlib.sha256(delivered.read_bytes()).hexdigest(), digest)
         wait(lambda: self.row("SELECT state FROM jobs WHERE job_id = ?", (job_id,))[0] == "COMPLETE")
         source_view = wait(lambda: next((job for job in a.state()["jobs"] if job["job_id"] == job_id
                                          and job["progress"]["outcome"] == "complete"), None))
-        self.assertEqual(source_view["progress"]["verified_bytes"], path.stat().st_size)
+        self.assertEqual(source_view["progress"]["verified_bytes"], len(payload))
 
         # B forwarded verified batches to C over the LAN link.
         forwarded = self.row("SELECT count(*) FROM assignments WHERE source_device_id = ? "
@@ -521,7 +537,7 @@ class EndToEndTests(Lab):
         self.assertNotEqual(reopened.cookie, c.cookie)
         job = next(job for job in reopened.state()["jobs"] if job["job_id"] == job_id)
         self.assertTrue(job["progress"]["file_verified"])
-        self.assertEqual(job["progress"]["location"], str(self.root / "downloads-c" / "demo.bin"))
+        self.assertEqual(job["progress"]["location"], str(self.root / "downloads-c" / filename))
 
         # The UI never sees device tokens or Croc session codes.
         secrets = set(self.croc.codes)
@@ -652,12 +668,20 @@ class HelperTests(unittest.TestCase):
                 '[links.lab-lan]\nrelay = "192.168.1.10:9009"\npassword_file = "relay.pass"\n'
                 'min_goodput_bps = 8000000\nsetup_ms = 2200\nverify_commit_ms = 400\nmargin_ms = 500\n'
                 'adapter_timeout_ms = 180000\n', encoding="utf-8")
-            loaded = NodeConfig.load(config)
+            bundled = root / "packaged" / "croc.exe"
+            loaded = NodeConfig.load(config, bundled_croc=bundled)
+            self.assertEqual(loaded.croc_executable, root / "croc.exe")
             self.assertEqual(loaded.ca_file, root / "ca.pem")
             self.assertEqual((loaded.rx_slots, loaded.tx_slots), (1, 0))
             self.assertEqual(loaded.links["lab-lan"].password_file, root / "relay.pass")
             self.assertNotIn("relay.pass", repr(loaded.links["lab-lan"]))
             self.assertEqual(set(loaded.budgets()), {"lab-lan"})
+            without_executable = [line for line in config.read_text(encoding="utf-8").splitlines()
+                                  if line != "[croc]" and not line.startswith("executable = ")]
+            config.write_text("\n".join(without_executable), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "require croc.executable"):
+                NodeConfig.load(config)
+            self.assertEqual(NodeConfig.load(config, bundled_croc=bundled).croc_executable, bundled)
 
 
 if __name__ == "__main__":

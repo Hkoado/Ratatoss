@@ -28,14 +28,17 @@
     csrf = (await response.json()).csrf_token;
   }
 
-  async function post(path, body) {
+  async function post(path, body, uploadHeaders) {
     if (!csrf) await session();
     const options = {
       method: "POST",
       credentials: "same-origin",
       headers: { "X-Ratatoss-CSRF": csrf },
     };
-    if (body !== undefined) {
+    if (uploadHeaders) {
+      Object.assign(options.headers, uploadHeaders);
+      options.body = body;
+    } else if (body !== undefined) {
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
@@ -219,8 +222,8 @@
     const status = $("trang-thai");
     status.dataset.sticky = "1";
     try {
-      await operation();
-      say(done);
+      const result = await operation();
+      say(typeof done === "function" ? done(result) : done);
     } catch (error) {
       say(`Chưa thực hiện được: ${error.message}`);
     }
@@ -242,16 +245,43 @@
       act(() => post("/api/pairs/claim", { pair_code: form.get("pair_code") }), "Đã nhập mã ghép.");
       event.target.reset();
     });
-    $("tao-luot-gui").addEventListener("submit", (event) => {
+    const sendForm = $("tao-luot-gui");
+    const input = sendForm.elements.file;
+    const size = $("dung-luong-tep");
+    const sizeFormat = new Intl.NumberFormat("vi-VN");
+    input.addEventListener("change", () => {
+      const file = input.files[0];
+      size.textContent = file ? `${sizeFormat.format(file.size)} byte` : "";
+    });
+    sendForm.addEventListener("submit", async (event) => {
       event.preventDefault();
-      const form = new FormData(event.target);
-      const targets = form.getAll("target");
+      const targets = new FormData(sendForm).getAll("target");
+      const file = input.files[0];
+      if (!file) return;
       if (!targets.length) {
         say("Chọn ít nhất một thiết bị nhận.");
         return;
       }
-      act(() => post("/api/jobs", { path: form.get("path"), target_device_ids: targets }),
-        "Đã tạo lượt gửi.");
+      const send = sendForm.querySelector('button[type="submit"]');
+      if (send.disabled) return;
+      send.disabled = true;
+      input.disabled = true;
+      say("Đang nhập và kiểm tra tệp…");
+      try {
+        await act(async () => {
+          const result = await post("/api/jobs/upload", file, {
+            "Content-Type": "application/octet-stream",
+            "X-Ratatoss-File-Name": encodeURIComponent(file.name),
+            "X-Ratatoss-Targets": JSON.stringify(targets),
+          });
+          input.value = "";
+          size.textContent = "";
+          return result;
+        }, (result) => result.published ? "Đã tạo lượt gửi." : "Đã lưu tệp · chờ điều phối.");
+      } finally {
+        input.disabled = false;
+        send.disabled = false;
+      }
     });
     const offers = $("danh-sach-nhan");
     offers.addEventListener("ratatoss:offer-decision", (event) => {

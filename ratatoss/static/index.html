@@ -44,8 +44,8 @@
     <section id="gui" aria-labelledby="gui-tieu-de">
       <h2 id="gui-tieu-de">Gửi</h2>
       <form id="tao-luot-gui">
-        <label>Đường dẫn tệp trên máy này <input name="path" required autocomplete="off" spellcheck="false"
-          placeholder="C:\Users\ban\tep.bin"></label>
+        <label>Tệp trên máy này <input name="file" type="file" required aria-describedby="dung-luong-tep"></label>
+        <output id="dung-luong-tep" class="hint"></output>
         <fieldset id="dich-gui">
           <legend>Gửi tới thiết bị đã ghép</legend>
           <p class="hint">Chưa có thiết bị đã ghép.</p>
