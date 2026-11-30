@@ -175,4 +175,12 @@ CREATE TABLE audit (
     FOREIGN KEY (job_id, batch_id) REFERENCES job_batches(job_id, batch_id)
 ) STRICT;
 
+-- A target's confirmation that a relay link may carry its missing batches (ADR 0003).
+CREATE TABLE relay_consents (
+    offer_id TEXT NOT NULL REFERENCES offers(offer_id),
+    relay_profile TEXT NOT NULL CHECK (length(relay_profile) > 0),
+    confirmed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (offer_id, relay_profile)
+) STRICT;
+
 COMMIT;

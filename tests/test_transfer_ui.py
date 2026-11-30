@@ -105,7 +105,7 @@ class TransferUITests(unittest.TestCase):
         # Hash text after universal newline conversion for LF and CRLF checkouts.
         expected = {
             "index.html": "e0c88cdf507a248d5d1583c934d7e665723d60d20d5b58cce33610ec0f097522",
-            "style.css": "d155c4cace48c1f5ff59d812d2fb4bc38374990053ea8e98972fc249b8e8ea24",
+            "style.css": "3efa70b0f2641facfa71b143c0e7166a9c7dd02fe74bdfaabcd0b62340fa6bdc",
         }
         for name, digest in expected.items():
             with self.subTest(name=name):

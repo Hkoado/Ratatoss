@@ -251,6 +251,8 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None) -> FastAPI:
     action("/api/jobs/{job_id}/cancel", None,
            lambda params, _b: agent.cancel_job(uuid_param(params, "job_id")))
     action("/api/offers/{offer_id}/decision", {"decision": str, "allow_forward": bool}, decide_offer)
+    action("/api/offers/{offer_id}/relay", {"relay_profile": str},
+           lambda params, body: agent.confirm_relay(uuid_param(params, "offer_id"), body["relay_profile"]))
     action("/api/offers/{offer_id}/withdraw", None,
            lambda params, _b: agent.withdraw_offer(uuid_param(params, "offer_id")))
     return app

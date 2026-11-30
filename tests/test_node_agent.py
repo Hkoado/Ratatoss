@@ -18,13 +18,16 @@ import time
 import unittest
 from collections import Counter
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
+from unittest.mock import patch
 from uuid import uuid4
 
 import uvicorn
 
 import test_controller_pairing as pairing_tests
+from ratatoss.__main__ import prepare_node
 from ratatoss.agent import NodeAgent, free_destination, safe_file_name
 from ratatoss.app import create_app
 from ratatoss.controller import issue_enrollment_code
@@ -36,10 +39,12 @@ from ratatoss.controller.service import create_service
 from ratatoss.controller_client import ControllerClient, ControllerError
 from ratatoss.database import open_database
 from ratatoss.node_config import CREDENTIALS_NAME, LinkBudget, NodeConfig, load_credentials
+from ratatoss.settings import NodeSettings
 from ratatoss.store import NodeStore
 from ratatoss.transport import CrocError
 
 LINK = "loopback"
+RELAY = "wan-relay"
 BUDGET = LinkBudget(100_000_000, 200, 200, 200, 60_000)
 PROFILE = LeaseProfile(100_000_000, 2200, 200, 200, 75_000, 75_000)
 PIECE, BATCH = 1024, 4096
@@ -114,7 +119,8 @@ class _FakeAdapter:
 class Lab(unittest.TestCase):
     """Controller service on loopback with a mutable topology."""
 
-    enable_synthetic_dispatch = True
+    # Links the controller treats as relays. Synthetic test links are direct.
+    controller_relay_links = frozenset()
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -123,15 +129,21 @@ class Lab(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
         self.routes = {}
-        self.runtime = ControllerRuntime(self.db_path, self.config(),
-                                         enable_synthetic_links=self.enable_synthetic_dispatch)
+        self.runtime = ControllerRuntime(self.db_path, self.config())
         app = create_service(self.runtime, pair_code_key=pairing_tests.CODE_KEY, tick_seconds=0.05)
         self.controller = pairing_tests.ControllerServer(self.db_path, wall_clock_ms, app=app)
         self.addCleanup(self.controller.close)
         self.croc = FakeCroc()
 
-    def config(self, lan_peers=None):
-        return ControllerConfig(FixedSchedule(self.routes, {LINK: 4}, 4, lan_peers=lan_peers), {LINK: PROFILE})
+    def config(self, lan_peers=None, relay_routes=None, relay_links=None):
+        relay_routes = relay_routes or {}
+        relay_links = self.controller_relay_links if relay_links is None else relay_links
+        return ControllerConfig(
+            FixedSchedule(self.routes, {LINK: 4, RELAY: 4}, 4, lan_peers=lan_peers,
+                          relay_links=frozenset(relay_links) | set(relay_routes.values()),
+                          relay_routes=relay_routes),
+            {LINK: PROFILE, RELAY: PROFILE},
+        )
 
     def client(self):
         return ControllerClient(f"http://127.0.0.1:{self.controller.port}", allow_http=True)
@@ -146,11 +158,11 @@ class Lab(unittest.TestCase):
         downloads = self.root / f"downloads-{name}"
         downloads.mkdir()
         defaults = dict(
-            adapters=lambda link: self.croc.node(name) if link == LINK else None,
-            budgets={LINK: BUDGET}, rx_slots=1, tx_slots=1, download_dir=downloads,
+            adapters=lambda link: self.croc.node(name) if link in (LINK, RELAY) else None,
+            budgets={LINK: BUDGET, RELAY: BUDGET}, relay_links=frozenset({RELAY}),
+            rx_slots=1, tx_slots=1, download_dir=downloads,
             max_source_bytes=1 << 20, heartbeat_s=0.2, poll_s=0.05, status_s=0.2,
             piece_size=PIECE, batch_size=BATCH,
-            enable_synthetic_links=True,
         )
         defaults.update(options)
         return NodeAgent(store, self.client(), **defaults)
@@ -185,7 +197,7 @@ async def drive(agents, until, *, timeout=20.0):
     raise AssertionError("Condition not reached before the deadline")
 
 
-class AgentFlowTests(Lab):
+class EnrolledLab(Lab):
     async def enrolled(self, *names, **options):
         agents = []
         for name in names:
@@ -194,6 +206,8 @@ class AgentFlowTests(Lab):
             agents.append(agent)
         return agents
 
+
+class AgentFlowTests(EnrolledLab):
     def test_rx_waits_for_local_consent_and_never_spawns_for_unknown_jobs(self):
         async def scenario():
             a, b = await self.enrolled("a", "b")
@@ -262,7 +276,8 @@ class AgentFlowTests(Lab):
 
         async def scenario():
             a, b = await self.enrolled("a", "b", b={
-                "enable_synthetic_links": False, "adapters": unexpected_adapter,
+                # The legacy controller treats LINK as direct, the Node knows it relays.
+                "relay_links": frozenset({LINK}), "adapters": unexpected_adapter,
             })
             self.connect(a, b)
             self.routes[a.credentials.device_id, b.credentials.device_id] = LINK
@@ -454,7 +469,7 @@ class AgentFlowTests(Lab):
 
 
 class RelayDispatchTests(Lab):
-    enable_synthetic_dispatch = False
+    controller_relay_links = frozenset({LINK})
 
     def test_offer_acceptance_cannot_issue_relay_lease_or_unlock_existing_assignment(self):
         async def scenario():
@@ -474,7 +489,8 @@ class RelayDispatchTests(Lab):
             # Simulate an assignment already persisted by an older scheduler.
             with self.runtime.transaction() as registry:
                 assignment_id, = issue_assignments(
-                    registry, self.runtime.config.schedule, self.runtime.config.lease_profiles,
+                    registry, replace(self.runtime.config.schedule, relay_links=frozenset()),
+                    self.runtime.config.lease_profiles,
                 )
             self.assertEqual(b.client.get("/v1/devices/me/assignments")["assignments"], [])
             with self.assertRaises(ControllerError) as denied:
@@ -606,7 +622,7 @@ class EndToEndTests(Lab):
 
         wait(lambda: active_peers() == {ids["b"], ids["c"]})
 
-        for source, target in (("a", "b"), ("a", "c"), ("b", "c"), ("c", "b")):
+        for source, target in (("a", "b"), ("b", "c"), ("c", "b")):
             self.routes[ids[source], ids[target]] = LINK
         self.runtime.config = self.config(lan_peers=(ids["b"], ids["c"]))
 
@@ -635,6 +651,12 @@ class EndToEndTests(Lab):
             browser.post(f"/api/offers/{offer['offer_id']}/decision",
                          {"decision": "ACCEPT", "allow_forward": forward})
 
+        # Require a real B-to-C hop before enabling the source fallback. Otherwise
+        # the source can finish all four tiny batches while B's TX slot is busy.
+        wait(lambda: self.row("SELECT 1 FROM assignments WHERE job_id = ? AND source_device_id = ? "
+                              "AND target_device_id = ? AND state = 'ACKED'", (job_id, ids["b"], ids["c"])))
+        self.routes[ids["a"], ids["c"]] = LINK
+
         def done(browser):
             jobs = [job for job in browser.state()["jobs"] if job["job_id"] == job_id]
             return jobs and jobs[0]["progress"]["file_verified"] and jobs[0]["progress"]["receipt"] == "sent"
@@ -647,11 +669,13 @@ class EndToEndTests(Lab):
         source_view = wait(lambda: next((job for job in a.state()["jobs"] if job["job_id"] == job_id
                                          and job["progress"]["outcome"] == "complete"), None))
         self.assertEqual(source_view["progress"]["verified_bytes"], len(payload))
+        # The source keeps progress apart for each target.
+        per_target = {target["device_id"]: target for target in source_view["targets"]}
+        self.assertEqual(set(per_target), {ids["b"], ids["c"]})
+        for target in per_target.values():
+            self.assertEqual((target["progress"]["verified_bytes"], target["progress"]["outcome"],
+                              target["relay"]), (len(payload), "complete", None))
 
-        # B forwarded verified batches to C over the LAN link.
-        forwarded = self.row("SELECT count(*) FROM assignments WHERE source_device_id = ? "
-                             "AND target_device_id = ? AND state = 'ACKED'", (ids["b"], ids["c"]))[0]
-        self.assertGreater(forwarded, 0)
         self.assertEqual(self.row("SELECT count(*) FROM assignments WHERE source_device_id = ? "
                                   "AND state = 'ACKED'", (ids["c"],))[0], 0)
         for name in "abc":
@@ -676,6 +700,80 @@ class EndToEndTests(Lab):
             mode = (self.root / name / CREDENTIALS_NAME).stat().st_mode & 0o777
             if os.name != "nt":
                 self.assertEqual(mode, 0o600)
+
+
+    def test_source_shows_offer_states_while_job_remains_open(self):
+        nodes = {name: self.node(name) for name in "abcd"}
+        ids = {name: tab.post("/api/enroll", {"enrollment_code": self.enrollment_code(),
+                                             "display_name": name.upper()})["device_id"]
+               for name, (_, tab) in nodes.items()}
+        for name in "bcd":
+            self.pair(nodes["a"], nodes[name])
+        a, b, c, d = (nodes[name][1] for name in "abcd")
+
+        page = None
+        try:
+            from playwright.sync_api import expect, sync_playwright
+        except ImportError:
+            pass
+        else:
+            playwright = self.enterContext(sync_playwright())
+            browser = self.enterContext(playwright.chromium.launch(
+                executable_path=os.environ.get("RATATOSS_TEST_CHROMIUM")))
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{a.port}/")
+
+        fixture = self.source_file(30)
+
+        def submit(*names):
+            return a.post("/api/jobs", {"path": str(fixture), "target_device_ids": [ids[name] for name in names]})
+
+        def decide(tab, decision):
+            offer = wait(lambda: next((offer for offer in tab.state()["offers"] if offer["state"] == "PENDING"), None))
+            tab.post(f"/api/offers/{offer['offer_id']}/decision", {"decision": decision, "allow_forward": False})
+
+        def source_view(job_id):
+            return next((job for job in a.state()["jobs"] if job["job_id"] == job_id), {})
+
+        job_id = submit("b", "c", "d")["job_id"]
+        decide(c, "ACCEPT")
+        decide(d, "DECLINE")
+        states = {ids["b"]: "PENDING", ids["c"]: "ACCEPTED", ids["d"]: "DECLINED"}
+
+        def open_job_with_three_states():
+            view = source_view(job_id)
+            observed = {target["device_id"]: target["state"] for target in view.get("targets", ())}
+            return view if observed == states else None
+
+        view = wait(open_job_with_three_states)
+        self.assertEqual((view["state"], view["progress"]["outcome"]), ("OPEN", "open"))
+        outcomes = {target["state"]: target["progress"]["outcome"] for target in view["targets"]}
+        self.assertEqual(outcomes, {"PENDING": "open", "ACCEPTED": "open", "DECLINED": "closed"})
+        if page:
+            job = page.locator(f'[data-id="{job_id}"]')
+            partial_status = job.locator(".rt-transfer-status").filter(has_text="Hoàn tất một phần")
+            for name, label in (("b", "Chờ đồng ý"), ("c", "Đã đồng ý"), ("d", "Từ chối")):
+                card = job.locator(f'[data-device="{ids[name]}"] .job-target-name')
+                expect(card).to_have_text(f"{name.upper()} · {label}")
+            expect(partial_status).to_have_count(0)
+
+        self.routes[ids["a"], ids["c"]] = LINK
+        wait(lambda: any(target["device_id"] == ids["c"] and target["state"] == "VERIFIED"
+                         for target in source_view(job_id).get("targets", ())))
+        decide(b, "DECLINE")
+        wait(lambda: source_view(job_id).get("progress", {}).get("outcome") == "partial")
+        if page:
+            expect(partial_status).to_have_count(1)
+            expect(job.locator(".job-progress .rt-transfer-status")).to_have_text("Hoàn tất một phần")
+            expect(job.get_by_text("1 / 3 đích xác minh", exact=True)).to_be_visible()
+
+        no_delivery_job = submit("d")["job_id"]
+        decide(d, "DECLINE")
+        wait(lambda: source_view(no_delivery_job).get("progress", {}).get("outcome") == "no_delivery")
+        if page:
+            failed = page.locator(f'[data-id="{no_delivery_job}"]')
+            expect(failed.locator(".job-progress .rt-transfer-status")).to_have_text("Không có đích nào hoàn tất")
+            expect(failed.get_by_text("Hoàn tất một phần", exact=True)).to_have_count(0)
 
 
 class _StubAgent:
@@ -732,6 +830,62 @@ class LocalApiGuardTests(unittest.TestCase):
                 self.assertTrue(response.getheader("content-type").startswith(media))
 
 
+class RelayDialogTests(unittest.TestCase):
+    def test_modal_keeps_keyboard_focus_through_a_poll(self):
+        try:
+            from playwright.sync_api import expect, sync_playwright
+        except ImportError:
+            self.skipTest("Install Playwright and Chromium to run the browser regression")
+
+        offer_id = str(uuid4())
+        progress = {"outcome": "open", "activity": [], "verified_bytes": 0, "total_bytes": 1}
+
+        class Agent(_StubAgent):
+            refreshed = False
+
+            async def snapshot(self):
+                target = {
+                    "job_id": "target", "role": "TARGET", "offer_id": offer_id, "state": "OPEN",
+                    "file_name": "incoming.bin", "progress": progress,
+                    "relay_proposal": {"relay_profile": RELAY, "reason": "NO_DIRECT_ROUTE",
+                                       "confirmed": bool(self.calls)},
+                }
+                source = {"job_id": "source", "role": "SOURCE", "state": "OPEN",
+                          "file_name": "outgoing.bin", "progress": progress}
+                return {
+                    "device": {"enrolled": True, "controller": "online", "links": [RELAY],
+                               "rx_slots": 1, "tx_slots": 1, "rx_active": 0, "tx_active": 0},
+                    "offers": [], "pairs": [],
+                    "jobs": [source, target] if self.refreshed else [target, source],
+                }
+
+            async def confirm_relay(self, offer, profile):
+                self.calls.append((offer, profile))
+                return {"state": "CONFIRMED"}
+
+        agent = Agent()
+        server = NodeServer(lambda: agent)
+        self.addCleanup(server.close)
+        with sync_playwright() as playwright:
+            with playwright.chromium.launch(executable_path=os.environ.get("RATATOSS_TEST_CHROMIUM")) as browser:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{server.port}/")
+                page.get_by_role("button", name="Chuyển đường truyền").click()
+                confirm = page.get_by_role("button", name="Xác nhận chuyển")
+                expect(confirm).to_be_focused()
+
+                agent.refreshed = True
+                jobs = page.locator("#danh-sach-tien-do > .rt-transfer-item")
+                expect(jobs.first).to_have_attribute("data-id", "source")
+                expect(page.locator("dialog:modal")).to_be_visible()
+                expect(confirm).to_be_focused()
+
+                with page.expect_response(lambda response: response.url.endswith(f"/api/offers/{offer_id}/relay")) as sent:
+                    page.keyboard.press("Enter")
+                self.assertTrue(sent.value.ok)
+                self.assertEqual(agent.calls, [(offer_id, RELAY)])
+
+
 class ControllerContractTests(Lab):
     def test_source_may_propose_the_job_id_and_heartbeat_reports_new_epochs(self):
         a, b = self.client(), self.client()
@@ -769,6 +923,157 @@ class ControllerContractTests(Lab):
                 self.assertEqual(invalid.exception.status, 400)
 
 
+class _NoDirectPath:
+    async def send(self, *_args, **_kwargs):
+        raise CrocError("DIRECT_PATH_UNAVAILABLE")
+
+    async def receive(self, *_args, **_kwargs):
+        raise CrocError("DIRECT_PATH_UNAVAILABLE")
+
+
+class RelayConfirmationTests(EnrolledLab):
+    """ADR 0003: relay payload only after the affected target's own confirmation."""
+
+    def offer_ready(self, agent):
+        return any(offer["state"] == "PENDING" for offer in agent.offers)
+
+    def status(self, agent, job_id):
+        return agent.client.get(f"/v1/jobs/{job_id}/status")
+
+    def test_legacy_relay_config_starts_node_and_waits_for_the_targets_confirmation(self):
+        data = self.root / "b"
+        data.mkdir()
+        downloads = self.root / "downloads-b"
+        downloads.mkdir()
+        config = data / "node.toml"
+        legacy = (
+            '[controller]\nurl = "https://controller.lab:9443"\n'
+            f"[transfer]\ndownload_dir = {json.dumps(str(downloads))}\n"
+            f'[links.{RELAY}]\nrelay = "127.0.0.1:9009"\npassword_file = "relay.pass"\n'
+            'min_goodput_bps = 8000000\nsetup_ms = 2200\nverify_commit_ms = 400\nmargin_ms = 500\n'
+            'adapter_timeout_ms = 180000\n'
+        )
+        config.write_text(legacy, encoding="utf-8")
+        (data / "relay.pass").write_text("synthetic-test-password", encoding="utf-8")
+        adapter = self.enterContext(patch("ratatoss.transport.CrocAdapter", return_value=self.croc.node("b")))
+        with (
+            patch("ratatoss.app.create_app", wraps=create_app) as create,
+            patch("ratatoss.controller_client.ControllerClient", return_value=self.client()),
+        ):
+            prepare_node(NodeSettings(8765, data), 8765, config, bundled_croc=self.root / "croc.exe")
+            b = create.call_args.args[1]
+        self.addCleanup(b.store.close)
+        self.assertEqual(b.relay_links, {RELAY})
+
+        async def scenario():
+            a, = await self.enrolled("a")
+            await b.enroll(self.enrollment_code(), "B")
+            self.connect(a, b)
+            self.routes[a.credentials.device_id, b.credentials.device_id] = RELAY
+            self.runtime.config = self.config(relay_links={RELAY})
+            path = self.source_file(2 * BATCH)
+            job_id = (await a.create_job(path, [b.credentials.device_id]))["job_id"]
+            await drive([a, b], lambda: self.offer_ready(b))
+            offer_id = b.offers[0]["offer_id"]
+            await b.decide_offer(offer_id, "ACCEPT", False)
+            await drive([a, b], lambda: (self.status(b, job_id)["target"].get("relay_proposal") or {})
+                        .get("reason") == "NO_DIRECT_ROUTE")
+            await drive([a, b], lambda: any(job.get("relay_proposal") for job in
+                                            [b._job_view(j) for j in b.store.list_jobs()]))
+            self.assertIsNone(self.row("SELECT 1 FROM assignments"))
+            self.assertEqual(self.status(b, job_id)["target"]["relay_proposal"],
+                             {"relay_profile": RELAY, "reason": "NO_DIRECT_ROUTE", "confirmed": False})
+            self.assertEqual(self.status(a, job_id)["targets"][0]["relay"], "WAITING_CONFIRMATION")
+
+            # A stale RX assignment must also be stopped by the upgraded Node.
+            await drive([a, b], lambda: job_id in b.reconciled)
+            assignment = {
+                "assignment_id": str(uuid4()), "role": "RX", "state": "OFFERED", "job_id": job_id,
+                "batch_id": 0, "relay_profile": RELAY, "manifest_sha256": b.store.local_job(
+                    job_id)["manifest"].manifest_sha256(),
+            }
+            with patch.object(b, "_report_failure") as report:
+                await b._accept_assignment(assignment, time.monotonic())
+            report.assert_awaited_once_with(assignment["assignment_id"], "NO_SLOT")
+            adapter.assert_not_called()
+
+            # Only the target may confirm, and only a profile actually offered to it.
+            with self.assertRaises(ControllerError) as other:
+                a.client.post(f"/v1/offers/{offer_id}/relay-consent", {"relay_profile": RELAY}, key=str(uuid4()))
+            self.assertEqual(other.exception.status, 404)
+            with self.assertRaises(ControllerError) as unknown:
+                b.client.post(f"/v1/offers/{offer_id}/relay-consent", {"relay_profile": LINK}, key=str(uuid4()))
+            self.assertEqual(unknown.exception.status, 409)
+            with self.assertRaises(Exception) as stale:
+                await b.confirm_relay(offer_id, "old-relay")
+            self.assertEqual(stale.exception.code, "STALE_RELAY_PROPOSAL")
+            self.assertIsNone(self.row("SELECT 1 FROM relay_consents"))
+
+            confirmed = await b.confirm_relay(offer_id, RELAY)
+            again = b.client.post(f"/v1/offers/{offer_id}/relay-consent", {"relay_profile": RELAY},
+                                  key=str(uuid4()))
+            self.assertEqual(again["confirmed_at"], confirmed["confirmed_at"])
+            await drive([a, b], lambda: b.store.local_job(job_id)["delivery_state"] == "PUBLISHED")
+            delivered = Path(b.store.local_job(job_id)["delivery_path"])
+            self.assertEqual(delivered.read_bytes(), path.read_bytes())
+            consent_ms = self.row("SELECT confirmed_at_ms FROM relay_consents")[0]
+            self.assertEqual(self.row("SELECT count(*) FROM assignments WHERE created_at_ms < ?",
+                                      (consent_ms,))[0], 0)
+
+        asyncio.run(scenario())
+        adapter.assert_called_once()
+        profile = adapter.call_args.args[2]
+        self.assertEqual((profile.endpoint, profile.transport, profile.direct_only),
+                         ("127.0.0.1:9009", "relay", False))
+        self.assertEqual(config.read_text(encoding="utf-8"), legacy)
+
+    def test_failed_direct_attempts_offer_relay_only_to_the_affected_target(self):
+        async def scenario():
+            factories = {
+                "b": lambda link: _NoDirectPath() if link == LINK else self.croc.node("b"),
+            }
+            a, b, c = await self.enrolled("a", "b", "c", b={"adapters": factories["b"]})
+            self.connect(a, b)
+            self.connect(a, c)
+            ids = {name: agent.credentials.device_id for name, agent in zip("abc", (a, b, c))}
+            self.routes[ids["a"], ids["b"]] = LINK
+            self.routes[ids["a"], ids["c"]] = LINK
+            self.runtime.config = self.config(relay_routes={(ids["a"], ids["b"]): RELAY})
+            path = self.source_file(BATCH + 5)
+            job_id = (await a.create_job(path, [ids["b"], ids["c"]]))["job_id"]
+            for agent in (b, c):
+                await drive([a, b, c], lambda: self.offer_ready(agent))
+                await agent.decide_offer(agent.offers[0]["offer_id"], "ACCEPT", False)
+            await drive([a, b, c], lambda: (self.status(b, job_id)["target"].get("relay_proposal") or {})
+                        .get("reason") == "DIRECT_PATH_UNAVAILABLE")
+            await drive([a, b, c], lambda: c.store.local_job(job_id)["delivery_state"] == "PUBLISHED")
+            self.assertIsNone(self.status(c, job_id)["target"]["relay_proposal"])
+            self.assertEqual(self.row("SELECT count(*) FROM assignments WHERE target_device_id = ? "
+                                      "AND state = 'FAILED'", (ids["b"],))[0], 3)
+            self.assertIsNone(self.row("SELECT 1 FROM assignments WHERE relay_profile = ?", (RELAY,)))
+            self.assertEqual(self.croc.spawns["b", "RX"], 0)
+
+            await drive([a, b, c], lambda: b.statuses.get(job_id, {}).get("target", {}).get("relay_proposal"))
+            await b.confirm_relay(b.store.local_job(job_id)["offer_id"], RELAY)
+            await drive([a, b, c], lambda: b.store.local_job(job_id)["delivery_state"] == "PUBLISHED")
+            self.assertEqual(Path(b.store.local_job(job_id)["delivery_path"]).read_bytes(), path.read_bytes())
+            self.assertIsNotNone(self.row("SELECT 1 FROM assignments WHERE target_device_id = ? "
+                                          "AND relay_profile = ? AND state = 'ACKED'", (ids["b"], RELAY)))
+
+        asyncio.run(scenario())
+
+    def test_controller_schema_one_gains_the_relay_consent_table(self):
+        path = self.root / "old-controller.sqlite3"
+        with closing(open_database(path, "controller")) as db:
+            db.execute("DROP TABLE relay_consents")
+            db.execute("PRAGMA user_version = 1")
+            db.commit()
+        with closing(open_database(path, "controller")) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertIsNotNone(db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'relay_consents'").fetchone())
+
+
 class HelperTests(unittest.TestCase):
     def test_file_names_are_safe_and_never_replace_existing_files(self):
         self.assertEqual(safe_file_name('a<b>:c?.txt'), "a_b__c_.txt")
@@ -778,6 +1083,28 @@ class HelperTests(unittest.TestCase):
             root = Path(directory)
             (root / "x.bin").write_bytes(b"")
             self.assertEqual(free_destination(root, "x.bin").name, "x (1).bin")
+
+    def test_one_node_selects_a_separate_croc_for_each_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            regular, patched = root / "croc.exe", root / "croc-direct.exe"
+            path = root / "node.toml"
+            budget = ('endpoint = "localhost:9009"\ntransport = "derp"\nmin_goodput_bps = 8000000\n'
+                      'setup_ms = 20\nverify_commit_ms = 2\nmargin_ms = 5\nadapter_timeout_ms = 1000\n')
+            links = f"[links.relay]\n{budget}[links.direct]\n{budget}direct_only = true\n"
+            header = '[controller]\nurl = "https://controller.lab"\n[croc]\n'
+            path.write_text(header + links, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "separate croc.direct_only_executable"):
+                NodeConfig.load(path, bundled_croc=regular)
+            path.write_text(header + f"direct_only_executable = '{patched}'\n" + links, encoding="utf-8")
+            config = NodeConfig.load(path, bundled_croc=regular)
+            with patch("ratatoss.transport.CrocAdapter") as build:
+                adapter = config.croc_adapters(root / "work")
+                adapter("direct")
+                adapter("relay")
+                adapter("direct")
+                calls = [(call.args[0], call.args[2].direct_only) for call in build.call_args_list]
+                self.assertEqual(calls, [(patched, True), (regular, False)])
 
     def test_node_config_rejects_insecure_controllers_and_resolves_relative_files(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -793,7 +1120,7 @@ class HelperTests(unittest.TestCase):
                 '[controller]\nurl = "https://controller.lab:9443"\nca_file = "ca.pem"\n'
                 '[transfer]\nrx_slots = 1\ntx_slots = 0\n'
                 '[croc]\nexecutable = "' + str(root / "croc.exe").replace("\\", "\\\\") + '"\n'
-                '[links.lab-lan]\nrelay = "192.168.1.10:9009"\npassword_file = "relay.pass"\n'
+                '[links.lab-lan]\nendpoint = "192.168.1.10:9009"\npassword_file = "relay.pass"\n'
                 'min_goodput_bps = 8000000\nsetup_ms = 2200\nverify_commit_ms = 400\nmargin_ms = 500\n'
                 'adapter_timeout_ms = 180000\n', encoding="utf-8")
             bundled = root / "packaged" / "croc.exe"
@@ -804,6 +1131,21 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(loaded.links["lab-lan"].password_file, root / "relay.pass")
             self.assertNotIn("relay.pass", repr(loaded.links["lab-lan"]))
             self.assertEqual(set(loaded.budgets()), {"lab-lan"})
+            # Every link relays unless it runs the direct-only profile of #89.
+            self.assertEqual(loaded.relay_links(), {"lab-lan"})
+            direct = config.read_text(encoding="utf-8").replace(
+                'password_file = "relay.pass"\n', 'transport = "derp"\ndirect_only = true\n')
+            config.write_text(direct, encoding="utf-8")
+            self.assertEqual(NodeConfig.load(config).relay_links(), frozenset())
+            config.write_text(direct.replace('transport = "derp"\n', ""), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "direct_only needs transport derp"):
+                NodeConfig.load(config)
+            config.write_text(direct.replace("direct_only = true\n", ""), encoding="utf-8")
+            self.assertIsNone(NodeConfig.load(config).links["lab-lan"].password_file)
+            config.write_text(direct.replace('transport = "derp"\ndirect_only = true\n', ""), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "password_file is required"):
+                NodeConfig.load(config)
+            config.write_text(direct, encoding="utf-8")
             without_executable = [line for line in config.read_text(encoding="utf-8").splitlines()
                                   if line != "[croc]" and not line.startswith("executable = ")]
             config.write_text("\n".join(without_executable), encoding="utf-8")

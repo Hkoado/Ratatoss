@@ -140,9 +140,8 @@
       root = element("div", "rt-transfer-item");
       root.dataset.id = id;
       roots.set(id, root);
+      container.querySelector(":scope > .hint")?.remove();
     }
-    container.querySelector(".hint")?.remove();
-    container.append(root);
     return root;
   }
 
@@ -153,7 +152,7 @@
         roots.delete(id);
       }
     }
-    if (!roots.size && !container.querySelector(".hint")) container.append(element("p", "hint", empty));
+    if (!roots.size && !container.querySelector(":scope > .hint")) container.append(element("p", "hint", empty));
   }
 
   function renderOffers(offers) {
@@ -162,18 +161,24 @@
     for (const offer of offers) {
       ids.add(offer.offer_id);
       const view = { ...offer, ...(pending.get(offer.offer_id) || {}) };
-      ui().renderOffer(keyed(container, offerRoots, offer.offer_id), view);
+      const root = keyed(container, offerRoots, offer.offer_id);
+      container.append(root);
+      ui().renderOffer(root, view);
     }
     prune(container, offerRoots, ids, "Chưa có lượt gửi đến.");
   }
 
   function renderJobs(jobs) {
     const container = $("danh-sach-tien-do");
-    const ids = new Set();
+    const ordered = [];
     for (const job of jobs) {
-      ids.add(job.job_id);
       const root = keyed(container, progressRoots, job.job_id);
-      const header = root.querySelector(".job-header") || element("div", "job-header");
+      ordered.push(root);
+      if (!root.firstElementChild) {
+        root.append(element("div", "job-header"), element("div", "job-relay"),
+          element("div", "job-progress"), element("div", "job-targets"));
+      }
+      const [header, relay, body, targets] = root.children;
       header.replaceChildren(element("strong", null, job.file_name), " · ",
         job.role === "SOURCE" ? "Gửi đi" : "Nhận về");
       if (job.state === "UNPUBLISHED") header.append(element("p", "hint", "Chưa công bố tới điều phối. Node sẽ thử lại."));
@@ -184,11 +189,99 @@
         cancel.addEventListener("click", () => act(() => post(`/api/jobs/${job.job_id}/cancel`), "Đã hủy lượt gửi."));
         header.append(" ", cancel);
       }
-      const body = root.querySelector(".job-progress") || element("div", "job-progress");
-      root.replaceChildren(header, body);
+      renderRelay(relay, job);
       ui().renderProgress(body, job.progress);
+      renderTargetProgress(targets, job);
     }
-    prune(container, progressRoots, ids, "Chưa có lượt truyền.");
+    prune(container, progressRoots, new Set(jobs.map((job) => job.job_id)), "Chưa có lượt truyền.");
+    let next = container.firstElementChild;
+    for (const root of ordered) {
+      // Reorder siblings around an open dialog so its modal state and focus survive.
+      if (root !== next && !root.querySelector("dialog[open]")) container.insertBefore(root, next);
+      next = root.nextElementSibling;
+    }
+  }
+
+  const relayReasons = {
+    NO_DIRECT_ROUTE: "Không có tuyến trực tiếp được cấu hình tới máy này.",
+    DIRECT_PATH_UNAVAILABLE: "Hai máy không thiết lập được kết nối trực tiếp.",
+    TRANSPORT_TIMEOUT: "Các lần thử trực tiếp hết thời gian.",
+    LEASE_EXPIRED: "Các lần thử trực tiếp hết hạn trước khi hoàn tất.",
+  };
+
+  // Rebuild only when the proposal changes so an open dialog keeps its step and focus.
+  function renderRelay(box, job) {
+    const proposal = job.role === "TARGET" ? job.relay_proposal : null;
+    const key = proposal ? `${proposal.relay_profile}|${proposal.reason}|${proposal.confirmed}` : "";
+    if (box.dataset.key === key) return;
+    box.dataset.key = key;
+    box.replaceChildren();
+    if (!proposal) return;
+    if (proposal.confirmed) {
+      box.append(element("p", "hint", `Đã xác nhận chuyển qua đường ${proposal.relay_profile}.`));
+      return;
+    }
+    box.append(element("p", "notice", "Chưa thiết lập được đường trực tiếp"),
+      element("p", "hint", relayReasons[proposal.reason] || `Lý do: ${proposal.reason}`));
+    const open = element("button", null, "Chuyển đường truyền");
+    open.type = "button";
+    const dialog = element("dialog", "relay-dialog");
+    dialog.append(element("p", null, `Đường được đề nghị: ${proposal.relay_profile}. Dữ liệu còn thiếu `
+      + "sẽ đi qua máy chủ chuyển tiếp. Các phần đã xác minh được giữ nguyên."));
+    const confirm = element("button", null, "Xác nhận chuyển");
+    confirm.type = "button";
+    const wait = element("button", "secondary", "Tiếp tục chờ");
+    wait.type = "button";
+    wait.addEventListener("click", () => {
+      dialog.close();
+      open.focus();
+    });
+    confirm.addEventListener("click", () => {
+      dialog.close();
+      act(() => post(`/api/offers/${job.offer_id}/relay`, { relay_profile: proposal.relay_profile }),
+        "Đã xác nhận chuyển đường truyền.");
+    });
+    dialog.append(confirm, " ", wait);
+    open.addEventListener("click", () => {
+      dialog.showModal();
+      confirm.focus();
+    });
+    box.append(open, dialog);
+  }
+
+  const targetStates = {
+    PENDING: "Chờ đồng ý",
+    ACCEPTED: "Đã đồng ý",
+    VERIFIED: "Đã xác minh",
+    DECLINED: "Từ chối",
+    EXPIRED: "Hết hạn",
+    REVOKED: "Đã thu hồi",
+    WITHDRAWN: "Đã rút",
+    CANCELED: "Đã hủy",
+  };
+
+  function renderTargetProgress(box, job) {
+    const targets = job.role === "SOURCE" ? job.targets || [] : [];
+    const seen = new Set();
+    for (const target of targets) {
+      seen.add(target.device_id);
+      let item = box.querySelector(`[data-device="${CSS.escape(target.device_id)}"]`);
+      if (!item) {
+        item = element("div", "job-target");
+        item.dataset.device = target.device_id;
+        item.append(element("p", "job-target-name"), element("div", "job-target-progress"));
+        box.append(item);
+      }
+      const name = item.querySelector(".job-target-name");
+      name.textContent = target.device_name || target.device_id;
+      const status = targetStates[target.state];
+      if (status) name.append(" · ", status);
+      if (target.relay === "WAITING_CONFIRMATION") name.append(" · Chờ máy nhận xác nhận chuyển đường truyền");
+      ui().renderProgress(item.querySelector(".job-target-progress"), target.progress);
+    }
+    for (const item of [...box.children]) {
+      if (!seen.has(item.dataset.device)) item.remove();
+    }
   }
 
   function render(state) {

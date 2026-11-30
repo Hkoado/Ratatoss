@@ -3,12 +3,18 @@
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from itertools import groupby
 from uuid import uuid4
 
 from .leases import LeaseProfile, maintain_dispatchable_leases
-from .registry import HEARTBEAT_TIMEOUT_MS, Registry
+from .registry import HEARTBEAT_TIMEOUT_MS, Registry, RegistryError, utc
 
 PREPARE_LEASE_MS = 30_000
+# After this many consecutive direct failures on a route, pause direct attempts
+# for DIRECT_RETRY_MS and offer the target a relay if one is configured.
+DIRECT_ATTEMPTS = 3
+DIRECT_RETRY_MS = 60_000
+DIRECT_FAILURES = {"DIRECT_PATH_UNAVAILABLE", "TRANSPORT_TIMEOUT", "LEASE_EXPIRED"}
 
 
 @dataclass(frozen=True)
@@ -21,6 +27,21 @@ class FixedSchedule:
     lan_peers: tuple[str, str] | None = None
     # Per-target alternatives in order of preference, after the primary path.
     fallbacks: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
+    # Links whose payload may traverse a relay. They need the target's confirmation.
+    relay_links: frozenset[str] = frozenset()
+    # Optional relay link per device pair, used after direct paths are exhausted.
+    relay_routes: Mapping[tuple[str, str], str] = field(default_factory=dict)
+
+    def direct_link(self, source: str, target: str) -> str | None:
+        link = self.routes.get((source, target))
+        return link if link is not None and link not in self.relay_links else None
+
+    def relay_link(self, source: str, target: str) -> str | None:
+        link = self.relay_routes.get((source, target))
+        if link is None:
+            primary = self.routes.get((source, target))
+            link = primary if primary in self.relay_links else None
+        return link
 
     def sources(self, origin: str, target: str, batch_id: int) -> tuple[str, ...]:
         preferred = origin
@@ -64,6 +85,7 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
         "AND a.state IN ('OFFERED', 'RUNNING')) "
         "ORDER BY j.created_at_ms, j.job_id, b.batch_id, o.rowid"
     )
+    chooser = _RouteChooser(registry, schedule, profiles)
     issued = []
     for target in targets:
         receiver = devices.get(target["target"])
@@ -72,7 +94,7 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
         job_id, batch_id = target["job_id"], target["batch_id"]
         choices = schedule.sources(target["origin"], target["target"], batch_id)
         if choices and _wait_for_forwarder(
-            registry, schedule, profiles, devices, link_usage, target, choices[0],
+            registry, schedule, chooser, devices, link_usage, target, choices[0],
         ):
             continue
         previous = registry.row(
@@ -82,13 +104,14 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
         if previous and previous["source_device_id"] in choices:
             previous_source = previous["source_device_id"]
             choices = tuple(source for source in choices if source != previous_source) + (previous_source,)
-        for source in choices:
-            route = _usable_route(schedule, profiles, source, target["target"], target["size_bytes"])
+        routes = [(source, chooser.choose(job_id, source, target["target"], target["size_bytes"]))
+                  for source in choices]
+        for source, route in sorted(routes, key=lambda pair: pair[1] in schedule.relay_links):
             sender = devices.get(source)
             if (
                 sender is None or sender["tx_free"] == 0 or route is None
                 or link_usage[route] >= schedule.link_slots.get(route, 0)
-                or not _can_send(registry, job_id, source, batch_id, sender["connection_epoch"])
+                or not _can_send(registry, job_id, source, batch_id)
             ):
                 continue
             assignment_id = str(uuid4())
@@ -113,17 +136,177 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
     return issued
 
 
-def _usable_route(schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
-                  source: str, target: str, batch_bytes: int) -> str | None:
-    link = schedule.routes.get((source, target))
+def _fits(schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile], link: str | None,
+          batch_bytes: int) -> bool:
     if link is None or not schedule.link_slots.get(link, 0):
-        return None
+        return False
     profile = profiles.get(link)
-    return link if profile is not None and profile.fits(batch_bytes) else None
+    return profile is not None and profile.fits(batch_bytes)
+
+
+def relay_confirmed(registry: Registry, job_id: str, target: str, link: str) -> bool:
+    return registry.row(
+        "SELECT 1 FROM relay_consents c JOIN offers o USING (offer_id) WHERE o.job_id = ? "
+        "AND o.target_device_id = ? AND o.state = 'ACCEPTED' AND c.relay_profile = ?",
+        (job_id, target, link),
+    ) is not None
+
+
+class _RouteChooser:
+    """Pick the link for one hop: direct first, relay only after the target confirmed it."""
+
+    def __init__(self, registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile]):
+        self.registry = registry
+        self.schedule = schedule
+        self.profiles = profiles
+        self._pauses: dict[tuple[str, str, str, str], str | None] = {}
+
+    def pause_reason(self, job_id: str, source: str, target: str, link: str) -> str | None:
+        key = (job_id, source, target, link)
+        if key not in self._pauses:
+            rows = self.registry.rows(
+                "SELECT a.closed_at_ms, CASE WHEN a.ack_processed_at_ms IS NOT NULL THEN 'ACKED' "
+                "WHEN a.state = 'EXPIRED' THEN 'LEASE_EXPIRED' ELSE "
+                "(SELECT u.result_code FROM audit u WHERE u.assignment_id = a.assignment_id "
+                "ORDER BY u.event_id DESC LIMIT 1) END AS code "
+                "FROM assignments a WHERE a.job_id = ? AND a.source_device_id = ? "
+                "AND a.target_device_id = ? AND a.relay_profile = ? "
+                "AND a.state IN ('ACKED', 'FAILED', 'EXPIRED') "
+                "ORDER BY max(a.closed_at_ms, coalesce(a.ack_processed_at_ms, 0)) DESC, a.rowid DESC LIMIT ?",
+                (*key, DIRECT_ATTEMPTS),
+            )
+            reason = None
+            if (len(rows) == DIRECT_ATTEMPTS
+                    and self.registry.now_ms - rows[0]["closed_at_ms"] < DIRECT_RETRY_MS
+                    and all(row["code"] in DIRECT_FAILURES for row in rows)):
+                reason = rows[0]["code"]
+            self._pauses[key] = reason
+        return self._pauses[key]
+
+    def choose(self, job_id: str, source: str, target: str, batch_bytes: int) -> str | None:
+        direct = self.schedule.direct_link(source, target)
+        if _fits(self.schedule, self.profiles, direct, batch_bytes) and not self.pause_reason(
+            job_id, source, target, direct,
+        ):
+            return direct
+        relay = self.schedule.relay_link(source, target)
+        if _fits(self.schedule, self.profiles, relay, batch_bytes) and relay_confirmed(
+            self.registry, job_id, target, relay,
+        ):
+            return relay
+        return None
+
+
+# Both assignment and proposal selection require a verified batch on an online,
+# reconciled origin or a peer that still has permission to forward it.
+_SENDABLE_INVENTORY = """
+    FROM inventory i JOIN job_members m USING (job_id, device_id)
+    JOIN devices d ON d.device_id = i.device_id JOIN jobs j USING (job_id)
+    JOIN job_batches b ON b.job_id = i.job_id AND b.batch_id = i.batch_id
+    LEFT JOIN offers o ON o.job_id = i.job_id AND o.target_device_id = i.device_id
+    WHERE i.job_id = ? AND d.revoked_at_ms IS NULL AND m.reconciled_epoch = d.connection_epoch
+    AND d.heartbeat_at_ms > ? AND d.heartbeat_at_ms <= ?
+    AND (j.source_device_id = i.device_id OR (o.state IN ('ACCEPTED','VERIFIED') AND o.allow_forward = 1))
+"""
+
+
+def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
+                   job_id: str, target: str) -> dict | None:
+    """Return the relay offer shown only to an affected target, or None.
+
+    A target sees it when it still misses batches, a relay link can reach it
+    and no direct path is usable or the latest direct attempts all failed.
+    """
+    offer = registry.row(
+        "SELECT o.offer_id, o.state, j.state AS job_state FROM offers o JOIN jobs j USING (job_id) "
+        "WHERE o.job_id = ? AND o.target_device_id = ?", (job_id, target),
+    )
+    if offer is None or offer["state"] != "ACCEPTED" or offer["job_state"] != "OPEN":
+        return None
+    holders = registry.rows(
+        "SELECT i.device_id, j.source_device_id AS origin, i.batch_id, b.size_bytes " + _SENDABLE_INVENTORY +
+        " AND NOT EXISTS (SELECT 1 FROM inventory t WHERE t.job_id = i.job_id "
+        "AND t.batch_id = i.batch_id AND t.device_id = ?) ORDER BY i.batch_id, i.device_id",
+        (job_id, registry.now_ms - HEARTBEAT_TIMEOUT_MS, registry.now_ms, target),
+    )
+    confirmed = {row["relay_profile"] for row in registry.rows(
+        "SELECT relay_profile FROM relay_consents WHERE offer_id = ?", (offer["offer_id"],))}
+    chooser = _RouteChooser(registry, schedule, profiles)
+    proposals = {}
+    for batch_id, group in groupby(holders, key=lambda row: row["batch_id"]):
+        batch = list(group)
+        sources = schedule.sources(batch[0]["origin"], target, batch_id)
+        reason = "NO_DIRECT_ROUTE"
+        relays = set()
+        for row in batch:
+            source = row["device_id"]
+            if source not in sources:
+                continue
+            direct = schedule.direct_link(source, target)
+            if _fits(schedule, profiles, direct, row["size_bytes"]):
+                reason = chooser.pause_reason(job_id, source, target, direct)
+                if reason is None:
+                    break
+            relay = schedule.relay_link(source, target)
+            if _fits(schedule, profiles, relay, row["size_bytes"]):
+                relays.add(relay)
+        else:
+            # One existing consent suffices for this batch.
+            for relay in relays & confirmed or relays:
+                proposals.setdefault(relay, reason)
+    if not proposals:
+        return None
+    profile = min(proposals, key=lambda link: (link in confirmed, link))
+    return {"relay_profile": profile, "reason": proposals[profile], "confirmed": profile in confirmed}
+
+
+def confirm_relay(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
+                  device_id: str, offer_id: str, relay_profile: object) -> dict:
+    """Record the target's own confirmation for one relay link of an accepted offer."""
+    offer = registry.row(
+        "SELECT o.offer_id, o.job_id, o.state, j.state AS job_state FROM offers o JOIN jobs j USING (job_id) "
+        "WHERE o.offer_id = ? AND o.target_device_id = ?", (offer_id, device_id),
+    )
+    if offer is None:
+        raise RegistryError(404)
+    if offer["state"] != "ACCEPTED" or offer["job_state"] != "OPEN":
+        raise RegistryError(409)
+    if not isinstance(relay_profile, str):
+        raise RegistryError(409)
+    previous = registry.row("SELECT confirmed_at_ms FROM relay_consents WHERE offer_id = ? AND relay_profile = ?",
+                            (offer_id, relay_profile))
+    if previous is None:
+        proposal = relay_proposal(registry, schedule, profiles, offer["job_id"], device_id)
+        if proposal is None or proposal["relay_profile"] != relay_profile:
+            raise RegistryError(409, "The relay profile is not currently proposed to this device.")
+        confirmed = registry.now_ms
+        registry.db.execute("INSERT INTO relay_consents VALUES (?, ?, ?)", (offer_id, relay_profile, confirmed))
+    else:
+        confirmed = previous["confirmed_at_ms"]
+    return {"offer_id": offer_id, "job_id": offer["job_id"], "relay_profile": relay_profile,
+            "state": "CONFIRMED", "confirmed_at": utc(confirmed)}
+
+
+def with_relay_state(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
+                     status: dict) -> dict:
+    """Add relay proposals to a job status: details for the target, a flag for the source."""
+    job_id = status["job_id"]
+    if status["view"] == "TARGET":
+        target = status["target"]
+        confirmations = sorted(row["relay_profile"] for row in registry.rows(
+            "SELECT relay_profile FROM relay_consents WHERE offer_id = ?", (target["offer_id"],)))
+        target.update(relay_proposal=relay_proposal(registry, schedule, profiles, job_id, target["device_id"]),
+                      relay_confirmations=confirmations)
+        return status
+    for target in status["targets"]:
+        proposal = relay_proposal(registry, schedule, profiles, job_id, target["device_id"])
+        target["relay"] = None if proposal is None else (
+            "CONFIRMED" if proposal["confirmed"] else "WAITING_CONFIRMATION")
+    return status
 
 
 def _wait_for_forwarder(registry: Registry, schedule: FixedSchedule,
-                        profiles: Mapping[str, LeaseProfile], devices: dict,
+                        chooser: _RouteChooser, devices: dict,
                         link_usage: Counter, target, preferred: str) -> bool:
     """Wait for a viable first hop that is already live or can be offered now."""
     origin = target["origin"]
@@ -131,12 +314,10 @@ def _wait_for_forwarder(registry: Registry, schedule: FixedSchedule,
         return False
     job_id, batch_id = target["job_id"], target["batch_id"]
     batch_bytes = target["size_bytes"]
-    first_link = _usable_route(schedule, profiles, origin, preferred, batch_bytes)
-    if first_link is None or _usable_route(
-        schedule, profiles, preferred, target["target"], batch_bytes,
-    ) is None:
+    first_link = chooser.choose(job_id, origin, preferred, batch_bytes)
+    if first_link is None or chooser.choose(job_id, preferred, target["target"], batch_bytes) is None:
         return False
-    if not _can_send(registry, job_id, origin, batch_id, devices[origin]["connection_epoch"]):
+    if not _can_send(registry, job_id, origin, batch_id):
         return False
     first_hop = registry.row(
         "SELECT EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = o.job_id "
@@ -161,13 +342,8 @@ def _wait_for_forwarder(registry: Registry, schedule: FixedSchedule,
     )
 
 
-def _can_send(registry: Registry, job_id: str, source: str, batch_id: int, epoch: int) -> bool:
+def _can_send(registry: Registry, job_id: str, source: str, batch_id: int) -> bool:
     return registry.row(
-        "SELECT 1 FROM inventory i JOIN job_members m USING (job_id, device_id) "
-        "JOIN jobs j USING (job_id) LEFT JOIN offers o ON o.job_id = i.job_id "
-        "AND o.target_device_id = i.device_id "
-        "WHERE i.job_id = ? AND i.device_id = ? AND i.batch_id = ? AND m.reconciled_epoch = ? "
-        "AND (j.source_device_id = i.device_id OR "
-        "(o.state IN ('ACCEPTED', 'VERIFIED') AND o.allow_forward = 1))",
-        (job_id, source, batch_id, epoch),
+        "SELECT 1 " + _SENDABLE_INVENTORY + " AND i.device_id = ? AND i.batch_id = ?",
+        (job_id, registry.now_ms - HEARTBEAT_TIMEOUT_MS, registry.now_ms, source, batch_id),
     ) is not None
