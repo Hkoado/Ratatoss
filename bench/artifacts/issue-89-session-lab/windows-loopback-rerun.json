@@ -1,0 +1,474 @@
+{
+  "recorded_at_utc": "2026-11-30T17:08:49.008109+00:00",
+  "os": "Windows-11-10.0.22631-SP0",
+  "croc_version": "11.6.7",
+  "croc_sha256": "03f6ea3334979d9112d5f4dcaa618e82d0c42e24357ac3e3bef35e9328cf5284",
+  "profile": {
+    "topology": "one Windows host",
+    "endpoint": "127.0.0.1:19009",
+    "transport": "relay",
+    "direct_only": false,
+    "compression": false,
+    "upload_limit": "2M",
+    "start_gap_s": 0.75,
+    "timeout_s": 40
+  },
+  "fixture": {
+    "batch-0.bin": {
+      "bytes": 8388608,
+      "sha256": "00acc53ae34426d9833557c5efea1cfb885d73b99ea155cdb9f0284c051f143c"
+    },
+    "batch-1.bin": {
+      "bytes": 8388608,
+      "sha256": "61c65d88f2960df71bf4fe42d531ca228aa5fa16e556aea8b93081fb594ca1da"
+    }
+  },
+  "runs": [
+    {
+      "repeat": 1,
+      "mode": "separate",
+      "sessions": [
+        {
+          "started_ms": 6.9,
+          "processes_ended_ms": 4150.2,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-0.bin": {
+              "close_marker_ms": 4100.5,
+              "hash_observed_ms": 4149.7,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "00acc53ae34426d9833557c5efea1cfb885d73b99ea155cdb9f0284c051f143c",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 4180.2
+            }
+          }
+        },
+        {
+          "started_ms": 4185.3,
+          "processes_ended_ms": 8569.3,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-1.bin": {
+              "close_marker_ms": 8510.0,
+              "hash_observed_ms": 8568.8,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "61c65d88f2960df71bf4fe42d531ca228aa5fa16e556aea8b93081fb594ca1da",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8611.9
+            }
+          }
+        }
+      ]
+    },
+    {
+      "repeat": 1,
+      "mode": "grouped",
+      "sessions": [
+        {
+          "started_ms": 73.0,
+          "processes_ended_ms": 8751.4,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-0.bin": {
+              "close_marker_ms": 4714.7,
+              "hash_observed_ms": 4794.3,
+              "hash_matches": true,
+              "receiver_alive_at_hash": true,
+              "sha256_after_exit": "00acc53ae34426d9833557c5efea1cfb885d73b99ea155cdb9f0284c051f143c",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8778.3
+            },
+            "batch-1.bin": {
+              "close_marker_ms": 8711.8,
+              "hash_observed_ms": 8750.9,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "61c65d88f2960df71bf4fe42d531ca228aa5fa16e556aea8b93081fb594ca1da",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8808.5
+            }
+          }
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "mode": "grouped",
+      "sessions": [
+        {
+          "started_ms": 13.3,
+          "processes_ended_ms": 8586.3,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-0.bin": {
+              "close_marker_ms": 4522.3,
+              "hash_observed_ms": 4570.1,
+              "hash_matches": true,
+              "receiver_alive_at_hash": true,
+              "sha256_after_exit": "00acc53ae34426d9833557c5efea1cfb885d73b99ea155cdb9f0284c051f143c",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8632.2
+            },
+            "batch-1.bin": {
+              "close_marker_ms": 8514.9,
+              "hash_observed_ms": 8585.8,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "61c65d88f2960df71bf4fe42d531ca228aa5fa16e556aea8b93081fb594ca1da",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8674.6
+            }
+          }
+        }
+      ]
+    },
+    {
+      "repeat": 2,
+      "mode": "separate",
+      "sessions": [
+        {
+          "started_ms": 7.6,
+          "processes_ended_ms": 4511.5,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-0.bin": {
+              "close_marker_ms": 4467.5,
+              "hash_observed_ms": 4511.0,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "00acc53ae34426d9833557c5efea1cfb885d73b99ea155cdb9f0284c051f143c",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 4538.8
+            }
+          }
+        },
+        {
+          "started_ms": 4545.5,
+          "processes_ended_ms": 8669.2,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-1.bin": {
+              "close_marker_ms": 8604.4,
+              "hash_observed_ms": 8668.9,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "61c65d88f2960df71bf4fe42d531ca228aa5fa16e556aea8b93081fb594ca1da",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8699.4
+            }
+          }
+        }
+      ]
+    },
+    {
+      "repeat": 3,
+      "mode": "separate",
+      "sessions": [
+        {
+          "started_ms": 7.3,
+          "processes_ended_ms": 4265.5,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-0.bin": {
+              "close_marker_ms": 4209.1,
+              "hash_observed_ms": 4265.0,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "00acc53ae34426d9833557c5efea1cfb885d73b99ea155cdb9f0284c051f143c",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 4304.9
+            }
+          }
+        },
+        {
+          "started_ms": 4311.4,
+          "processes_ended_ms": 8608.2,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-1.bin": {
+              "close_marker_ms": 8576.6,
+              "hash_observed_ms": 8607.8,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "61c65d88f2960df71bf4fe42d531ca228aa5fa16e556aea8b93081fb594ca1da",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8639.1
+            }
+          }
+        }
+      ]
+    },
+    {
+      "repeat": 3,
+      "mode": "grouped",
+      "sessions": [
+        {
+          "started_ms": 41.1,
+          "processes_ended_ms": 8298.1,
+          "tx_exit": 0,
+          "rx_exit": 0,
+          "status": "pass",
+          "interrupted_ms": null,
+          "process_cleanup": {
+            "rx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            },
+            "tx": {
+              "active_before_stop": 0,
+              "active_after_stop": 0,
+              "total_processes": 2,
+              "exit_code": 0
+            }
+          },
+          "direct_evidence": null,
+          "batches": {
+            "batch-0.bin": {
+              "close_marker_ms": 4247.4,
+              "hash_observed_ms": 4288.3,
+              "hash_matches": true,
+              "receiver_alive_at_hash": true,
+              "sha256_after_exit": "00acc53ae34426d9833557c5efea1cfb885d73b99ea155cdb9f0284c051f143c",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8330.8
+            },
+            "batch-1.bin": {
+              "close_marker_ms": 8247.1,
+              "hash_observed_ms": 8297.8,
+              "hash_matches": true,
+              "receiver_alive_at_hash": false,
+              "sha256_after_exit": "61c65d88f2960df71bf4fe42d531ca228aa5fa16e556aea8b93081fb594ca1da",
+              "hash_matches_after_exit": true,
+              "hash_after_exit_ms": 8361.4
+            }
+          }
+        }
+      ]
+    }
+  ],
+  "interruption_and_retry": {
+    "first_session": {
+      "started_ms": 10.8,
+      "processes_ended_ms": 4140.5,
+      "tx_exit": null,
+      "rx_exit": null,
+      "status": "interrupted",
+      "interrupted_ms": 4122.0,
+      "process_cleanup": {
+        "rx": {
+          "active_before_stop": 2,
+          "active_after_stop": 0,
+          "total_processes": 2,
+          "exit_code": 1
+        },
+        "tx": {
+          "active_before_stop": 2,
+          "active_after_stop": 0,
+          "total_processes": 2,
+          "exit_code": 1
+        }
+      },
+      "direct_evidence": null,
+      "batches": {
+        "batch-0.bin": {
+          "close_marker_ms": 4077.1,
+          "hash_observed_ms": 4122.0,
+          "hash_matches": true,
+          "receiver_alive_at_hash": true,
+          "sha256_after_exit": "00acc53ae34426d9833557c5efea1cfb885d73b99ea155cdb9f0284c051f143c",
+          "hash_matches_after_exit": true,
+          "hash_after_exit_ms": 4176.8
+        },
+        "batch-1.bin": {
+          "sha256_after_exit": "3e8346abf9a6fc10240030372de36d3b637af9d599c540380f878a6bc7f753b3",
+          "hash_matches_after_exit": false,
+          "hash_after_exit_ms": 4210.9
+        }
+      }
+    },
+    "retry_session": {
+      "started_ms": 4215.7,
+      "processes_ended_ms": 8371.1,
+      "tx_exit": 0,
+      "rx_exit": 0,
+      "status": "pass",
+      "interrupted_ms": null,
+      "process_cleanup": {
+        "rx": {
+          "active_before_stop": 0,
+          "active_after_stop": 0,
+          "total_processes": 2,
+          "exit_code": 0
+        },
+        "tx": {
+          "active_before_stop": 0,
+          "active_after_stop": 0,
+          "total_processes": 2,
+          "exit_code": 0
+        }
+      },
+      "direct_evidence": null,
+      "batches": {
+        "batch-1.bin": {
+          "close_marker_ms": 8335.4,
+          "hash_observed_ms": 8370.6,
+          "hash_matches": true,
+          "receiver_alive_at_hash": false,
+          "sha256_after_exit": "61c65d88f2960df71bf4fe42d531ca228aa5fa16e556aea8b93081fb594ca1da",
+          "hash_matches_after_exit": true,
+          "hash_after_exit_ms": 8396.4
+        }
+      }
+    },
+    "status": "pass",
+    "first_hash_matches_after_retry": true
+  }
+}
