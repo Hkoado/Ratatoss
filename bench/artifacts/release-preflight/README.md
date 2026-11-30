@@ -7,7 +7,7 @@ Hồ sơ đầu vào của [#13](https://github.com/Hkoado/Ratatoss/issues/13). 
 | Phép kiểm | Trạng thái | Còn thiếu |
 | --- | --- | --- |
 | `clean-windows-11-x64` | `blocked` | Một môi trường Windows 11 x64 sạch có snapshot khôi phục được, ghi bản build và cách khôi phục, đã lược thông tin nhận dạng |
-| `installer-candidate` | `blocked` | Chạy các ca cài, shortcut Web/CLI, cổng bận, offline, nâng cấp giữ dữ liệu, gỡ và cài lại trên môi trường sạch ở trên |
+| `installer-candidate` | `blocked` | Ca offline và một lượt chạy trên môi trường sạch ở trên. Các ca còn lại đã đạt trên máy build, xem [Ca trên máy build](#ca-trên-máy-build--2026-12-01) |
 
 ## Ứng viên đã build
 
@@ -38,6 +38,23 @@ Trên máy build, `python -m unittest discover -s packaging/windows` cho 9 test 
 
 Mỗi ca lưu log hoặc ảnh đã lược bí mật trong thư mục này. Ca nào chưa chạy thì ghi `not_run` hoặc `blocked` kèm lý do, không điền kết quả.
 
-## Vì sao chưa chạy
+## Ca trên máy build · 2026-12-01
 
-Máy build của phiên này không có VM hay Windows Sandbox, và đã có một bản Ratatoss cài cùng `AppId` với dữ liệu thật. Cài thử ở đây sẽ đè lên bản đó và cũng không tính là máy sạch. Các ca máy sạch của #59 chạy trên VM VirtualBox ở máy khác. Hồ sơ đó không ghi cách khôi phục snapshot nên không dùng thay được.
+Chạy [host-cases.ps1](host-cases.ps1) với đúng installer `0e0b0800…bed4` trên máy build Windows 11 Pro x64 (build 22631), bằng tài khoản không nâng quyền. Kết quả gốc: [host-cases-150af5e.json](host-cases-150af5e.json).
+
+Máy này **không sạch**: đã có Python và một bản Ratatoss lab cũ cùng `AppId`. Script cất riêng thư mục dữ liệu, mục gỡ cài đặt và shortcut của bản cũ trước khi thử, chạy các ca với dữ liệu mới, rồi khôi phục. Sau ca, mục đăng ký, hai shortcut và dữ liệu của bản cũ đều như trước.
+
+| Ca | Kết quả |
+| --- | --- |
+| Cài silent, không nâng quyền | Đạt. Setup trả 0. Có `Ratatoss.exe`, `Ratatoss-Terminal.exe`, `croc.exe`, `croc-direct.exe`. Hai shortcut Start Menu trỏ vào thư mục cài |
+| Cổng 8765 bận, mở shortcut **Ratatoss** hai lần | Đạt. Node chọn cổng khác, lần mở thứ hai tới cùng cổng, một listener. Health trả 200. Host hoặc Origin cổng 8765 trả 403 |
+| Cài đè khi đã có dữ liệu | Đạt. Setup trả 0, `device_id` và mã nhận diện giữ nguyên |
+| Gỡ cài | Đạt. Binary và shortcut bị xóa, thư mục dữ liệu và `device-identity.json` còn |
+| Cài lại sau khi gỡ | Đạt. Setup trả 0, giữ cùng `device_id` và mã nhận diện |
+| Chạy offline | `not_run`. Mạng của máy build không ngắt trong ca |
+
+Shortcut **Ratatoss Terminal** mới được kiểm đích, chưa mở menu tương tác. Ca "cài đè" dùng lại cùng bộ cài, chưa thử nâng từ một phiên bản thấp hơn.
+
+## Vì sao còn blocked
+
+`clean-windows-11-x64` cần môi trường sạch có snapshot. Máy build không có VM hay Windows Sandbox, và VM của #59 không ghi cách khôi phục snapshot. `installer-candidate` còn thiếu ca offline và một lượt chạy trên môi trường sạch. Kết quả trên máy build không thay được hai điều kiện này.

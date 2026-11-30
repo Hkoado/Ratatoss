@@ -6,7 +6,7 @@
     },
     "installer-candidate": {
       "status": "blocked",
-      "reason": "Đã build ứng viên từ main, xem README. Chưa chạy các ca cài, shortcut Web/CLI, cổng bận, offline, nâng cấp giữ dữ liệu, gỡ và cài lại trên máy sạch, vì clean-windows-11-x64 còn blocked."
+      "reason": "Ứng viên build từ 150af5e. Trên máy build (không sạch), các ca cài, shortcut, cổng bận, cài đè giữ dữ liệu, gỡ và cài lại đều đạt, xem README. Còn thiếu ca offline và một lượt chạy trên máy sạch, vì clean-windows-11-x64 còn blocked."
     }
   }
 }

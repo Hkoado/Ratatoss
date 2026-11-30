@@ -1,0 +1,34 @@
+{
+  "elevated": false,
+  "install_exit": 0,
+  "files": [
+    "Ratatoss.exe",
+    "Ratatoss-Terminal.exe",
+    "croc.exe",
+    "croc-direct.exe"
+  ],
+  "shortcuts": [
+    "Ratatoss.lnk -> Ratatoss.exe (in install dir: True)",
+    "Ratatoss Terminal.lnk -> Ratatoss-Terminal.exe (in install dir: True)"
+  ],
+  "busy_port": {
+    "node_port": 62305,
+    "port_is_not_8765": true,
+    "second_open_same_port": true,
+    "listeners": 1,
+    "health": "200",
+    "host_8765": "403",
+    "origin_8765": "403"
+  },
+  "upgrade_exit": 0,
+  "upgrade_keeps_identity": true,
+  "uninstall": {
+    "binaries_removed": true,
+    "shortcuts_removed": true,
+    "identity_file_kept": true,
+    "data_dir_kept": true
+  },
+  "reinstall_exit": 0,
+  "reinstall_keeps_identity": true,
+  "offline": "not_run: the host network stayed connected"
+}
