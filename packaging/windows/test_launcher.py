@@ -17,7 +17,7 @@ import traceback
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 if sys.platform != "win32":
@@ -38,6 +38,7 @@ import winerror
 from win32com.client import Dispatch
 from win32com.shell import shell, shellcon
 
+import launcher
 from launcher import (
     DATA_PERMISSION_ERROR, EXIT_DATA_PERMISSION, bind_loopback, check_web, main, open_web, terminal_menu,
 )
@@ -259,63 +260,110 @@ class LauncherTests(unittest.TestCase):
                 stop.set()
                 worker.join()
 
+    def menu_patches(self, *, console, port=45678, stopped=True, **extra):
+        ipc = Mock(spec=NodeIPC)
+        ipc.read_port.side_effect = lambda timeout: self.node_port
+        ipc.request_stop.side_effect = lambda: self.node_port is not None
+        def node_stopped():
+            if stopped:
+                self.node_port = None
+            return stopped
+        ipc.node_stopped.side_effect = node_stopped
+        self.node_port = port
+        def start(_ipc, **_kwargs):
+            self.node_port = 45678
+            return 45678
+        stack = contextlib.ExitStack()
+        stack.enter_context(patch("launcher.console_attached", return_value=console))
+        stack.enter_context(patch("launcher.get_node_port", side_effect=start))
+        stack.enter_context(patch("launcher.os.system"))
+        stack.enter_context(patch("launcher.time.sleep"))
+        self.browser = stack.enter_context(patch("launcher.open_web", return_value=True))
+        self.display = stack.enter_context(patch("builtins.print"))
+        for target, value in extra.items():
+            stack.enter_context(patch(target, side_effect=value))
+        return stack, ipc
+
+    def screens(self):
+        return [call.args[0] for call in self.display.call_args_list if call.args]
+
     def test_console_menu_moves_with_arrow_keys_and_numbers(self):
-        with (
-            patch("launcher.console_attached", return_value=True),
-            patch("launcher.get_node_port", return_value=45678),
-            patch("launcher.read_key", side_effect=["down", "up", "enter", "2", "x", "down", "enter"]),
-            patch("launcher.open_web", return_value=True) as browser,
-            patch("launcher.os.system"),
-            patch("builtins.print") as display,
-        ):
-            self.assertEqual(terminal_menu(NodeIPC()), 0)
-        browser.assert_called_once_with(45678, terminal=True)
-        screens = [call.args[0] for call in display.call_args_list if call.args]
-        self.assertIn(f"http://{LOOPBACK}:45678/", screens[0])
+        stack, ipc = self.menu_patches(console=True, **{"launcher.read_key": ["down", "up", "enter", "x", "down", "down", "enter"]})
+        with stack:
+            self.assertEqual(terminal_menu(ipc), 0)
+        self.browser.assert_called_once_with(45678, terminal=True)
+        screens = self.screens()
+        self.assertIn(f"Ratatoss đang chạy · http://{LOOPBACK}:45678/", screens[0])
         self.assertIn("\x1b[7m> 1. Mở giao diện web", screens[0])
-        self.assertIn("\x1b[7m> 2. Kiểm tra trạng thái", screens[1])
+        self.assertIn("\x1b[7m> 2. Tắt Ratatoss hoàn toàn", screens[1])
         self.assertTrue(any("Đã mở giao diện web." in screen for screen in screens))
-        self.assertTrue(any("Đã cập nhật trạng thái." in screen for screen in screens))
+        ipc.request_stop.assert_not_called()
 
-    def test_console_menu_closes_on_escape_without_stopping_the_node(self):
-        with (
-            patch("launcher.console_attached", return_value=True),
-            patch("launcher.get_node_port", return_value=45678),
-            patch("launcher.read_key", side_effect=["close"]),
-            patch("launcher.open_web") as browser,
-            patch("launcher.os.system"),
-            patch("builtins.print"),
-        ):
-            self.assertEqual(terminal_menu(NodeIPC()), 0)
-        browser.assert_not_called()
+    def test_console_menu_stops_the_node_after_confirmation(self):
+        stack, ipc = self.menu_patches(console=True, **{"launcher.read_key": ["2", "enter", "close"]})
+        with stack:
+            self.assertEqual(terminal_menu(ipc), 0)
+        ipc.request_stop.assert_called_once_with()
+        screens = self.screens()
+        self.assertTrue(any("Tắt Ratatoss? Các lượt truyền đang chạy sẽ dừng." in screen for screen in screens))
+        self.assertIn("Ratatoss đang tắt", screens[-1])
+        self.assertIn("Đã tắt Ratatoss.", screens[-1])
+        self.assertIn("1. Bật Ratatoss và mở web", screens[-1])
 
-    def test_terminal_opens_the_web_ui_when_it_starts(self):
-        with (
-            patch("launcher.sys.executable", "Ratatoss-Terminal.exe"),
-            patch("launcher.sys.argv", ["Ratatoss-Terminal.exe"]),
-            patch("launcher.NodeIPC"),
-            patch("launcher.get_node_port", return_value=45678),
-            patch("launcher.open_web", return_value=True) as browser,
-            patch("launcher.terminal_menu", return_value=0) as menu,
-        ):
-            self.assertEqual(main(), 0)
-        browser.assert_called_once_with(45678, terminal=True)
-        menu.assert_called_once()
+    def test_console_menu_cancels_the_stop_on_another_key(self):
+        stack, ipc = self.menu_patches(console=True, **{"launcher.read_key": ["2", "n", "close"]})
+        with stack:
+            self.assertEqual(terminal_menu(ipc), 0)
+        ipc.request_stop.assert_not_called()
+        self.assertIn("Đã hủy.", self.screens()[-1])
 
-    def test_menu_and_web_use_the_resolved_port(self):
-        with (
-            patch("launcher.console_attached", return_value=False),
-            patch("launcher.get_node_port", return_value=45678),
-            patch("builtins.input", side_effect=["2", "1", "3"]),
-            patch("launcher.open_web", return_value=True) as browser,
-            patch("builtins.print") as display,
-        ):
-            self.assertEqual(terminal_menu(NodeIPC()), 0)
-        browser.assert_called_once_with(45678, terminal=True)
-        self.assertTrue(any(f"http://{LOOPBACK}:45678/" in call.args[0] for call in display.call_args_list))
+    def test_console_menu_reports_a_node_that_does_not_stop(self):
+        stack, ipc = self.menu_patches(console=True, stopped=False, **{"launcher.read_key": ["2", "y", "close"]})
+        with stack, patch("launcher.time.monotonic", side_effect=[0, 0, launcher.STOP_TIMEOUT + 1]):
+            self.assertEqual(terminal_menu(ipc), 0)
+        self.assertIn(f"Ratatoss chưa tắt sau {launcher.STOP_TIMEOUT} giây.", self.screens()[-1])
+
+    def test_terminal_does_not_start_a_stopped_node_until_asked(self):
+        stack, ipc = self.menu_patches(console=True, port=None, **{"launcher.read_key": ["close"]})
+        with stack:
+            self.assertEqual(terminal_menu(ipc), 0)
+        self.browser.assert_not_called()
+        screen = self.screens()[0]
+        self.assertIn("Ratatoss đang tắt", screen)
+        self.assertIn("1. Bật Ratatoss và mở web", screen)
+
+    def test_numbered_menu_opens_web_and_stops_with_y(self):
+        stack, ipc = self.menu_patches(console=False, **{"builtins.input": ["1", "2", "y", "3"]})
+        with stack:
+            self.assertEqual(terminal_menu(ipc), 0)
+        self.browser.assert_called_once_with(45678, terminal=True)
+        ipc.request_stop.assert_called_once_with()
+        output = "\n".join(self.screens())
+        self.assertIn(f"http://{LOOPBACK}:45678/", output)
+        self.assertIn("Đã tắt Ratatoss.", output)
         with patch("os.startfile") as launch:
             self.assertTrue(open_web(45678, terminal=False))
         launch.assert_called_once_with(f"http://{LOOPBACK}:45678/")
+
+    def test_numbered_menu_keeps_the_node_without_y(self):
+        stack, ipc = self.menu_patches(console=False, **{"builtins.input": ["2", "n", "3"]})
+        with stack:
+            self.assertEqual(terminal_menu(ipc), 0)
+        ipc.request_stop.assert_not_called()
+        self.assertIn("Đã hủy.", "\n".join(self.screens()))
+
+    def test_stop_event_shuts_the_server_down(self):
+        ipc = NodeIPC()
+        ipc.stop_name = rf"Local\Ratatoss.Test.Stop.{os.getpid()}"
+        server, stop = Mock(should_exit=False), threading.Event()
+        with ipc.create_stop_event() as event:
+            watcher = threading.Thread(target=launcher.exit_on_stop_request, args=(event, server, stop))
+            watcher.start()
+            self.assertTrue(ipc.request_stop())
+            watcher.join(5)
+        self.assertFalse(watcher.is_alive())
+        self.assertTrue(server.should_exit)
+        self.assertFalse(ipc.request_stop())
 
 
 @unittest.skipUnless(INSTALL, "Set RATATOSS_TEST_WINDOWS_APP to an installed starter to run this smoke.")
@@ -402,7 +450,7 @@ class InstalledStarterTests(unittest.TestCase):
 
         with concurrent.futures.ThreadPoolExecutor(2) as pool:
             web = pool.submit(launch, web_program)
-            terminal = pool.submit(launch, terminal_program, "2\n1\n3\n")
+            terminal = pool.submit(launch, terminal_program, "1\n3\n")
             web.result()
             status = terminal.result()
         database = data / NODE_DATABASE_NAME
@@ -420,7 +468,7 @@ class InstalledStarterTests(unittest.TestCase):
         self.assertEqual(get(port, "/", Origin="https://example.invalid")[0], 403)
 
         launch(web_program)
-        self.assertIn(f"http://{LOOPBACK}:{port}/", launch(terminal_program, "2\n3\n"))
+        self.assertIn(f"http://{LOOPBACK}:{port}/", launch(terminal_program, "3\n"))
         with tempfile.TemporaryDirectory() as reference_dir:
             reference = Path(reference_dir) / NODE_DATABASE_NAME
             initialize_database(reference, "node")
