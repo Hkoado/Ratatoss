@@ -2,11 +2,15 @@
 
 import tomllib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from hashlib import sha256
+from math import ceil, floor
 from pathlib import Path
 from types import MappingProxyType
 
 from ..manifest import decode_manifest_object
+from ..plars_cooldown import CooldownConfig
+from ..plars_telemetry import RouteEstimate, RouteKey, RouteTelemetry, TelemetryConfig, TransferSample
 from .leases import LeaseProfile
 from .registry import is_uuid4
 from .schedule import FixedSchedule
@@ -16,11 +20,26 @@ DEFAULT_MAX_TARGETS = 32
 
 
 @dataclass(frozen=True)
+class PlarsConfig:
+    telemetry: RouteTelemetry
+    cooldown: CooldownConfig
+    bottlenecks: Mapping[str, int]
+    paths: Mapping[tuple[str, str, str], tuple[bool, tuple[str, ...]]]
+    tolerance_ms: int
+    starvation_ms: int
+    decision_log: Path
+    mode: str
+    min_samples: int | None
+    sample_digest: str | None
+
+
+@dataclass(frozen=True)
 class ControllerConfig:
     schedule: FixedSchedule
     lease_profiles: Mapping[str, LeaseProfile]
     max_manifest_bytes: int = DEFAULT_MAX_MANIFEST_BYTES
     max_targets: int = DEFAULT_MAX_TARGETS
+    plars: PlarsConfig | None = None
 
     @classmethod
     def load(cls, path: Path) -> "ControllerConfig":
@@ -28,11 +47,11 @@ class ControllerConfig:
             config = tomllib.load(stream)
         _fields(
             config, {"max_sessions", "links", "routes"},
-            {"max_manifest_bytes", "max_targets", "lan_peers", "fallbacks"},
+            {"max_manifest_bytes", "max_targets", "lan_peers", "fallbacks", "plars"},
             "controller",
         )
         slots, profiles, relay_links = _links(config["links"], path.parent)
-        routes, relay_routes = _routes(config["routes"], slots)
+        routes, relay_routes = _routes(config["routes"], slots, plars="plars" in config)
         if not set(relay_routes.values()) <= relay_links:
             raise ValueError("A route relay_link must not be a direct_only link")
         lan = _ids(config["lan_peers"], "lan_peers") if "lan_peers" in config else None
@@ -57,11 +76,28 @@ class ControllerConfig:
             fallbacks=MappingProxyType(fallbacks),
             relay_links=frozenset(relay_links),
             relay_routes=MappingProxyType(relay_routes),
+            plars_mode=config["plars"].get("mode") if isinstance(config.get("plars"), dict) else None,
         )
+        plars = None
+        if "plars" in config:
+            plars = _plars(config["plars"], config["routes"], schedule, profiles, path.parent)
+            adjusted = {}
+            for (source, target, link), (_, resources) in plars.paths.items():
+                kind = "relay" if link in schedule.relay_links else "direct"
+                estimate = plars.telemetry.estimate(source, target, kind)
+                profile = profiles[link]
+                adjusted[source, target, link] = replace(
+                    profile,
+                    min_goodput_bps=min([profile.min_goodput_bps, max(1, floor(estimate.goodput_bps)),
+                                         *(plars.bottlenecks[name] for name in resources)]),
+                    setup_budget_ms=max(profile.setup_budget_ms, ceil(estimate.setup_ms)),
+                )
+            schedule = replace(schedule, plars_route_budgets=MappingProxyType(adjusted))
         return cls(
             schedule, MappingProxyType(profiles),
             _positive(config.get("max_manifest_bytes", DEFAULT_MAX_MANIFEST_BYTES), "max_manifest_bytes"),
             _positive(config.get("max_targets", DEFAULT_MAX_TARGETS), "max_targets"),
+            plars,
         )
 
 
@@ -122,13 +158,16 @@ def _budget(value: object, *, measured: bool = False) -> LeaseProfile:
     return LeaseProfile(**{field: value[field] for field in fields})
 
 
-def _routes(entries: object, slots: Mapping[str, int]
+def _routes(entries: object, slots: Mapping[str, int], *, plars: bool = False
             ) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
     if not isinstance(entries, list):
         raise ValueError("routes must be an array of tables")
     result, relay = {}, {}
     for route in entries:
-        _fields(route, {"source", "target", "link"}, {"relay_link"}, "route")
+        optional = {"relay_link"}
+        if plars:
+            optional.update({"resources", "wan", "relay_resources", "relay_wan"})
+        _fields(route, {"source", "target", "link"}, optional, "route")
         source, target = _ids([route["source"], route["target"]], "route")
         link = route["link"]
         if not isinstance(link, str) or link not in slots:
@@ -142,3 +181,94 @@ def _routes(entries: object, slots: Mapping[str, int]
                 raise ValueError("Route relay_link must name another configured link")
             relay[source, target] = fallback
     return result, relay
+
+
+def _plars(value: object, entries: list[dict], schedule: FixedSchedule,
+           profiles: Mapping[str, LeaseProfile], parent: Path) -> PlarsConfig:
+    _fields(value, {"alpha", "tolerance_ms", "starvation_ms", "cooldown_ms", "min_gain_ms",
+                    "min_gain_permille", "decision_log", "mode", "bottlenecks"},
+            {"min_samples", "samples"}, "plars")
+    mode = value["mode"]
+    if mode not in ("direct", "gateway", "swarm", "auto"):
+        raise ValueError("PLARS mode must be direct, gateway, swarm or auto")
+    min_samples = value.get("min_samples")
+    if min_samples is not None or mode == "auto":
+        _positive(min_samples, "plars min_samples")
+    decision_log = value["decision_log"]
+    if not isinstance(decision_log, str) or not decision_log:
+        raise ValueError("PLARS decision_log must be a non-empty path")
+    tolerance = value["tolerance_ms"]
+    if type(tolerance) is not int or tolerance < 0:
+        raise ValueError("PLARS tolerance_ms must be a non-negative integer")
+    raw_limits = value["bottlenecks"]
+    _fields(raw_limits, set(), None, "plars bottlenecks")
+    limits = {name: _positive(rate, "bottleneck bps") for name, rate in raw_limits.items()}
+    if "" in limits:
+        raise ValueError("Bottleneck names must be non-empty")
+    paths, estimates = {}, {}
+    for entry in entries:
+        for prefix in ("", "relay_"):
+            link = entry.get(f"{prefix}link")
+            if link is None:
+                if any(f"{prefix}{key}" in entry for key in ("wan", "resources")):
+                    raise ValueError("Route metadata requires a link")
+                continue
+            resources = entry.get(f"{prefix}resources", [])
+            wan = entry.get(f"{prefix}wan", link in schedule.relay_links)
+            if (type(wan) is not bool or not isinstance(resources, list)
+                    or not all(isinstance(name, str) and name in limits for name in resources)
+                    or len(set(resources)) != len(resources)):
+                raise ValueError("Invalid PLARS route resource metadata")
+            profile = profiles.get(link)
+            if profile is None:
+                raise ValueError("Every PLARS route link requires a lease budget")
+            pair = entry["source"], entry["target"]
+            kind = "relay" if link in schedule.relay_links else "direct"
+            paths[*pair, link] = wan, tuple(resources)
+            # When a legacy relay-only primary also defines a relay fallback,
+            # only the explicit fallback can be selected by FixedSchedule.
+            if not prefix and kind == "relay" and "relay_link" in entry:
+                continue
+            estimates[RouteKey(*pair, kind)] = RouteEstimate(
+                profile.setup_budget_ms, profile.min_goodput_bps,
+            )
+    # Every route uses a locked, keyed estimate. This initial value comes from
+    # the same configured budgets and is unused for configured paths.
+    if not estimates:
+        raise ValueError("PLARS requires at least one route")
+    telemetry = RouteTelemetry(TelemetryConfig(value["alpha"], next(iter(estimates.values())), estimates))
+    digest = None
+    if "samples" in value:
+        telemetry, digest = _plars_samples(value["samples"], parent, telemetry)
+    cooldown = CooldownConfig(value["cooldown_ms"], value["min_gain_ms"], value["min_gain_permille"])
+    return PlarsConfig(telemetry, cooldown, MappingProxyType(limits), MappingProxyType(paths),
+                       tolerance, _positive(value["starvation_ms"], "plars starvation_ms"),
+                       (parent / decision_log).resolve(), mode, min_samples, digest)
+
+
+def _plars_samples(reference: object, parent: Path,
+                   telemetry: RouteTelemetry) -> tuple[RouteTelemetry, str]:
+    _fields(reference, {"path", "sha256"}, set(), "plars samples")
+    if not isinstance(reference["path"], str) or not reference["path"]:
+        raise ValueError("PLARS sample path must be a non-empty string")
+    # Match the LF-normalized evidence convention used by the preflight.
+    payload = (parent / reference["path"]).read_bytes().replace(b"\r\n", b"\n")
+    digest = sha256(payload).hexdigest()
+    if digest != reference["sha256"]:
+        raise ValueError("PLARS sample digest does not match")
+    document = decode_manifest_object(payload)
+    _fields(document, {"schema", "samples"}, set(), "PLARS sample file")
+    if document["schema"] != "ratatoss.plars.byte-markers/v1" or not isinstance(document["samples"], list):
+        raise ValueError("Unsupported PLARS sample format")
+    required = {"source_id", "target_id", "path_kind", "verified", "payload_bytes", "start_ms",
+                "first_byte_ms", "last_byte_ms"}
+    for row in document["samples"]:
+        _fields(row, required, set(), "PLARS sample")
+        if (not is_uuid4(row["source_id"]) or not is_uuid4(row["target_id"])
+                or row["path_kind"] not in ("direct", "relay", "unknown")):
+            raise ValueError("Invalid PLARS sample route")
+        if RouteKey(row["source_id"], row["target_id"], row["path_kind"]) not in telemetry.config.initial_by_route:
+            # An unobserved path kind never updates an estimate for another path.
+            continue
+        telemetry = telemetry.observe(TransferSample(**row))
+    return telemetry, digest

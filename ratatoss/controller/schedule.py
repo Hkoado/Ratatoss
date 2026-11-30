@@ -31,6 +31,8 @@ class FixedSchedule:
     relay_links: frozenset[str] = frozenset()
     # Optional relay link per device pair, used after direct paths are exhausted.
     relay_routes: Mapping[tuple[str, str], str] = field(default_factory=dict)
+    plars_mode: str | None = None
+    plars_route_budgets: Mapping[tuple[str, str, str], LeaseProfile] = field(default_factory=dict)
 
     def direct_link(self, source: str, target: str) -> str | None:
         link = self.routes.get((source, target))
@@ -114,17 +116,10 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
                 or not _can_send(registry, job_id, source, batch_id)
             ):
                 continue
-            assignment_id = str(uuid4())
-            registry.db.execute(
-                "INSERT INTO assignments (assignment_id, job_id, batch_id, source_device_id, "
-                "target_device_id, source_epoch, target_epoch, relay_profile, created_at_ms, "
-                "expires_at_ms, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OFFERED')",
-                (assignment_id, job_id, batch_id, source, target["target"], sender["connection_epoch"],
-                 receiver["connection_epoch"], route, registry.now_ms, registry.now_ms + PREPARE_LEASE_MS),
+            assignment_id = reserve_assignment(
+                registry, job_id, batch_id, source, target["target"], route,
+                sender["connection_epoch"], receiver["connection_epoch"],
             )
-            registry.db.execute("UPDATE devices SET rx_free = rx_free - 1 WHERE device_id = ?",
-                                (target["target"],))
-            registry.db.execute("UPDATE devices SET tx_free = tx_free - 1 WHERE device_id = ?", (source,))
             receiver["rx_free"] -= 1
             sender["tx_free"] -= 1
             link_usage[route] += 1
@@ -136,12 +131,19 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
     return issued
 
 
-def _fits(schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile], link: str | None,
-          batch_bytes: int) -> bool:
-    if link is None or not schedule.link_slots.get(link, 0):
-        return False
-    profile = profiles.get(link)
-    return profile is not None and profile.fits(batch_bytes)
+def reserve_assignment(registry: Registry, job_id: str, batch_id: int, source: str, target: str,
+                       link: str, source_epoch: int, target_epoch: int) -> str:
+    assignment_id = str(uuid4())
+    registry.db.execute(
+        "INSERT INTO assignments (assignment_id, job_id, batch_id, source_device_id, "
+        "target_device_id, source_epoch, target_epoch, relay_profile, created_at_ms, "
+        "expires_at_ms, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OFFERED')",
+        (assignment_id, job_id, batch_id, source, target, source_epoch, target_epoch, link,
+         registry.now_ms, registry.now_ms + PREPARE_LEASE_MS),
+    )
+    registry.db.execute("UPDATE devices SET rx_free = rx_free - 1 WHERE device_id = ?", (target,))
+    registry.db.execute("UPDATE devices SET tx_free = tx_free - 1 WHERE device_id = ?", (source,))
+    return assignment_id
 
 
 def relay_confirmed(registry: Registry, job_id: str, target: str, link: str) -> bool:
@@ -160,6 +162,12 @@ class _RouteChooser:
         self.schedule = schedule
         self.profiles = profiles
         self._pauses: dict[tuple[str, str, str, str], str | None] = {}
+
+    def fits(self, source: str, target: str, link: str | None, batch_bytes: int) -> bool:
+        if link is None or not self.schedule.link_slots.get(link, 0):
+            return False
+        profile = self.schedule.plars_route_budgets.get((source, target, link), self.profiles.get(link))
+        return profile is not None and profile.fits(batch_bytes)
 
     def pause_reason(self, job_id: str, source: str, target: str, link: str) -> str | None:
         key = (job_id, source, target, link)
@@ -185,12 +193,12 @@ class _RouteChooser:
 
     def choose(self, job_id: str, source: str, target: str, batch_bytes: int) -> str | None:
         direct = self.schedule.direct_link(source, target)
-        if _fits(self.schedule, self.profiles, direct, batch_bytes) and not self.pause_reason(
+        if self.fits(source, target, direct, batch_bytes) and not self.pause_reason(
             job_id, source, target, direct,
         ):
             return direct
         relay = self.schedule.relay_link(source, target)
-        if _fits(self.schedule, self.profiles, relay, batch_bytes) and relay_confirmed(
+        if self.fits(source, target, relay, batch_bytes) and relay_confirmed(
             self.registry, job_id, target, relay,
         ):
             return relay
@@ -240,15 +248,17 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
         relays = set()
         for row in batch:
             source = row["device_id"]
-            if source not in sources:
+            if schedule.plars_mode == "direct" and source != row["origin"]:
+                continue
+            if schedule.plars_mode is None and source not in sources:
                 continue
             direct = schedule.direct_link(source, target)
-            if _fits(schedule, profiles, direct, row["size_bytes"]):
+            if chooser.fits(source, target, direct, row["size_bytes"]):
                 reason = chooser.pause_reason(job_id, source, target, direct)
                 if reason is None:
                     break
             relay = schedule.relay_link(source, target)
-            if _fits(schedule, profiles, relay, row["size_bytes"]):
+            if chooser.fits(source, target, relay, row["size_bytes"]):
                 relays.add(relay)
         else:
             # One existing consent suffices for this batch.
