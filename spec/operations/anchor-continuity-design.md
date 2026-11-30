@@ -64,7 +64,7 @@ remaining       = PEER_RETURN_TIMEOUT_S − offline_elapsed   (đề xuất 600 
 | Khi hết hạn | Hành vi |
 | --- | --- |
 | Thành viên vắng là đích | Offer của nó sang `CANCELED`, lý do `PEER_TIMEOUT`; đích khác chạy tiếp |
-| Batch còn thiếu, không máy online nào giữ, và mọi máy giữ batch đều đã quá hạn của riêng nó hoặc rời job | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`. Còn một máy giữ batch trong hạn thì tiếp tục chờ |
+| Một batch còn thiếu và mọi ứng viên nguồn đã rời job, hết hạn chờ riêng hoặc xác nhận không giữ batch theo §7 | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`. Khi còn ứng viên chưa reconcile và chưa hết hạn, giữ `WAITING_SOURCE` |
 | Mọi offer đã kết thúc | Job đóng, kết quả theo quy tắc hiện hành; batch đã xác minh giữ cho lần gửi lại |
 | Thiết bị quay lại sau khi job đóng | Lỗi job đã đóng, UI hiện "đã hết hạn", không cấp lease |
 
@@ -87,7 +87,9 @@ relay_ok  = member.reconcile.relay_confirmations khớp (offer, profile) hiện 
 leases    = member.reconcile.running_leases   (kèm lease_remaining_ms)
 ```
 
-Không dùng attestation có chữ ký. Thiếu xác nhận relay hoặc profile đã đổi thì không cấp lease relay cho đích đó tới khi chính đích xác nhận lại. Batch không máy online nào giữ → `WAITING_SOURCE` trong thời hạn §6, không phát receipt sớm.
+Không dùng attestation có chữ ký. Thiếu xác nhận relay hoặc profile đã đổi thì không cấp lease relay cho đích đó tới khi chính đích xác nhận lại.
+
+Để xét `SOURCE_TIMEOUT` cho từng batch, lấy nguồn và các đích đã tham gia trong danh sách thành viên mà anchor biết. Phân biệt thành viên chưa reconcile với thành viên đã reconcile đầy đủ theo cặp anchor hiện hành và báo không có batch. Ảnh chụp từ anchor trước có thể giúp nhận diện nguồn nhưng không chứng minh batch vắng mặt, vì Node có thể đã lưu bền batch trước bàn giao mà ACK chưa tới. Thành viên chưa reconcile vẫn là ứng viên trong hạn chờ riêng theo §6. Chỉ dùng inventory đã xác nhận qua reconcile hoặc ACK hợp lệ và kiểm quyền chuyển tiếp trước khi cấp lease. Khi một ứng viên quay lại trong hạn, reconcile rồi giao phần còn thiếu nếu có batch hợp lệ.
 
 ## 8. Split-brain
 
