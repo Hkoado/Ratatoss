@@ -93,8 +93,8 @@ class Snapshot:
     the check.
 
     ``starvation_ms`` keeps a slow target progressing under any target order:
-    a target whose ``idle_ms`` reached it is visited before the others. None
-    disables the rule.
+    a target whose ``idle_ms`` reached it is visited before the others, the
+    longest idle first. None disables the rule.
     """
 
     batches: tuple[Batch, ...]
@@ -176,12 +176,17 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     selection reserves its slots, shared bandwidth and key before the next
     choice.
 
-    With ``seed_first``, a seeding phase runs before those passes. In each of
-    its passes a target may take one batch from an origin on slots free now,
-    limited to batches that no other device has verified or holds a lease
-    for. Each seeded batch goes to one target only, so the origin spreads
-    distinct batches that peers can forward. The regular passes then share
-    what capacity is left.
+    Starved targets are ordered by the longest ``idle_ms`` first, then by
+    ``target_order`` and device ID.
+
+    With ``seed_first``, a seeding phase runs before those passes. Only
+    targets that may transmit and have a route to another target take part,
+    plus starved targets. In each of its passes such a target may take one
+    batch from an origin on slots free now, limited to batches that no other
+    device has verified or holds a lease for. Each seeded batch goes to one
+    target only, so the origin spreads distinct batches that peers can
+    forward. The regular passes then share what capacity is left, including
+    origin routes to targets that cannot forward.
 
     Routes that offered a target no option when last considered are listed
     in ``rejected`` with NO_BANDWIDTH or LEASE_BUDGET. A target without any
@@ -200,11 +205,16 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     sign = 1 if snapshot.target_order == SHORTEST_ETA_FIRST else -1
     starvation = snapshot.starvation_ms
 
+    def starved(device: Device) -> bool:
+        return starvation is not None and device.idle_ms >= starvation
+
+    # Starved targets go first, the longest idle leading; then target order.
     targets = sorted(
         (device for device in devices.values()
          if device.is_target and device.online and device.reconciled and device.rx_slot_free_in_ms),
         key=lambda device: (
-            not (starvation is not None and device.idle_ms >= starvation),
+            not starved(device),
+            -device.idle_ms if starved(device) else 0,
             sign * device.eta_ms,
             device.device_id,
         ),
@@ -245,11 +255,22 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
                   for batch_id in device.verified_batches}
         seeded.update(batch_id for target_id, batch_id in reserved
                       if not devices[target_id].is_origin)
+        # Seed only targets that can pass a batch on to another target, so the
+        # origin sends each batch once. Starved targets keep their priority.
+        source_ids = {source.device_id for source in sources}
+        forwarders = {
+            target.device_id for target in targets
+            if target.device_id in source_ids
+            and any((target.device_id, other.device_id) in routes
+                    for other in targets if other.device_id != target.device_id)
+        }
         progress = True
         while progress:
             progress = False
             for target in targets:
-                missing = [batch_id for batch_id in missing_for(target) if batch_id not in seeded]
+                if target.device_id not in forwarders and not starved(target):
+                    continue
+                missing =[batch_id for batch_id in missing_for(target) if batch_id not in seeded]
                 options = [
                     option for option in _options(target, missing, origins, sizes, routes,
                                                   available, rx_slots, tx_slots, limits, None)

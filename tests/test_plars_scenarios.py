@@ -47,12 +47,12 @@ POLICIES = [
 
 
 def device(device_id, verified=(), *, rx=(0,), tx=(0,), target=False, transmit=False,
-           origin=False, eta=0, verify=0, online=True, reconciled=True):
+           origin=False, eta=0, verify=0, online=True, reconciled=True, idle_ms=0):
     return Device(
         device_id=device_id, online=online, reconciled=reconciled,
         verified_batches=frozenset(verified), rx_slot_free_in_ms=tuple(rx),
         tx_slot_free_in_ms=tuple(tx), is_target=target, can_transmit=transmit,
-        is_origin=origin, eta_ms=eta, verify_ms=verify,
+        is_origin=origin, eta_ms=eta, verify_ms=verify, idle_ms=idle_ms,
     )
 
 
@@ -147,6 +147,47 @@ class SeedingTests(unittest.TestCase):
                 self.assertIn(("B", "C", 0), keys(result))
                 self.assertNotIn(("A", "C", 0), keys(result))
 
+    def test_seed_goes_to_a_forwarder_so_the_origin_sends_once(self):
+        # Review of PR #107: B has the shorter ETA but cannot forward; C can
+        # reach B. Seeding B first made A send batch 0 again to C next round.
+        def snapshot(b=(), c=()):
+            return Snapshot(
+                batches=(Batch(0, SIZE),),
+                devices=(
+                    device("A", (0,), rx=(), transmit=True, origin=True),
+                    device("B", b, target=True, eta=2_000),
+                    device("C", c, target=True, transmit=True, eta=5_000),
+                ),
+                routes=(
+                    Route("A", "B", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("A", "C", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("C", "B", LAN, 100, resources=("lan",)),
+                ),
+                resources=(SharedResource("a-uplink", WAN), SharedResource("lan", LAN)),
+                target_order=SHORTEST_ETA_FIRST,
+                seed_first=True,
+            )
+
+        first = select_assignments(snapshot())
+        self.assertEqual(keys(first), [("A", "C", 0)])
+        second = select_assignments(snapshot(c=(0,)))
+        self.assertEqual(keys(second), [("C", "B", 0)])
+        origin_sends = [key for key in keys(first) + keys(second) if key[0] == "A"]
+        self.assertEqual(len(origin_sends), 1)
+
+    def test_non_forwarding_target_still_takes_the_origin_in_regular_passes(self):
+        # Without a forwarder, seeding is skipped and A->B stays available.
+        snapshot = Snapshot(
+            batches=(Batch(0, SIZE),),
+            devices=(
+                device("A", (0,), rx=(), transmit=True, origin=True),
+                device("B", target=True, eta=2_000),
+            ),
+            routes=(Route("A", "B", WAN, 500, wan=True),),
+            seed_first=True,
+        )
+        self.assertEqual(keys(select_assignments(snapshot)), [("A", "B", 0)])
+
     def test_seeding_waits_for_a_free_origin_slot(self):
         snapshot = abcd(seed_first=True)
         busy = replace(snapshot.devices[0], tx_slot_free_in_ms=(3_000, 3_000))
@@ -181,6 +222,40 @@ class TargetOrderTests(unittest.TestCase):
             with self.subTest(policy=policy):
                 result = select_assignments(replace(snapshot, **policy))
                 self.assertEqual(result.selections[0].target_id, "D")
+
+    def test_longest_idle_wins_among_starved_targets_over_ticks(self):
+        # Review of PR #107: B and D both pass the threshold; B has the shorter
+        # ETA. D waited 5,000..8,000 ms yet B took all four batches.
+        received = {"B": set(), "D": set()}
+        for tick in range(4):
+            snapshot = Snapshot(
+                batches=tuple(Batch(index, SIZE) for index in range(4)),
+                devices=(
+                    device("A", range(4), rx=(), transmit=True, origin=True),
+                    device("B", received["B"], target=True, eta=2_000, idle_ms=1_000),
+                    device("D", received["D"], target=True, eta=9_000,
+                           idle_ms=5_000 + 1_000 * tick),
+                ),
+                routes=(
+                    Route("A", "B", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("A", "D", WAN, 500, wan=True, resources=("a-uplink",)),
+                ),
+                resources=(SharedResource("a-uplink", WAN),),
+                target_order=SHORTEST_ETA_FIRST,
+                starvation_ms=1_000,
+            )
+            result = select_assignments(snapshot)
+            self.assertEqual([item.target_id for item in result.selections], ["D"], tick)
+            for item in result.selections:
+                received[item.target_id].add(item.batch_id)
+        self.assertEqual(received["D"], {0, 1, 2, 3})
+
+    def test_starved_order_falls_back_to_eta_on_equal_idle(self):
+        snapshot = abcd(uplink=WAN, target_order=SHORTEST_ETA_FIRST, starvation_ms=1_000)
+        devices = tuple(replace(item, idle_ms=4_000) if item.is_target else item
+                        for item in snapshot.devices)
+        result = select_assignments(replace(snapshot, devices=devices))
+        self.assertEqual([item.target_id for item in result.selections], ["B"])
 
     def test_idle_below_the_threshold_keeps_the_order(self):
         snapshot = abcd(uplink=WAN, target_order=SHORTEST_ETA_FIRST, starvation_ms=30_000)
