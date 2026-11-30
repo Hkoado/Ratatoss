@@ -221,6 +221,41 @@ class AgentFlowTests(Lab):
 
         asyncio.run(scenario())
 
+    def test_publish_retry_waits_for_job_creation_already_in_flight(self):
+        async def scenario():
+            a, b = await self.enrolled("a", "b")
+            self.connect(a, b)
+            request = a.client.request
+            replied = threading.Event()
+            release = threading.Event()
+            publications = []
+
+            def hold_publish_reply(method, path, **kwargs):
+                is_publication = method == "POST" and path == "/v1/jobs"
+                if is_publication:
+                    publications.append(path)
+                response = request(method, path, **kwargs)
+                if is_publication and not replied.is_set():
+                    replied.set()
+                    if not release.wait(timeout=10):
+                        raise RuntimeError("Job publication reply was not released")
+                return response
+
+            a.client.request = hold_publish_reply
+            create = asyncio.create_task(a.create_job(self.source_file(BATCH), [b.credentials.device_id]))
+            try:
+                self.assertTrue(await asyncio.to_thread(replied.wait, 5))
+                retry = asyncio.create_task(a._publish_pending())
+                await asyncio.sleep(0)
+            finally:
+                release.set()
+            created, _ = await asyncio.gather(create, retry)
+            self.assertTrue(created["published"])
+            self.assertEqual(publications, ["/v1/jobs"])
+            self.assertEqual(self.row("SELECT count(*) FROM jobs")[0], 1)
+
+        asyncio.run(scenario())
+
     def test_node_blocks_relay_from_legacy_controller_after_offer_acceptance(self):
         def unexpected_adapter(_link):
             self.fail("An unapproved relay must not initialize the adapter")

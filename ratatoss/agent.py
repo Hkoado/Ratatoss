@@ -145,6 +145,7 @@ class NodeAgent:
         self.reconciled: set[str] = set()
         self.rechecking: set[str] = set()
         self.unpublished: dict[str, dict] = {}
+        self._publication_lock = asyncio.Lock()
         self.offers: list[dict] = []
         self.pairs: list[dict] = []
         self.statuses: dict[str, dict] = {}
@@ -666,24 +667,28 @@ class NodeAgent:
         return {"job_id": job_id, "published": job_id not in self.unpublished}
 
     async def _publish(self, job_id: str) -> None:
-        body = self.unpublished[job_id]
-        try:
-            await self._call("POST", "/v1/jobs", body=body, key=job_id)
-        except ControllerUnavailable:
-            self.job_errors[job_id] = "CONTROLLER_UNAVAILABLE"
-            return
-        except ControllerError as exc:
-            if exc.retryable:
-                self.job_errors[job_id] = exc.code
+        # Creation from the API and retries from the agent loop share this queue.
+        async with self._publication_lock:
+            body = self.unpublished.get(job_id)
+            if body is None:
                 return
+            try:
+                await self._call("POST", "/v1/jobs", body=body, key=job_id)
+            except ControllerUnavailable:
+                self.job_errors[job_id] = "CONTROLLER_UNAVAILABLE"
+                return
+            except ControllerError as exc:
+                if exc.retryable:
+                    self.job_errors[job_id] = exc.code
+                    return
+                await asyncio.to_thread(self.store.close_job, job_id)
+                del self.unpublished[job_id]
+                raise AgentError(exc.code, exc.message or "Controller từ chối tạo lượt gửi.", exc.status) from None
+            await asyncio.to_thread(self.store.announce, job_id)
             del self.unpublished[job_id]
-            await asyncio.to_thread(self.store.close_job, job_id)
-            raise AgentError(exc.code, exc.message or "Controller từ chối tạo lượt gửi.", exc.status) from None
-        del self.unpublished[job_id]
-        self.job_errors.pop(job_id, None)
-        await asyncio.to_thread(self.store.announce, job_id)
-        self._next_status = 0
-        self.wake()
+            self.job_errors.pop(job_id, None)
+            self._next_status = 0
+            self.wake()
 
     async def _publish_pending(self) -> None:
         for job_id in list(self.unpublished):
@@ -770,10 +775,11 @@ class NodeAgent:
         return result
 
     async def cancel_job(self, job_id: str) -> dict:
-        if job_id in self.unpublished:
-            del self.unpublished[job_id]
-            await asyncio.to_thread(self.store.close_job, job_id)
-            return {"job_id": job_id, "state": "CANCELED"}
+        async with self._publication_lock:
+            if job_id in self.unpublished:
+                await asyncio.to_thread(self.store.close_job, job_id)
+                del self.unpublished[job_id]
+                return {"job_id": job_id, "state": "CANCELED"}
         result = await self._action("POST", f"/v1/jobs/{job_id}/cancel", key=str(uuid4()))
         await self._stop_job_workers(job_id)
         await asyncio.to_thread(self.store.close_job, job_id)
