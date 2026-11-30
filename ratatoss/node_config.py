@@ -119,10 +119,14 @@ class NodeConfig:
                 raise ValueError("Link names must consist of ASCII letters, digits, hyphens or underscores")
             budget_fields = {"min_goodput_bps", "setup_ms", "verify_commit_ms", "margin_ms",
                              "adapter_timeout_ms"}
-            _fields(link, budget_fields | {"endpoint"}, {"password_file", "transport", "direct_only"},
+            _fields(link, budget_fields, {"endpoint", "relay", "password_file", "transport", "direct_only"},
                     f"links.{name}")
-            if not isinstance(link["endpoint"], str):
-                raise ValueError(f"links.{name}.endpoint must be a string")
+            if ("endpoint" in link) == ("relay" in link):
+                raise ValueError(f"links.{name} must set exactly one of endpoint or relay")
+            endpoint_key = "endpoint" if "endpoint" in link else "relay"
+            endpoint = link[endpoint_key]
+            if not isinstance(endpoint, str):
+                raise ValueError(f"links.{name}.{endpoint_key} must be a string")
             transport = link.get("transport", "relay")
             if transport not in ("relay", "derp", "auto"):
                 raise ValueError(f"links.{name}.transport must be relay, derp or auto")
@@ -134,7 +138,7 @@ class NodeConfig:
             password_file = (_file(link["password_file"], base, f"links.{name}.password_file")
                              if "password_file" in link else None)
             links[name] = RelayLink(
-                LinkBudget(**{key: link[key] for key in budget_fields}), link["endpoint"], password_file,
+                LinkBudget(**{key: link[key] for key in budget_fields}), endpoint, password_file,
                 transport, direct_only,
             )
         has_direct = any(link.direct_only for link in links.values())
@@ -174,13 +178,9 @@ class NodeConfig:
             password = (link.password_file.read_text(encoding="utf-8").strip()
                         if link.password_file is not None else None)
             budget = link.budget
-            options = {"transport": link.transport}
-            if link.direct_only:
-                if "direct_only" not in getattr(RelayProfile, "__dataclass_fields__", {}):
-                    raise ValueError("Direct-only links need the adapter from #89")
-                options["direct_only"] = True
             profile = RelayProfile(link.endpoint, password, budget.min_goodput_bps, budget.setup_ms,
-                                   budget.verify_commit_ms, budget.margin_ms, **options)
+                                   budget.verify_commit_ms, budget.margin_ms,
+                                   transport=link.transport, direct_only=link.direct_only)
             work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             cache[link_name] = CrocAdapter(executable, work_root, profile)
             return cache[link_name]

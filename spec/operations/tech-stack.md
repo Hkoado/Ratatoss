@@ -52,6 +52,8 @@ Khi triển khai loader, kiểm tra kiểu, miền giá trị, quan hệ giữa 
 
 Theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#xác-nhận-khi-chuyển-qua-relay), mọi link được coi là có thể chở dữ liệu tệp qua relay, trừ link khai `direct_only = true` với `transport = "derp"`, dùng Croc chỉ truyền trực tiếp của [#89](../../packaging/croc-direct/README.md). Node chỉ mở RX trên link relay khi chính đích đã xác nhận chuyển đường truyền cho job đó. Kiểm này chạy trước khi dựng adapter cho link. `password_file` bắt buộc với `transport = "relay"`, còn với `derp` hoặc `auto` thì có thể bỏ để dùng mật khẩu mặc định của điểm ghép công cộng.
 
+Các tệp `node.toml` từ phiên bản trước có thể giữ khóa `relay` cho địa chỉ link. Khi khai địa chỉ, chọn một trong hai khóa `endpoint` hoặc `relay`. Link dùng cấu hình cũ tiếp tục yêu cầu đích xác nhận trước khi nhận qua relay.
+
 ```toml
 [controller]
 url = "https://controller.lab:9443"   # HTTPS, không có thông tin xác thực hay đường dẫn

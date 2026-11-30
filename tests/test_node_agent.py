@@ -18,7 +18,7 @@ import time
 import unittest
 from collections import Counter
 from contextlib import closing
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
 from unittest.mock import patch
@@ -27,6 +27,7 @@ from uuid import uuid4
 import uvicorn
 
 import test_controller_pairing as pairing_tests
+from ratatoss.__main__ import prepare_node
 from ratatoss.agent import NodeAgent, free_destination, safe_file_name
 from ratatoss.app import create_app
 from ratatoss.controller import issue_enrollment_code
@@ -38,6 +39,7 @@ from ratatoss.controller.service import create_service
 from ratatoss.controller_client import ControllerClient, ControllerError
 from ratatoss.database import open_database
 from ratatoss.node_config import CREDENTIALS_NAME, LinkBudget, NodeConfig, load_credentials
+from ratatoss.settings import NodeSettings
 from ratatoss.store import NodeStore
 from ratatoss.transport import CrocError
 
@@ -754,6 +756,62 @@ class LocalApiGuardTests(unittest.TestCase):
                 self.assertTrue(response.getheader("content-type").startswith(media))
 
 
+class RelayDialogTests(unittest.TestCase):
+    def test_modal_keeps_keyboard_focus_through_a_poll(self):
+        try:
+            from playwright.sync_api import expect, sync_playwright
+        except ImportError:
+            self.skipTest("Install Playwright and Chromium to run the browser regression")
+
+        offer_id = str(uuid4())
+        progress = {"outcome": "open", "activity": [], "verified_bytes": 0, "total_bytes": 1}
+
+        class Agent(_StubAgent):
+            refreshed = False
+
+            async def snapshot(self):
+                target = {
+                    "job_id": "target", "role": "TARGET", "offer_id": offer_id, "state": "OPEN",
+                    "file_name": "incoming.bin", "progress": progress,
+                    "relay_proposal": {"relay_profile": RELAY, "reason": "NO_DIRECT_ROUTE",
+                                       "confirmed": bool(self.calls)},
+                }
+                source = {"job_id": "source", "role": "SOURCE", "state": "OPEN",
+                          "file_name": "outgoing.bin", "progress": progress}
+                return {
+                    "device": {"enrolled": True, "controller": "online", "links": [RELAY],
+                               "rx_slots": 1, "tx_slots": 1, "rx_active": 0, "tx_active": 0},
+                    "offers": [], "pairs": [],
+                    "jobs": [source, target] if self.refreshed else [target, source],
+                }
+
+            async def confirm_relay(self, offer, profile):
+                self.calls.append((offer, profile))
+                return {"state": "CONFIRMED"}
+
+        agent = Agent()
+        server = NodeServer(lambda: agent)
+        self.addCleanup(server.close)
+        with sync_playwright() as playwright:
+            with playwright.chromium.launch(executable_path=os.environ.get("RATATOSS_TEST_CHROMIUM")) as browser:
+                page = browser.new_page()
+                page.goto(f"http://127.0.0.1:{server.port}/")
+                page.get_by_role("button", name="Chuyển đường truyền").click()
+                confirm = page.get_by_role("button", name="Xác nhận chuyển")
+                expect(confirm).to_be_focused()
+
+                agent.refreshed = True
+                jobs = page.locator("#danh-sach-tien-do > .rt-transfer-item")
+                expect(jobs.first).to_have_attribute("data-id", "source")
+                expect(page.locator("dialog:modal")).to_be_visible()
+                expect(confirm).to_be_focused()
+
+                with page.expect_response(lambda response: response.url.endswith(f"/api/offers/{offer_id}/relay")) as sent:
+                    page.keyboard.press("Enter")
+                self.assertTrue(sent.value.ok)
+                self.assertEqual(agent.calls, [(offer_id, RELAY)])
+
+
 class ControllerContractTests(Lab):
     def test_source_may_propose_the_job_id_and_heartbeat_reports_new_epochs(self):
         a, b = self.client(), self.client()
@@ -808,9 +866,34 @@ class RelayConfirmationTests(EnrolledLab):
     def status(self, agent, job_id):
         return agent.client.get(f"/v1/jobs/{job_id}/status")
 
-    def test_relay_only_route_waits_for_the_targets_confirmation(self):
+    def test_legacy_relay_config_starts_node_and_waits_for_the_targets_confirmation(self):
+        data = self.root / "b"
+        data.mkdir()
+        downloads = self.root / "downloads-b"
+        downloads.mkdir()
+        config = data / "node.toml"
+        legacy = (
+            '[controller]\nurl = "https://controller.lab:9443"\n'
+            f"[transfer]\ndownload_dir = {json.dumps(str(downloads))}\n"
+            f'[links.{RELAY}]\nrelay = "127.0.0.1:9009"\npassword_file = "relay.pass"\n'
+            'min_goodput_bps = 8000000\nsetup_ms = 2200\nverify_commit_ms = 400\nmargin_ms = 500\n'
+            'adapter_timeout_ms = 180000\n'
+        )
+        config.write_text(legacy, encoding="utf-8")
+        (data / "relay.pass").write_text("synthetic-test-password", encoding="utf-8")
+        adapter = self.enterContext(patch("ratatoss.transport.CrocAdapter", return_value=self.croc.node("b")))
+        with (
+            patch("ratatoss.app.create_app", wraps=create_app) as create,
+            patch("ratatoss.controller_client.ControllerClient", return_value=self.client()),
+        ):
+            prepare_node(NodeSettings(8765, data), 8765, config, bundled_croc=self.root / "croc.exe")
+            b = create.call_args.args[1]
+        self.addCleanup(b.store.close)
+        self.assertEqual(b.relay_links, {RELAY})
+
         async def scenario():
-            a, b = await self.enrolled("a", "b")
+            a, = await self.enrolled("a")
+            await b.enroll(self.enrollment_code(), "B")
             self.connect(a, b)
             self.routes[a.credentials.device_id, b.credentials.device_id] = RELAY
             self.runtime.config = self.config(relay_links={RELAY})
@@ -827,6 +910,18 @@ class RelayConfirmationTests(EnrolledLab):
             self.assertEqual(self.status(b, job_id)["target"]["relay_proposal"],
                              {"relay_profile": RELAY, "reason": "NO_DIRECT_ROUTE", "confirmed": False})
             self.assertEqual(self.status(a, job_id)["targets"][0]["relay"], "WAITING_CONFIRMATION")
+
+            # A stale RX assignment must also be stopped by the upgraded Node.
+            await drive([a, b], lambda: job_id in b.reconciled)
+            assignment = {
+                "assignment_id": str(uuid4()), "role": "RX", "state": "OFFERED", "job_id": job_id,
+                "batch_id": 0, "relay_profile": RELAY, "manifest_sha256": b.store.local_job(
+                    job_id)["manifest"].manifest_sha256(),
+            }
+            with patch.object(b, "_report_failure") as report:
+                await b._accept_assignment(assignment, time.monotonic())
+            report.assert_awaited_once_with(assignment["assignment_id"], "NO_SLOT")
+            adapter.assert_not_called()
 
             # Only the target may confirm, and only a profile actually offered to it.
             with self.assertRaises(ControllerError) as other:
@@ -852,6 +947,11 @@ class RelayConfirmationTests(EnrolledLab):
                                       (consent_ms,))[0], 0)
 
         asyncio.run(scenario())
+        adapter.assert_called_once()
+        profile = adapter.call_args.args[2]
+        self.assertEqual((profile.endpoint, profile.transport, profile.direct_only),
+                         ("127.0.0.1:9009", "relay", False))
+        self.assertEqual(config.read_text(encoding="utf-8"), legacy)
 
     def test_failed_direct_attempts_offer_relay_only_to_the_affected_target(self):
         async def scenario():
@@ -911,13 +1011,6 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(free_destination(root, "x.bin").name, "x (1).bin")
 
     def test_one_node_selects_a_separate_croc_for_each_profile(self):
-        from ratatoss.transport import RelayProfile
-
-        # The direct-only profile is supplied by the independently reviewed PR #92.
-        @dataclass(frozen=True)
-        class DirectProfile(RelayProfile):
-            direct_only: bool = False
-
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
             regular, patched = root / "croc.exe", root / "croc-direct.exe"
@@ -931,8 +1024,7 @@ class HelperTests(unittest.TestCase):
                 NodeConfig.load(path, bundled_croc=regular)
             path.write_text(header + f"direct_only_executable = '{patched}'\n" + links, encoding="utf-8")
             config = NodeConfig.load(path, bundled_croc=regular)
-            profile = RelayProfile if "direct_only" in RelayProfile.__dataclass_fields__ else DirectProfile
-            with patch("ratatoss.transport.RelayProfile", profile), patch("ratatoss.transport.CrocAdapter") as build:
+            with patch("ratatoss.transport.CrocAdapter") as build:
                 adapter = config.croc_adapters(root / "work")
                 adapter("direct")
                 adapter("relay")

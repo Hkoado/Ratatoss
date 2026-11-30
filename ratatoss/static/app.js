@@ -140,9 +140,8 @@
       root = element("div", "rt-transfer-item");
       root.dataset.id = id;
       roots.set(id, root);
+      container.querySelector(":scope > .hint")?.remove();
     }
-    container.querySelector(".hint")?.remove();
-    container.append(root);
     return root;
   }
 
@@ -153,7 +152,7 @@
         roots.delete(id);
       }
     }
-    if (!roots.size && !container.querySelector(".hint")) container.append(element("p", "hint", empty));
+    if (!roots.size && !container.querySelector(":scope > .hint")) container.append(element("p", "hint", empty));
   }
 
   function renderOffers(offers) {
@@ -162,18 +161,24 @@
     for (const offer of offers) {
       ids.add(offer.offer_id);
       const view = { ...offer, ...(pending.get(offer.offer_id) || {}) };
-      ui().renderOffer(keyed(container, offerRoots, offer.offer_id), view);
+      const root = keyed(container, offerRoots, offer.offer_id);
+      container.append(root);
+      ui().renderOffer(root, view);
     }
     prune(container, offerRoots, ids, "Chưa có lượt gửi đến.");
   }
 
   function renderJobs(jobs) {
     const container = $("danh-sach-tien-do");
-    const ids = new Set();
+    const ordered = [];
     for (const job of jobs) {
-      ids.add(job.job_id);
       const root = keyed(container, progressRoots, job.job_id);
-      const header = root.querySelector(".job-header") || element("div", "job-header");
+      ordered.push(root);
+      if (!root.firstElementChild) {
+        root.append(element("div", "job-header"), element("div", "job-relay"),
+          element("div", "job-progress"), element("div", "job-targets"));
+      }
+      const [header, relay, body, targets] = root.children;
       header.replaceChildren(element("strong", null, job.file_name), " · ",
         job.role === "SOURCE" ? "Gửi đi" : "Nhận về");
       if (job.state === "UNPUBLISHED") header.append(element("p", "hint", "Chưa công bố tới điều phối. Node sẽ thử lại."));
@@ -184,15 +189,17 @@
         cancel.addEventListener("click", () => act(() => post(`/api/jobs/${job.job_id}/cancel`), "Đã hủy lượt gửi."));
         header.append(" ", cancel);
       }
-      const relay = root.querySelector(".job-relay") || element("div", "job-relay");
       renderRelay(relay, job);
-      const body = root.querySelector(".job-progress") || element("div", "job-progress");
-      const targets = root.querySelector(".job-targets") || element("div", "job-targets");
-      root.replaceChildren(header, relay, body, targets);
       ui().renderProgress(body, job.progress);
       renderTargetProgress(targets, job);
     }
-    prune(container, progressRoots, ids, "Chưa có lượt truyền.");
+    prune(container, progressRoots, new Set(jobs.map((job) => job.job_id)), "Chưa có lượt truyền.");
+    let next = container.firstElementChild;
+    for (const root of ordered) {
+      // Reorder siblings around an open dialog so its modal state and focus survive.
+      if (root !== next && !root.querySelector("dialog[open]")) container.insertBefore(root, next);
+      next = root.nextElementSibling;
+    }
   }
 
   const relayReasons = {
