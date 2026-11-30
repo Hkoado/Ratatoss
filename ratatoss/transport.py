@@ -26,7 +26,7 @@ CROC_VERSION = "11.6.5"
 WINDOWS_X64_SHA256 = "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
 # Croc built by packaging/croc-direct with the direct-only patches (#89).
 DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.1"
-DIRECT_ONLY_WINDOWS_X64_SHA256 = ""
+DIRECT_ONLY_WINDOWS_X64_SHA256 = "7fc49b17f0933e29c82360ff34699fdc3c7a9ba9a1893431fa65491bd953f2fb"
 # Reasons the direct-only profile reports for the target's UI (#9, ADR 0003).
 DIRECT_ONLY_REASONS = ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_UNAVAILABLE", "DIRECT_PATH_LOST",
                        "RELAY_PAYLOAD_DETECTED")

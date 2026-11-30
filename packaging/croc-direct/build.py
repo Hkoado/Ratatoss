@@ -31,10 +31,10 @@ TARGETS = {
     "windows-amd64": ("windows", "amd64", "croc.exe"),
     "linux-amd64": ("linux", "amd64", "croc"),
 }
-# Digests of the reproducible build. Empty until the first CI build is reviewed.
+# Digests of the reproducible build, first produced by CI for PR #92.
 PINNED_SHA256 = {
-    "windows-amd64": "",
-    "linux-amd64": "",
+    "windows-amd64": "7fc49b17f0933e29c82360ff34699fdc3c7a9ba9a1893431fa65491bd953f2fb",
+    "linux-amd64": "80b092942ecc95d7e0ff0ef8bbe6c64e9610b704e52d9ea4094008852b5b3c51",
 }
 # Packages the patches touch. vet compiles their tests too.
 PATCHED_PACKAGES = ("./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")

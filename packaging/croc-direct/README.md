@@ -20,6 +20,15 @@ Workflow [Croc direct-only](../../.github/workflows/croc-direct.yml) chạy khi 
 3. Dựng `windows-amd64/croc.exe` và `linux-amd64/croc` với `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`. Ghi `manifest.json` gồm commit, toolchain, SHA-256 của bản vá và từng binary. `--check-pins` báo lỗi khi digest khác `PINNED_SHA256` hoặc chưa ghim.
 4. [e2e.py](e2e.py) chạy bốn ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, và peer thiếu khả năng bị từ chối ở bước PAKE. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
 
+Digest đã ghim của bản dựng hiện tại:
+
+| Binary | SHA-256 | Byte |
+| --- | --- | --- |
+| `windows-amd64/croc.exe` | `7fc49b17f0933e29c82360ff34699fdc3c7a9ba9a1893431fa65491bd953f2fb` | 24.073.216 |
+| `linux-amd64/croc` | `80b092942ecc95d7e0ff0ef8bbe6c64e9610b704e52d9ea4094008852b5b3c51` | 23.990.396 |
+
+Khi đổi bản vá hoặc toolchain, cập nhật `PINNED_SHA256` trong `build.py` và `DIRECT_ONLY_WINDOWS_X64_SHA256` trong `transport.py` cùng một commit.
+
 Chạy tại chỗ trên máy có Go đúng phiên bản:
 
 ```sh
