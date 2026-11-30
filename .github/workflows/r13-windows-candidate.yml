@@ -35,7 +35,27 @@ jobs:
           Invoke-WebRequest -Uri 'https://github.com/schollz/croc/releases/download/v11.6.5/croc_v11.6.5_Windows-64bit.zip' -OutFile $croc
           python -m pip install -r packaging/windows/requirements-build.txt
           python -m pip check
-          python packaging/windows/build.py --iscc (Join-Path $tools ISCC.exe) --croc-archive $croc
+          # Windows PowerShell must load the Windows edition of its security module.
+          $modulePath = $env:PSModulePath
+          $env:PSModulePath = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/Modules'
+          $PSNativeCommandUseErrorActionPreference = $false
+          powershell.exe -NoProfile -NonInteractive -Command 'Import-Module Microsoft.PowerShell.Security -ErrorAction Stop'
+          $probeExit = $LASTEXITCODE
+          $PSNativeCommandUseErrorActionPreference = $true
+          $recipe = 'packaging/windows/build.py'
+          if ($probeExit -ne 0) {
+            $env:PSModulePath = $modulePath
+            Get-Command Get-AuthenticodeSignature -ErrorAction Stop | Out-Null
+            Write-Host 'Using PowerShell 7 for the Authenticode probe on this runner.'
+            $text = Get-Content $recipe -Raw
+            $text.Replace('"powershell.exe"', '"pwsh.exe"') | Set-Content $recipe -NoNewline
+          }
+          try {
+            python $recipe --iscc (Join-Path $tools ISCC.exe) --croc-archive $croc
+          } finally {
+            git restore -- $recipe
+            $env:PSModulePath = $modulePath
+          }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           run-id: 46369372080
