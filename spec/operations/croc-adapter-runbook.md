@@ -80,7 +80,7 @@ Issue #89 · R0.1 · Tuyến `transport`. Profile `RelayProfile(…, transport="
 
 Trong bản dựng, magicsock chỉ gửi gói WireGuard tới địa chỉ UDP trực tiếp và bỏ nhánh DERP cùng peer relay. Disco vẫn qua DERP để dò đường. Chính sách được ràng buộc vào transcript PAKE nên peer không bật cùng chính sách thất bại trước khi mở kênh dữ liệu. Bundle dừng khi thiếu đường trực tiếp quá 10 giây. Tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`.
 
-Adapter chỉ chấp nhận lượt có `direct_only=true`, `path=direct` và `derp_data_bytes=0`. Trường hợp khác không công bố tệp và trả một mã lỗi:
+Adapter chỉ chấp nhận lượt có `direct_only=true` và `derp_data_bytes=0`, tiến trình thành công và batch qua kiểm SHA-256. Mẫu `path` khi đóng chỉ dùng để chẩn đoán. Trường hợp khác không công bố tệp và trả một mã lỗi:
 
 | Mã | Ý nghĩa |
 | --- | --- |

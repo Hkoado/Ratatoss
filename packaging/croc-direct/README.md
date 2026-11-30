@@ -18,7 +18,7 @@ Workflow [Croc direct-only](../../.github/workflows/croc-direct.yml) chạy khi 
 1. [build.py](build.py) clone Croc tại commit đã ghim, kiểm Go `go1.27.3`, áp bản vá Croc, chạy `go mod vendor`, rồi áp bản vá magicsock vào `vendor/tailscale.com`.
 2. Chạy `go vet` cho các gói đã sửa cùng test của chúng, và test Go mới cho ràng buộc chính sách PAKE và ngưỡng mất đường trực tiếp.
 3. Dựng `windows-amd64/croc.exe` và `linux-amd64/croc` với `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`. Ghi `manifest.json` gồm commit, toolchain, SHA-256 của bản vá và từng binary. Job `pins` chạy `build.py --check-manifest` để so manifest với bản vá trong checkout và `PINNED_SHA256`, báo lỗi khi lệch hoặc chưa ghim.
-4. [e2e.py](e2e.py) chạy bốn ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, và peer thiếu khả năng bị từ chối ở bước PAKE. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
+4. [e2e.py](e2e.py) chạy năm ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, peer thiếu khả năng bị từ chối ở bước PAKE, và mất UDP sau khi RX đã ghi dữ liệu. Ca mất đường dùng sudo không tương tác cho iptables/ip6tables trên runner Linux, chỉ chặn cổng UDP của RX và gỡ luật khi kết thúc. Báo cáo kiểm cả hai tiến trình tự kết thúc, không reconnect và hai bộ đếm DERP bằng 0. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
 
 Digest đã ghim của bản dựng hiện tại:
 
@@ -38,7 +38,7 @@ python packaging/croc-direct/e2e.py --croc /tmp/croc-direct-dist/linux-amd64/cro
 
 ## Dùng trong adapter
 
-`RelayProfile(..., transport="derp", direct_only=True)` yêu cầu binary có digest `DIRECT_ONLY_WINDOWS_X64_SHA256` trong [transport.py](../../ratatoss/transport.py), báo đúng phiên bản trên và có cờ `--direct-only` trong help. Adapter thêm cờ cho cả TX và RX. Một lượt chỉ được công bố khi tóm tắt báo `direct_only=true`, `path=direct` và `derp_data_bytes=0`. Lỗi được phân loại thành `DIRECT_ONLY_UNSUPPORTED`, `DIRECT_PATH_UNAVAILABLE`, `DIRECT_PATH_LOST` hoặc `RELAY_PAYLOAD_DETECTED` để #9 hiển thị lý do cho đúng đích. Xem [runbook adapter](../../spec/operations/croc-adapter-runbook.md#profile-chỉ-truyền-trực-tiếp).
+`RelayProfile(..., transport="derp", direct_only=True)` yêu cầu binary có digest `DIRECT_ONLY_WINDOWS_X64_SHA256` trong [transport.py](../../ratatoss/transport.py), báo đúng phiên bản trên và có cờ `--direct-only` trong help. Adapter thêm cờ cho cả TX và RX. Một lượt chỉ được công bố khi tóm tắt báo `direct_only=true` và `derp_data_bytes=0`, tiến trình thành công và batch qua kiểm SHA-256. Mẫu `path` khi đóng chỉ dùng để chẩn đoán. Lỗi được phân loại thành `DIRECT_ONLY_UNSUPPORTED`, `DIRECT_PATH_UNAVAILABLE`, `DIRECT_PATH_LOST` hoặc `RELAY_PAYLOAD_DETECTED` để #9 hiển thị lý do cho đúng đích. Xem [runbook adapter](../../spec/operations/croc-adapter-runbook.md#profile-chỉ-truyền-trực-tiếp).
 
 ## Chưa chạy
 

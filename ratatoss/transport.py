@@ -59,6 +59,10 @@ class _PayloadProgress:
         rb"received=([0-9]{1,20})(?: derp_data_bytes=([0-9]{1,20}) "
         rb"relay_blocked_packets=([0-9]{1,20}) direct_only=(true|false))?(?=\s|$)"
     )
+    _counters = re.compile(
+        rb"\bTailcat relay counters: derp_data_bytes=([0-9]{1,20}) "
+        rb"relay_blocked_packets=[0-9]{1,20} direct_only=(?:true|false)(?=\s|$)"
+    )
     # Only these fixed phrases are matched. The raw line is never kept.
     _reasons = (
         (re.compile(rb"direct-only unsupported by peer|direct-only requires Tailcat on both peers"),
@@ -75,6 +79,7 @@ class _PayloadProgress:
         self.first_percent = None
         self.tailcat = None
         self.reason = None
+        self.relay_payload_detected = False
 
     def feed(self, frame: bytes, observed: float, *, complete: bool = True):
         if self.observe_tailcat and complete and (summary := self._summary.search(frame)):
@@ -85,11 +90,17 @@ class _PayloadProgress:
                 relay_blocked_packets=int(summary[6]) if extended else None,
                 direct_only=summary[7] == b"true" if extended else None,
             )
-        if self.observe_tailcat and complete and self.reason is None:
-            # Keep the first, most specific reason the child reported.
+            if extended and int(summary[5]) > 0:
+                self.relay_payload_detected = True
+        if self.observe_tailcat and complete:
+            counters = self._counters.search(frame)
+            if counters and int(counters[1]) > 0:
+                self.relay_payload_detected = True
+            # A terminal loss overrides an earlier setup diagnostic.
             for pattern, reason in self._reasons:
                 if pattern.search(frame):
-                    self.reason = reason
+                    if self.reason is None or reason == "DIRECT_PATH_LOST":
+                        self.reason = reason
                     break
         if not self.observe_progress:
             return
@@ -595,13 +606,15 @@ class CrocAdapter:
     def _direct_only_outcome(error, output):
         """Name the observed reason, and never accept a run that used a relay."""
         summary = output.tailcat
-        if summary is not None and summary.derp_data_bytes:
+        if output.relay_payload_detected:
             return CrocError("RELAY_PAYLOAD_DETECTED")
+        if output.reason == "DIRECT_PATH_LOST":
+            return CrocError("DIRECT_PATH_LOST")
         if error is not None:
             if output.reason is not None and error.code in ("CROC_EXIT_NONZERO", "TRANSPORT_TIMEOUT"):
                 return CrocError(output.reason)
             return error
-        if summary is None or summary.direct_only is not True or summary.path != "direct":
+        if summary is None or summary.direct_only is not True or summary.derp_data_bytes != 0:
             return CrocError("DIRECT_PATH_UNAVAILABLE")
         return None
 

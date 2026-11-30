@@ -18,6 +18,7 @@ Cases:
 """
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -40,12 +41,14 @@ COUNTERS = re.compile(
     r"Tailcat relay counters: derp_data_bytes=(\d+) relay_blocked_packets=(\d+) direct_only=(true|false)"
 )
 MARKERS = {
+    "reconnect": re.compile(r"reconnect attempt [1-9][0-9]* after"),
     "unsupported_peer": "direct-only unsupported by peer",
     "direct_path_lost": "Tailcat transport: direct path lost",
     "tailcat_failed": re.compile(r"Tailcat [a-z ]+ failed"),
 }
 CASES = {
     "direct": {"tx": True, "rx": True, "rx_env": {}},
+    "mid-transfer-loss": {"tx": True, "rx": True, "rx_env": {}},
     "no-direct-path": {"tx": True, "rx": True, "rx_env": {"TS_DEBUG_NEVER_DIRECT_UDP": "true"}},
     "relay-baseline": {"tx": False, "rx": False, "rx_env": {"TS_DEBUG_NEVER_DIRECT_UDP": "true"}},
     "unsupported-peer": {"tx": True, "rx": False, "rx_env": {}},
@@ -63,6 +66,7 @@ class Peer:
     def __init__(self, argv: list[str], cwd: Path, env: dict):
         self.summary = None
         self.counters = None
+        self.max_derp_bytes = 0
         self.markers = set()
         self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -74,11 +78,13 @@ class Peer:
             for line in re.split(r"[\r\n]", raw.decode("utf-8", errors="replace")):
                 if match := SUMMARY.search(line):
                     path, streams, sent, received, derp, blocked, enabled = match.groups()
+                    self.max_derp_bytes = max(self.max_derp_bytes, int(derp))
                     self.summary = {"path": path, "streams": int(streams), "sent": int(sent),
                                     "received": int(received), "derp_data_bytes": int(derp),
                                     "relay_blocked_packets": int(blocked), "direct_only": enabled == "true"}
                 if match := COUNTERS.search(line):
                     derp, blocked, enabled = match.groups()
+                    self.max_derp_bytes = max(self.max_derp_bytes, int(derp))
                     self.counters = {"derp_data_bytes": int(derp), "relay_blocked_packets": int(blocked),
                                      "direct_only": enabled == "true"}
                 for name, marker in MARKERS.items():
@@ -102,8 +108,51 @@ class Peer:
         if self.summary is not None:
             counters = {key: self.summary[key] for key in ("derp_data_bytes", "relay_blocked_packets",
                                                            "direct_only")}
+        if counters is not None:
+            counters = dict(counters, derp_data_bytes=self.max_derp_bytes)
         return {"exit_code": exit_code, "summary": self.summary, "counters": counters,
                 "markers": sorted(self.markers)}
+
+
+def udp_ports(pid: int) -> set[int]:
+    """Find just this peer's bound UDP socket ports in its Linux network namespace."""
+    proc = Path(f"/proc/{pid}")
+    sockets = set()
+    for fd in (proc / "fd").iterdir():
+        try:
+            sockets.add(os.readlink(fd))
+        except FileNotFoundError:
+            continue
+    ports = set()
+    for family in ("udp", "udp6"):
+        for line in (proc / "net" / family).read_text().splitlines()[1:]:
+            fields = line.split()
+            if f"socket:[{fields[9]}]" in sockets:
+                ports.add(int(fields[1].split(":")[1], 16))
+    return ports
+
+
+def interrupt_udp(rx: Peer, received: Path, fixture: Path, deadline: float, cleanup: ExitStack) -> bool:
+    # Croc preallocates the file. Match fixture bytes to prove payload was received.
+    with fixture.open("rb") as stream:
+        prefix = stream.read(4096)
+    while time.monotonic() < deadline and rx.process.poll() is None:
+        if received.is_file():
+            with received.open("rb") as stream:
+                if stream.read(len(prefix)) == prefix:
+                    break
+        time.sleep(0.05)
+    else:
+        return False
+    ports = udp_ports(rx.process.pid)
+    for port in sorted(ports):
+        for tool in ("iptables", "ip6tables"):
+            command = ["sudo", "-n", tool, "-w"]
+            rule = ["OUTPUT", "-p", "udp", "--sport", str(port), "-m", "owner",
+                    "--uid-owner", str(os.getuid()), "-j", "DROP"]
+            subprocess.run([*command, "-I", *rule], check=True)
+            cleanup.callback(subprocess.run, [*command, "-D", *rule], check=True)
+    return bool(ports)
 
 
 def run_case(name: str, case: dict, croc: Path, fixture: Path, work: Path) -> dict:
@@ -115,6 +164,8 @@ def run_case(name: str, case: dict, croc: Path, fixture: Path, work: Path) -> di
     code = session_code()
     common = [str(croc), "--debug", "--no-update-check", "--disable-clipboard", "--relay", RENDEZVOUS]
     base_env = {"PATH": os.environ.get("PATH", ""), "HOME": str(area), "CROC_SECRET": code}
+    if name == "mid-transfer-loss":
+        common.extend(["--throttleUpload", "512K"])
     tx_argv = [*common, *(["--direct-only"] if case["tx"] else []),
                "send", "--no-local", "--transport", "derp", fixture.name]
     rx_argv = [*common, *(["--direct-only"] if case["rx"] else []), "--yes", "--out", str(receive_dir)]
@@ -123,13 +174,22 @@ def run_case(name: str, case: dict, croc: Path, fixture: Path, work: Path) -> di
     time.sleep(2)
     rx = Peer(rx_argv, receive_dir, {**base_env, "CROC_CONFIG_DIR": str(area / "rx-config"), **case["rx_env"]})
     deadline = started + TIMEOUT_S
-    rx_exit, tx_exit = rx.wait(deadline), tx.wait(deadline)
     received = receive_dir / fixture.name
+    with ExitStack() as cleanup:
+        try:
+            interrupted = name == "mid-transfer-loss" and interrupt_udp(rx, received, fixture, deadline, cleanup)
+            rx_exit, tx_exit = rx.wait(deadline), tx.wait(deadline)
+        finally:
+            for peer in (tx, rx):
+                if peer.process.poll() is None:
+                    peer.wait(time.monotonic())
     result = {
         "case": name, "seconds": round(time.monotonic() - started, 1),
         "tx": tx.report(tx_exit), "rx": rx.report(rx_exit),
         "received_sha256": sha256(received) if received.is_file() else None,
     }
+    if name == "mid-transfer-loss":
+        result["udp_cut_after_payload"] = interrupted
     result["checks"] = expectations(name, result, sha256(fixture))
     result["status"] = "pass" if all(result["checks"].values()) else "fail"
     return result
@@ -146,6 +206,16 @@ def expectations(name: str, result: dict, digest: str) -> dict[str, bool]:
             "path_direct": all(side["summary"] and side["summary"]["path"] == "direct" for side in (tx, rx)),
             "zero_relay_bytes": no_relay_bytes,
             "direct_only_enabled": all(side["summary"] and side["summary"]["direct_only"] for side in (tx, rx)),
+        }
+    if name == "mid-transfer-loss":
+        return {
+            "udp_cut_after_payload": result["udp_cut_after_payload"],
+            "both_failed_without_timeout": all(side["exit_code"] not in (None, 0) for side in (tx, rx)),
+            "direct_path_lost": any("direct_path_lost" in side["markers"] for side in (tx, rx)),
+            "no_reconnect": all("reconnect" not in side["markers"] for side in (tx, rx)),
+            "no_complete_file": result["received_sha256"] != digest,
+            "zero_relay_bytes": all(side["counters"] and side["counters"]["direct_only"]
+                                    and side["counters"]["derp_data_bytes"] == 0 for side in (tx, rx)),
         }
     if name == "no-direct-path":
         counters = [side["counters"] for side in (tx, rx)]

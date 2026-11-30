@@ -168,8 +168,8 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
             b"derp_data_bytes=148 relay_blocked_packets=0 direct_only=true\n",
             # A build without the counters cannot prove that no payload used a relay.
             b"Tailcat transport summary: path=direct streams=8 setup=2s sent=0 received=20\n",
-            b"Tailcat transport summary: path=derp streams=8 setup=2s sent=0 received=20 "
-            b"derp_data_bytes=0 relay_blocked_packets=3 direct_only=true\n",
+            b"Tailcat transport summary: path=direct streams=8 setup=2s sent=0 received=20 "
+            b"derp_data_bytes=0 relay_blocked_packets=3 direct_only=false\n",
         ):
             with self.subTest(output=output[-40:]):
                 with self.assertRaises(CrocError) as caught:
@@ -177,6 +177,30 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(caught.exception.code, ("RELAY_PAYLOAD_DETECTED", "DIRECT_PATH_UNAVAILABLE"))
                 self.assertFalse(self.destination.exists())
                 self.batch = self.new_batch()
+
+    async def test_final_path_sample_does_not_discard_a_verified_direct_only_batch(self):
+        result = await self.run_direct(
+            b"Tailcat transport summary: path=derp streams=8 setup=2s sent=0 received=20 "
+            b"derp_data_bytes=0 relay_blocked_packets=3 direct_only=true\n"
+        )
+        self.assertEqual(result.tailcat_summary.path, "derp")
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+
+    async def test_terminal_diagnostics_survive_later_output_and_exit_zero(self):
+        clean = (b"Tailcat transport summary: path=direct streams=8 setup=1s sent=0 received=20 "
+                 b"derp_data_bytes=0 relay_blocked_packets=3 direct_only=true\n")
+        leak = b"Tailcat relay counters: derp_data_bytes=80 relay_blocked_packets=0 direct_only=true\n"
+        lost = b"Tailcat transport: direct path lost\n"
+        for output, code, exit_code in (
+            (leak + lost, "RELAY_PAYLOAD_DETECTED", 1),
+            (leak + clean, "RELAY_PAYLOAD_DETECTED", 0),
+            (clean.replace(b"derp_data_bytes=0", b"derp_data_bytes=80") + clean, "RELAY_PAYLOAD_DETECTED", 0),
+            (lost + clean, "DIRECT_PATH_LOST", 0),
+        ):
+            with self.subTest(code=code), self.assertRaisesRegex(CrocError, f"^{code}$"):
+                await self.run_direct(output, exit_code)
+            self.assertFalse(self.destination.exists())
+            self.batch = self.new_batch()
 
     async def test_direct_only_failures_name_the_observed_reason(self):
         cases = (
