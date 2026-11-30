@@ -19,7 +19,7 @@
     },
     "10": {
       "blocked_by": [4, 9, 21],
-      "reports": {"bench/artifacts/r21-preflight/readiness.json": ["goodput-samples", "bottleneck-groups"]}
+      "reports": {"bench/artifacts/r21-preflight/readiness.json": ["goodput-samples"]}
     },
     "11": {
       "blocked_by": [4, 9, 10],

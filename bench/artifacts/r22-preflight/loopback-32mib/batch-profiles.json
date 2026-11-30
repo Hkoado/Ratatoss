@@ -1,0 +1,129 @@
+{
+  "measurement_method": "croc-v11.6.5-encrypted-payload-at-b",
+  "byte_marker_status": "verified",
+  "network_profile": "windows-loopback-b-relay-taps-no-compress",
+  "measurement_commits": [
+    "417891d71d2892629c0673de2dd12cecddfeeec5"
+  ],
+  "timing_context": {
+    "croc_upload_limit_flag": "24M",
+    "croc_configured_upload_rate_mib_s": 24,
+    "croc_initial_upload_burst_mib": 24,
+    "croc_initial_upload_burst_resets_per_sender_process": true,
+    "configured_receiver_head_start_ms": 750,
+    "setup_ms": "Observer process start to first payload at B (RX starts before the sender).",
+    "sender_start_to_first_payload_ms": "Sender process start to first payload at B, on the shared loopback clock.",
+    "goodput_scope": "Verified payload over the observed byte interval under the configured rate and initial burst."
+  },
+  "selected_batch_mib": null,
+  "comparison_payload_mib_per_route": 128,
+  "comparison_method": "Median concurrent makespan multiplied by the number of batches per route; smaller batch breaks ties.",
+  "estimated_equal_volume_makespan_ms": {},
+  "equal_volume_makespan_sensitivity_ms": {},
+  "sensitivity_method": "Illustrative fixed per-session deltas, not new measurements.",
+  "observed": {
+    "32": {
+      "sequential": {
+        "runs": 3,
+        "makespan_ms": {
+          "min": 1281,
+          "median": 1344,
+          "max": 1344
+        },
+        "rx": {
+          "setup_ms": {
+            "min": 859.0,
+            "median": 875.0,
+            "max": 907.0
+          },
+          "sender_start_to_first_payload_ms": {
+            "min": 78.0,
+            "median": 93.0,
+            "max": 110.0
+          },
+          "goodput_bps": {
+            "min": 818400780,
+            "median": 818400780,
+            "max": 857621265
+          }
+        }
+      },
+      "concurrent": {
+        "runs": 3,
+        "makespan_ms": {
+          "min": 1359,
+          "median": 1359,
+          "max": 1375
+        },
+        "rx": {
+          "setup_ms": {
+            "min": 891.0,
+            "median": 906.0,
+            "max": 922.0
+          },
+          "sender_start_to_first_payload_ms": {
+            "min": 94.0,
+            "median": 109.0,
+            "max": 110.0
+          },
+          "goodput_bps": {
+            "min": 818400780,
+            "median": 818400780,
+            "max": 860370051
+          }
+        },
+        "tx": {
+          "setup_ms": {
+            "min": 78.0,
+            "median": 78.0,
+            "max": 93.0
+          },
+          "sender_start_to_first_payload_ms": {
+            "min": 78.0,
+            "median": 78.0,
+            "max": 93.0
+          },
+          "goodput_bps": {
+            "min": 815913240,
+            "median": 818400780,
+            "max": 818400780
+          }
+        },
+        "overlap_ms": {
+          "min": 281.0,
+          "median": 282.0,
+          "max": 297.0
+        }
+      }
+    }
+  },
+  "profiles": {
+    "32": {
+      "min_goodput_bps": 100000000,
+      "setup_budget_ms": 1400,
+      "verify_commit_ms": 200,
+      "margin_ms": 200,
+      "lease_ms": 75000,
+      "adapter_timeout_ms": 75000,
+      "basis": "Previously configured lab budget, kept fixed for the measured matrix; observed distributions are separate."
+    },
+    "64": {
+      "min_goodput_bps": 100000000,
+      "setup_budget_ms": 2200,
+      "verify_commit_ms": 200,
+      "margin_ms": 200,
+      "lease_ms": 75000,
+      "adapter_timeout_ms": 75000,
+      "basis": "Previously configured lab budget, kept fixed for the measured matrix; observed distributions are separate."
+    },
+    "128": {
+      "min_goodput_bps": 100000000,
+      "setup_budget_ms": 4700,
+      "verify_commit_ms": 200,
+      "margin_ms": 200,
+      "lease_ms": 75000,
+      "adapter_timeout_ms": 75000,
+      "basis": "Previously configured lab budget, kept fixed for the measured matrix; observed distributions are separate."
+    }
+  }
+}

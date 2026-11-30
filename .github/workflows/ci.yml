@@ -78,6 +78,7 @@ jobs:
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
           python -m unittest discover -s tests -v
+          python -m unittest discover -s .github/tests -p test_issue_readiness.py -v
           python spec/db/validate.py
           python spec/ui-kit/scripts/build_preview.py --check
       - name: Verify the installed CLI and package resources outside the checkout
