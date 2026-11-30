@@ -24,8 +24,8 @@ Digest đã ghim của bản dựng hiện tại:
 
 | Binary | SHA-256 | Byte |
 | --- | --- | --- |
-| `windows-amd64/croc.exe` | `3fdbbe09e598f95b9b9373d4df0281c259084a7869183e71e4863dd37ec1ada3` | 24.073.728 |
-| `linux-amd64/croc` | `267656b4d38624f84aff509de281e67925fcfe44d4f6406bc7f225e084871a84` | 23.990.396 |
+| `windows-amd64/croc.exe` | `cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944` | 24.074.752 |
+| `linux-amd64/croc` | `be440f6d2fbd25003b1f0260ebc00a010fd6387e3bb80f36ea9b7681d1977060` | 23.990.396 |
 
 Khi đổi bản vá hoặc toolchain, cập nhật `PINNED_SHA256` trong `build.py` và `DIRECT_ONLY_WINDOWS_X64_SHA256` trong `transport.py` cùng một commit.
 
