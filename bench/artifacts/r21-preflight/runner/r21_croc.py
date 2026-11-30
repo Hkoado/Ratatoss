@@ -39,6 +39,20 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 PROGRESS = re.compile(rb"(\d{1,3})%\s*\|")
 FLAGS = ["--disable-clipboard", "--no-update-check", "--no-compress", "--yes"]
+# Tailcat summary printed by Croc --debug, as parsed by ratatoss/transport.py.
+SUMMARY = re.compile(
+    rb"\bTailcat transport summary: path=(direct|derp|relay|mixed|unknown|connecting) "
+    rb"streams=([0-9]{1,3}) setup=[0-9.hmsu\xc2\xb5]{1,32} sent=([0-9]{1,20}) "
+    rb"received=([0-9]{1,20})(?: derp_data_bytes=([0-9]{1,20}) "
+    rb"relay_blocked_packets=([0-9]{1,20}) direct_only=(true|false))?(?=\s|$)"
+)
+# Only these fixed phrases are matched; the raw line is never kept.
+REASONS = (
+    (re.compile(rb"direct-only unsupported by peer|direct-only requires Tailcat on both peers"),
+     "DIRECT_ONLY_UNSUPPORTED"),
+    (re.compile(rb"\bTailcat transport: direct path lost\b"), "DIRECT_PATH_LOST"),
+    (re.compile(rb"\bTailcat [a-z ]{1,40} failed:"), "DIRECT_PATH_UNAVAILABLE"),
+)
 
 
 def sha256(path: Path) -> str:
@@ -70,12 +84,14 @@ def classify(line: bytes) -> str | None:
     return f"progress {int(match.group(1))}%" if match else None
 
 
-def run_croc(croc: Path, args: list[str], code: str, cwd: Path, timeout_s: int) -> dict:
+def run_croc(croc: Path, args: list[str], code: str, cwd: Path, timeout_s: int,
+             tailcat: bool = False) -> dict:
     env = {**os.environ, "CROC_SECRET": code}
     started = time.monotonic()
     first_progress = None
     last_percent = -1
     errors: list[str] = []
+    summary = None
     proc = subprocess.Popen([str(croc), *args], cwd=cwd, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
@@ -88,7 +104,25 @@ def run_croc(croc: Path, args: list[str], code: str, cwd: Path, timeout_s: int) 
             break
         *lines, buffer = re.split(rb"[\r\n]", buffer + chunk)
         for line in lines:
-            message = classify(line)
+            if tailcat:
+                # --debug output is noisy: keep progress, the summary and the
+                # fixed Tailcat failure phrases only.
+                if found := SUMMARY.search(line):
+                    summary = {
+                        "path": found[1].decode(), "streams": int(found[2]),
+                        "sent": int(found[3]), "received": int(found[4]),
+                    }
+                    if found[5] is not None:
+                        summary.update(derp_data_bytes=int(found[5]),
+                                       relay_blocked_packets=int(found[6]),
+                                       direct_only=found[7] == b"true")
+                for pattern, reason in REASONS:
+                    if pattern.search(line) and reason not in errors:
+                        errors.append(reason)
+                match = PROGRESS.search(line)
+                message = f"progress {int(match.group(1))}%" if match else None
+            else:
+                message = classify(line)
             if message is None:
                 continue
             if message.startswith("progress"):
@@ -111,6 +145,7 @@ def run_croc(croc: Path, args: list[str], code: str, cwd: Path, timeout_s: int) 
         "setup_ms": round((first_progress - started) * 1000) if first_progress else None,
         "transfer_ms": round((finished - first_progress) * 1000) if first_progress else None,
         "elapsed_ms": round((finished - started) * 1000),
+        "tailcat": summary,
     }
 
 
@@ -141,11 +176,17 @@ def main() -> int:
     parser.add_argument("--size", type=int, default=8_000_000, help="batch bytes (send only)")
     parser.add_argument("--label", default="", help="free text, e.g. concurrent-with-A-B")
     parser.add_argument("--timeout", type=int, default=900)
+    parser.add_argument("--transport", default="relay", choices=("relay", "derp"),
+                        help="derp = Tailcat (direct UDP when NAT traversal works)")
+    parser.add_argument("--direct-only", action="store_true",
+                        help="croc-direct build only: never send file packets over relay/DERP")
     parser.add_argument("--repeat", type=int, default=1,
                         help="back-to-back batches; batch k uses code '<code>-k' (k from 1)")
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
+    if args.direct_only and args.transport != "derp":
+        parser.error("--direct-only needs --transport derp")
 
     croc = args.croc.resolve()
     version, croc_hash = croc_version(croc), sha256(croc)
@@ -170,6 +211,8 @@ def run_batch(args: argparse.Namespace, croc: Path, version: str, croc_hash: str
         "role": args.role,
         "mode": args.mode,
         "relay": "default" if args.relay is None else "custom",
+        "transport": args.transport,
+        "direct_only": args.direct_only,
         "label": args.label,
         "platform": sys.platform,
         "croc_version": version,
@@ -179,6 +222,11 @@ def run_batch(args: argparse.Namespace, croc: Path, version: str, croc_hash: str
         record["repeat_index"] = index
         record["repeat_total"] = args.repeat
     extra = FLAGS + (["--relay", args.relay] if args.relay else [])
+    tailcat = args.transport != "relay"
+    if tailcat:
+        extra = extra + ["--debug"]
+    if args.direct_only:
+        extra = extra + ["--direct-only"]
     workdir = Path(tempfile.mkdtemp(prefix="r21-"))
     try:
         if args.role == "send":
@@ -192,8 +240,11 @@ def run_batch(args: argparse.Namespace, croc: Path, version: str, croc_hash: str
                     remaining -= step
             record["size"] = args.size
             record["payload_sha256"] = sha256(payload)
-            send_args = extra + ["send"] + (["--no-local"] if args.mode == "relay" else []) + [payload.name]
-            result = run_croc(croc, send_args, code, workdir, args.timeout)
+            send_args = extra + ["send"] + (["--no-local"] if args.mode == "relay" else [])
+            if tailcat:
+                send_args += ["--transport", args.transport]
+            send_args.append(payload.name)
+            result = run_croc(croc, send_args, code, workdir, args.timeout, tailcat)
         else:
             # In repeat mode the sender opens batch k only after batch k-1
             # ends, so give it a moment and retry while no payload has moved.
@@ -203,7 +254,7 @@ def run_batch(args: argparse.Namespace, croc: Path, version: str, croc_hash: str
                 if index > 1:
                     time.sleep(1.5)
                 record["started_at"] = now()
-                result = run_croc(croc, extra, code, workdir, args.timeout)
+                result = run_croc(croc, extra, code, workdir, args.timeout, tailcat)
                 if result["exit_code"] == 0 or result["last_percent"] > 0 or attempts >= 5 or index == 1:
                     break
             if args.repeat > 1:
@@ -215,6 +266,13 @@ def run_batch(args: argparse.Namespace, croc: Path, version: str, croc_hash: str
         record.update(result)
         record["finished_at"] = now()
         ok = result["exit_code"] == 0 and not result["errors"] and result["transfer_ms"]
+        if args.direct_only:
+            # Publish only what the build itself proves went direct.
+            summary = result["tailcat"] or {}
+            if summary.get("direct_only") is not True or summary.get("derp_data_bytes") != 0:
+                ok = False
+                if "RELAY_PAYLOAD_DETECTED" not in result["errors"] and summary.get("derp_data_bytes"):
+                    result["errors"].append("RELAY_PAYLOAD_DETECTED")
         record["status"] = "ok" if ok else "failed"
         if ok and record.get("size"):
             record["goodput_bps"] = round(record["size"] * 8 * 1000 / max(result["transfer_ms"], 1))
