@@ -1,0 +1,30 @@
+{
+  "checks": {
+    "same-installer-abcd": {
+      "status": "blocked",
+      "reason": "Chưa chạy. Chưa có phiên cài trên A/B/C/D: chưa xác nhận bốn máy cài được cùng ứng viên Windows 11 x64, chưa có SHA-256 bộ cài tại từng máy, chưa ghi UI loopback, ghi danh và ghép thiết bị tại từng máy. Hoàn thành phiếu phiên rồi chạy scripts/collect_r14_preflight.py để ghi trạng thái thật."
+    },
+    "measured-lan-bc": {
+      "status": "blocked",
+      "reason": "Chưa chạy. Hồ sơ #60 đo B↔C trên cùng một Mac, gồm Docker bridge và hai tiến trình native, nên không phải LAN giữa hai máy. Thiếu phép đo hai chiều trên topology demo kèm phiên bản và SHA-256 Croc, cấu hình relay cùng cờ đã khóa, và SHA-256 payload xác minh tại hai đầu. Hoàn thành phiếu phiên rồi chạy scripts/collect_r14_preflight.py để ghi trạng thái thật."
+    }
+  },
+  "handoff-cases": {
+    "paired-target": {
+      "status": "not_run",
+      "reason": "Ca còn hoàn từ #9: chọn đích theo danh sách thiết bị đã ghép. Chưa chạy trên A/B/C/D của ca demo."
+    },
+    "consent-before-rx": {
+      "status": "not_run",
+      "reason": "Ca còn hoàn từ #9: xác nhận của đích trước khi nhận RX. Cần giữ một đích ở trạng thái chờ và đối chiếu log controller chưa cấp assignment trước consent."
+    },
+    "tab-reopen": {
+      "status": "not_run",
+      "reason": "Ca còn hoàn từ #9: đóng rồi mở lại tab trên đích đang nhận, giữ Node chạy và ghi mốc trước/sau cùng tiến độ."
+    },
+    "session-limit": {
+      "status": "not_run",
+      "reason": "Ca còn hoàn từ #9: giới hạn phiên RX/TX trên máy thật. Cần chạm trần theo hướng và ghi số phiên cùng lý do giới hạn."
+    }
+  }
+}

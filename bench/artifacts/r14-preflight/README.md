@@ -70,6 +70,62 @@ python -B -m scripts.croc_r14_rehearsal \
 
 Trước khi chạy lab, điền bảng kiểm kê ở trên cùng đầu mối cấp quyền, giờ chạy và cách truy cập từng máy. Ghi cấu hình tích hợp dự kiến cho #9, gồm vị trí controller, bản Node, đường relay và slot RX/TX. Trên tuyến thực tế, thử bộ đo với fixture đã kiểm rồi ghi loại đường và hiện vật theo từng luồng. Dùng kết quả để hoàn thiện `test-nodes` và `integration-config` cho #9, `measured-lan-bc` cho #11, và `locked-croc-network-slots` cho #12. Ca `same-installer-abcd` tiếp tục dùng ứng viên tích hợp và lịch của #11. [Quy tắc hiện vật](../../../spec/operations/issue-readiness.md#hiện-vật-dùng-cho-phép-kiểm)
 
+## Hai phép kiểm preflight cho #11 · Issue #104
+
+[Issue #104](https://github.com/Hkoado/Ratatoss/issues/104) tạo [trạng thái preflight](readiness.json) cho hai phép kiểm mà [#11](https://github.com/Hkoado/Ratatoss/issues/11) cần trước phiên demo. Danh sách khóa kiểm tra lấy từ [cấu hình Issue readiness](../../../.github/issue-readiness.json), quy tắc hiện vật lấy từ [hợp đồng readiness](../../../spec/operations/issue-readiness.md#hiện-vật-dùng-cho-phép-kiểm) và các bước lấy từ [checklist demo](../../../spec/operations/r14-demo-run-checklist.md). Bộ cài dùng ứng viên Windows 11 x64 kèm Croc direct-only đã merge qua PR #97. Không chạy ca này trên máy đang chạy phiên #89.
+
+| Khóa kiểm tra | Trạng thái | Điều kiện đạt | Còn thiếu để đạt |
+| --- | --- | --- | --- |
+| `same-installer-abcd` | `blocked` | Cùng một SHA-256 bộ cài trên A/B/C/D; mỗi máy mở được UI loopback, ghi danh với controller và ghép với ít nhất một máy khác | Quyền cài, lịch phiên và SHA-256 bộ cài tại từng máy; hiện vật UI loopback, ghi danh và ghép hai chiều |
+| `measured-lan-bc` | `blocked` | Đường B↔C đo thật theo hai chiều trên topology demo, kèm phiên bản Croc, SHA-256 executable, cấu hình relay và cờ đã khóa, cùng SHA-256 payload xác minh tại hai đầu | B và C là hai máy riêng trên LAN của ca demo; phiên đo hai chiều và hiện vật đường truyền đã lược bí mật |
+
+Hai khóa trên chỉ chuyển sang `pass` khi có hiện vật chạy thật. Hồ sơ #60 không dùng thay thế: các lượt B↔C ở đây chạy trên cùng một Mac nên không phản ánh LAN giữa hai máy.
+
+### Phiếu `same-installer-abcd` theo từng Node
+
+Bảng này theo dõi phần bàn giao của tiêu chí. Mỗi ô cần hiện vật riêng đã lược bí mật; giữ trống và ghi `blocked` hoặc `not_run` khi chưa có.
+
+| Node | Vai trò trong demo | Bộ cài và SHA-256 | UI loopback | Ghi danh | Ghép với | Trạng thái |
+| --- | --- | --- | --- | --- | --- | --- |
+| A | Nguồn job, chạy UI cục bộ | | | | | `not_run` |
+| B | Đích nhận và chuyển tiếp | | | | | `not_run` |
+| C | Đích cuối | | | | | `not_run` |
+| D | Đích nhận | | | | | `not_run` |
+
+### Ca còn hoàn từ #9
+
+Ghi kết quả riêng cho bốn ca dưới đây thay vì gộp vào hai khóa preflight. Trạng thái hiện tại là `not_run` với lý do trong [readiness.json](readiness.json).
+
+| Ca | Quan sát cần lưu | Trạng thái |
+| --- | --- | --- |
+| Chọn đích đã ghép | Danh sách đích tại A chỉ gồm thiết bị đã ghép; mốc tạo job và định danh đích | `not_run` |
+| Xác nhận trước RX | Offer riêng cho từng đích, lựa chọn vị trí lưu, consent, và log controller chưa cấp assignment trước consent | `not_run` |
+| Mở lại tab | Đóng rồi mở lại tab trên đích đang nhận, giữ Node chạy, mốc trước/sau và tiến độ của cùng job | `not_run` |
+| Giới hạn phiên | Số phiên RX/TX theo hướng, trần hiệu lực và lý do khi chạm giới hạn | `not_run` |
+
+### Phiếu phiên và cách sinh readiness
+
+Ghi phiếu phiên vào một tệp JSON UTF-8 trong thư mục này, cạnh các hiện vật, rồi sinh báo cáo bằng script của repo. Script chỉ đặt `pass` khi đủ mọi điều kiện của khóa đó và từ chối hiện vật còn token, mã Croc hoặc mật khẩu chưa lược.
+
+| Trường | Nội dung |
+| --- | --- |
+| `installer` | `version`, SHA-256 của bộ cài và `evidence` (manifest hoặc log `Get-FileHash` đã lược bí mật) |
+| `nodes.A` … `nodes.D` | `os`, `installer_sha256` đọc tại máy, `loopback_ui`, `enrolled`, `paired_with` (định danh máy khác) và `evidence` |
+| `lan_bc` | `croc_version`, `croc_sha256`, `config` gồm `relay`, `route` (`direct`, `relay` hoặc `unknown`) và `flags` |
+| `lan_bc.directions` | `b-to-c` và `c-to-b`; mỗi chiều có `bytes`, `payload_sha256`, `elapsed_ms` và `evidence` |
+| `cases` | Bốn ca ở bảng trên; mỗi ca có `status` kèm `evidence` khi `pass`, hoặc `reason` khi khác `pass` |
+
+```powershell
+python -m scripts.collect_r14_preflight `
+  --session bench/artifacts/r14-preflight/session.json `
+  --output bench/artifacts/r14-preflight/readiness.json
+python -m scripts.collect_r14_preflight --check bench/artifacts/r14-preflight/readiness.json
+```
+
+`evidence` là đường dẫn tương đối trong cùng thư mục phiếu, không dùng `..` và không dùng đường dẫn tuyệt đối. Script băm từng tệp bằng `hashlib.file_digest(..., "sha256")` rồi ghi SHA-256 chữ thường, đúng định dạng mà `report_blocker` của [Issue readiness](../../../.github/scripts/issue_readiness.py) đối chiếu. `--check` kiểm lại báo cáo với tệp trên đĩa nên chạy trước khi mở PR.
+
+Trạng thái dùng `pass`, `fail`, `timeout`, `blocked`, `not_run` theo [runbook thu bằng chứng](../../../docs/experiments.md#thu-thập-và-lưu-bằng-chứng). Giữ token, mã Croc, mật khẩu relay, khóa TLS và dữ liệu người dùng ngoài hiện vật; đánh dấu `<redacted>` tại dòng đã lược. Khi phiếu thiếu mục, script để khóa ở `blocked` kèm lý do thay vì suy ra số đo.
+
 ## Bàn giao
 
 Lab gồm bốn vai trò trên ba máy theo bố trí đã chốt. **B và C chạy trên cùng một Mac**: trong profile relay, B và C là hai container trên Docker bridge; trong profile Tailcat, B và C là hai tiến trình native trên Mac. Mọi số đo B↔C vì vậy không phản ánh đường LAN giữa hai máy riêng.
@@ -87,7 +143,7 @@ Lab gồm bốn vai trò trên ba máy theo bố trí đã chốt. **B và C ch�
 | Bên nhận | Có thể dùng ngay | Còn thiếu |
 | --- | --- | --- |
 | [#9 · Smoke tích hợp](https://github.com/Hkoado/Ratatoss/issues/9) | [Kiểm kê đầu mút](#kiểm-kê-đầu-mút) kèm OS/build của A, B, C, D. Fixture và cách kiểm tại từng đầu mút ở bảng trên. Croc v11.6.5 kèm SHA-256 executable: A Windows `1c59981c…`, B/C macOS `56d4c184…`, B/C container Linux `93648f37…` | Quyền và lịch cài, chạy ứng viên #9/#10 trên từng máy. Vị trí controller và cấu hình tích hợp. SHA-256 executable Croc tại D |
-| [#11 · Demo bốn Node](https://github.com/Hkoado/Ratatoss/issues/11) | Hiện vật B↔C trên cùng Mac: [B→C và C→B lúc 00:30](2026-11-28-0030-bc.json). Ca đồng thời có overlap đo tại B: [relay WAN A→B lúc 00:46](2026-11-28-0046-wan.json) và [profile Tailcat direct IPv6 lúc 01:55 và 02:11](tailcat/README.md). Runner và hiệu chuẩn bộ đo đi kèm | Ứng viên tích hợp từ #9/#10 và lịch demo để chạy `r14 same-installer-abcd`. Nếu demo yêu cầu B và C là hai máy riêng thì cần thêm số đo B↔C trên LAN thật |
+| [#11 · Demo bốn Node](https://github.com/Hkoado/Ratatoss/issues/11) | Hiện vật B↔C trên cùng Mac: [B→C và C→B lúc 00:30](2026-11-28-0030-bc.json). Ca đồng thời có overlap đo tại B: [relay WAN A→B lúc 00:46](2026-11-28-0046-wan.json) và [profile Tailcat direct IPv6 lúc 01:55 và 02:11](tailcat/README.md). Runner và hiệu chuẩn bộ đo đi kèm | Ứng viên tích hợp từ #9/#10 và lịch demo để chạy `r14 same-installer-abcd`. Nếu demo yêu cầu B và C là hai máy riêng thì cần thêm số đo B↔C trên LAN thật. Hai khóa `same-installer-abcd` và `measured-lan-bc` trong [readiness](readiness.json) đang `blocked`; mục **Hai phép kiểm preflight cho #11** ở trên ghi điều kiện đạt và phiếu phiên |
 | [#12 · Đối chứng](https://github.com/Hkoado/Ratatoss/issues/12) | Digest fixture (`fixture-hash` đạt). Pin Croc và SHA-256 executable của A, B, C. Topology, relay và cờ của từng đầu cho profile relay và profile Tailcat. Bối cảnh mạng: upload của A và download của B tới Cloudflare, ghi trên [#60](https://github.com/Hkoado/Ratatoss/issues/60), chưa phải phép đo độc lập trên tuyến A→B | **Cấu hình đối chứng chờ #6/#12:** relay được duyệt, slot RX/TX theo [ngân sách #6](https://github.com/Hkoado/Ratatoss/issues/6), link rate, latency, loss và nút nghẽn đo độc lập của từng tuyến, SHA-256 executable Croc tại D, topology demo của #11. [Checklist #43](../../../spec/operations/r22-run-checklist.md) · [Trạng thái `locked-croc-network-slots`](../r22-preflight/readiness.json) |
 
 Ứng viên demo #9/#10 và cấu hình đối chứng #6/#12 là hai đầu vào riêng. Hồ sơ này không thay thế bước khóa cấu hình của #12 và không thay thế lịch demo của #11.
