@@ -8,6 +8,8 @@ from unittest.mock import patch
 from ratatoss.transport import DIRECT_ONLY_VERSION, DIRECT_ONLY_WINDOWS_X64_SHA256
 
 BUILD = Path(__file__).resolve().parents[1] / "packaging" / "windows" / "build.py"
+if not BUILD.is_file():
+    raise unittest.SkipTest("Packaging scripts are kept outside the installed wheel")
 SPEC = importlib.util.spec_from_file_location("ratatoss_windows_build", BUILD)
 build = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(build)
