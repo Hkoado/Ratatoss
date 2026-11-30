@@ -216,7 +216,7 @@ class AgentFlowTests(Lab):
 
         asyncio.run(scenario())
 
-    def test_poll_delay_that_exhausts_the_lease_fails_before_croc_starts(self):
+    def test_ready_delay_that_exhausts_receiver_lease_fails_before_croc_starts(self):
         async def scenario():
             offset = [0.0]
             a, b = await self.enrolled("a", "b", b={"clock": lambda: time.monotonic() + offset[0]})
@@ -232,16 +232,46 @@ class AgentFlowTests(Lab):
 
             b.client.request = slow_ready
             created = await a.create_job(self.source_file(BATCH), [b.credentials.device_id])
+            job_id = created["job_id"]
+            await drive([a, b], lambda: job_id in a.reconciled
+                        and any(o["state"] == "PENDING" for o in b.offers))
+            await b.decide_offer(b.offers[0]["offer_id"], "ACCEPT", False)
+            # Only the receiver's ready reply is delayed. Drive it through failure
+            # before the sender polls the code already issued by the controller.
+            await drive([b], lambda: self.row(
+                "SELECT 1 FROM audit WHERE result_code = 'TRANSPORT_TIMEOUT'") is not None)
+            self.assertEqual(self.croc.spawns["b", "RX"], 0)
+            with closing(sqlite3.connect(b.store.root / "node.sqlite3")) as db:
+                attempt = db.execute("SELECT state FROM local_attempts").fetchone()
+            self.assertEqual(attempt[0], "FAILED")
+            self.assertEqual(b.store.local_job(job_id)["inventory"], ())
+
+        asyncio.run(scenario())
+
+    def test_poll_delay_that_exhausts_sender_lease_fails_before_croc_starts(self):
+        async def scenario():
+            offset = [0.0]
+            a, b = await self.enrolled("a", "b", a={"clock": lambda: time.monotonic() + offset[0]})
+            self.connect(a, b)
+            self.routes[a.credentials.device_id, b.credentials.device_id] = LINK
+            request = a.client.request
+
+            def slow_poll(method, path, **kwargs):
+                response = request(method, path, **kwargs)
+                if path == "/v1/devices/me/assignments" and any(
+                    assignment.get("croc_code") for assignment in response.body["assignments"]
+                ):
+                    offset[0] += PROFILE.lease_ms / 1000
+                return response
+
+            a.client.request = slow_poll
+            await a.create_job(self.source_file(BATCH), [b.credentials.device_id])
             await drive([a, b], lambda: any(o["state"] == "PENDING" for o in b.offers))
             await b.decide_offer(b.offers[0]["offer_id"], "ACCEPT", False)
             await drive([a, b], lambda: self.row(
                 "SELECT 1 FROM audit WHERE result_code = 'TRANSPORT_TIMEOUT'") is not None)
-            self.assertEqual(self.croc.spawns["b", "RX"], 0)
+            self.assertGreaterEqual(offset[0], PROFILE.lease_ms / 1000)
             self.assertEqual(self.croc.spawns["a", "TX"], 0)
-            attempt = sqlite3.connect(b.store.root / "node.sqlite3").execute(
-                "SELECT state FROM local_attempts").fetchone()
-            self.assertEqual(attempt[0], "FAILED")
-            self.assertEqual(b.store.local_job(created["job_id"])["inventory"], ())
 
         asyncio.run(scenario())
 
@@ -441,8 +471,10 @@ class EndToEndTests(Lab):
         self.pair(nodes["a"], nodes["c"])
         self.pair(nodes["b"], nodes["c"])
         a, b, c = (nodes[name][1] for name in "abc")
-        peers = {p["peer_device_id"] for p in a.state()["pairs"] if p["state"] == "ACTIVE"}
-        self.assertEqual(peers, {ids["b"], ids["c"]})
+        def active_peers():
+            return {p["peer_device_id"] for p in a.state()["pairs"] if p["state"] == "ACTIVE"}
+
+        wait(lambda: active_peers() == {ids["b"], ids["c"]})
 
         for source, target in (("a", "b"), ("a", "c"), ("b", "c"), ("c", "b")):
             self.routes[ids[source], ids[target]] = LINK
