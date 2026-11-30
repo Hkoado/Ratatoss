@@ -20,7 +20,24 @@
   }
 
   function say(text) {
-    $("trang-thai").textContent = text;
+    const status = $("trang-thai");
+    if (status.textContent !== text) status.textContent = text;
+  }
+
+  function showView(moveFocus = false) {
+    if (moveFocus && location.hash === "#web-chinh") return;
+    const links = [...document.querySelectorAll(".side-nav a")];
+    const current = links.find((link) => link.hash === location.hash) || links[0];
+    for (const link of links) {
+      const selected = link === current;
+      if (selected) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+      $(link.hash.slice(1)).hidden = !selected;
+    }
+    if (moveFocus) {
+      $(current.hash.slice(1)).querySelector("h1").focus({ preventScroll: true });
+      window.scrollTo(0, 0);
+    }
   }
 
   async function session() {
@@ -58,9 +75,10 @@
   }
 
   function renderDevice(device) {
+    $("ten-node").textContent = device.display_name || "Node cục bộ";
     const info = $("thiet-bi-thong-tin");
     info.replaceChildren();
-    const list = element("dl", "facts");
+    const list = element("dl", "rt-facts");
     const add = (label, value) => {
       list.append(element("dt", null, label), element("dd", null, value));
     };
@@ -92,13 +110,13 @@
       const item = element("li");
       item.append(element("strong", null, pair.peer_name || "Thiết bị chưa rõ"), " · ", pairState(pair));
       if (pair.pair_code) {
-        item.append(element("p", null, "Mã ghép gửi cho máy kia:"), element("code", null, pair.pair_code));
+        item.append(element("p", null, "Mã ghép gửi cho máy kia:"), element("code", "rt-code", pair.pair_code));
       }
       if (pair.state === "CLAIMED") {
         item.append(element("p", null, `Mã đối chiếu: ${pair.comparison_code}`));
         if (!pair.confirmed_by_me) {
           for (const [label, decision] of [["Xác nhận", "CONFIRM"], ["Từ chối", "REJECT"]]) {
-            const control = element("button", null, label);
+            const control = element("button", "rt-button", label);
             control.type = "button";
             control.addEventListener("click", () => act(
               () => post(`/api/pairs/${pair.pair_id}/decision`, { decision }), "Đã gửi quyết định ghép.",
@@ -106,25 +124,24 @@
             item.append(" ", control);
           }
         } else {
-          item.append(element("p", "hint", "Đã xác nhận trên máy này. Chờ máy kia."));
+          item.append(element("p", "rt-hint", "Đã xác nhận trên máy này. Chờ máy kia."));
         }
       }
       list.append(item);
     }
   }
 
-  function renderTargets(pairs) {
-    const peers = pairs.filter((pair) => pair.state === "ACTIVE" && pair.peer_device_id);
+  function renderTargets(peers) {
     const key = peers.map((pair) => `${pair.peer_device_id}:${pair.peer_name}`).join("|");
     if (key === peersKey) return;
     peersKey = key;
     const box = $("dich-gui");
     const checked = new Set([...box.querySelectorAll("input:checked")].map((input) => input.value));
     box.replaceChildren(element("legend", null, "Gửi tới thiết bị đã ghép"));
-    if (!peers.length) box.append(element("p", "hint", "Chưa có thiết bị đã ghép."));
+    if (!peers.length) box.append(element("p", "rt-hint", "Chưa có thiết bị đã ghép."));
     for (const pair of peers) {
-      const label = element("label", "choice");
-      const input = element("input");
+      const label = element("label", "rt-choice");
+      const input = element("input", "rt-checkbox");
       input.type = "checkbox";
       input.name = "target";
       input.value = pair.peer_device_id;
@@ -140,7 +157,7 @@
       root = element("div", "rt-transfer-item");
       root.dataset.id = id;
       roots.set(id, root);
-      container.querySelector(":scope > .hint")?.remove();
+      container.querySelector(":scope > .rt-hint")?.remove();
     }
     return root;
   }
@@ -152,7 +169,9 @@
         roots.delete(id);
       }
     }
-    if (!roots.size && !container.querySelector(":scope > .hint")) container.append(element("p", "hint", empty));
+    if (!roots.size && !container.querySelector(":scope > .rt-hint")) {
+      container.append(element("p", "rt-card rt-hint", empty));
+    }
   }
 
   function renderOffers(offers) {
@@ -175,16 +194,17 @@
       const root = keyed(container, progressRoots, job.job_id);
       ordered.push(root);
       if (!root.firstElementChild) {
+        root.classList.add("rt-card");
         root.append(element("div", "job-header"), element("div", "job-relay"),
           element("div", "job-progress"), element("div", "job-targets"));
       }
       const [header, relay, body, targets] = root.children;
       header.replaceChildren(element("strong", null, job.file_name), " · ",
         job.role === "SOURCE" ? "Gửi đi" : "Nhận về");
-      if (job.state === "UNPUBLISHED") header.append(element("p", "hint", "Chưa công bố tới điều phối. Node sẽ thử lại."));
-      if (job.error) header.append(element("p", "hint", `Lỗi gần nhất: ${job.error}`));
+      if (job.state === "UNPUBLISHED") header.append(element("p", "rt-hint", "Chưa công bố tới điều phối. Node sẽ thử lại."));
+      if (job.error) header.append(element("p", "rt-hint", `Lỗi gần nhất: ${job.error}`));
       if (job.role === "SOURCE" && ["OPEN", "UNPUBLISHED"].includes(job.state)) {
-        const cancel = element("button", null, "Hủy lượt gửi");
+        const cancel = element("button", "rt-button", "Hủy lượt gửi");
         cancel.type = "button";
         cancel.addEventListener("click", () => act(() => post(`/api/jobs/${job.job_id}/cancel`), "Đã hủy lượt gửi."));
         header.append(" ", cancel);
@@ -218,19 +238,19 @@
     box.replaceChildren();
     if (!proposal) return;
     if (proposal.confirmed) {
-      box.append(element("p", "hint", `Đã xác nhận chuyển qua đường ${proposal.relay_profile}.`));
+      box.append(element("p", "rt-hint", `Đã xác nhận chuyển qua đường ${proposal.relay_profile}.`));
       return;
     }
-    box.append(element("p", "notice", "Chưa thiết lập được đường trực tiếp"),
-      element("p", "hint", relayReasons[proposal.reason] || `Lý do: ${proposal.reason}`));
-    const open = element("button", null, "Chuyển đường truyền");
+    box.append(element("p", null, "Chưa thiết lập được đường trực tiếp"),
+      element("p", "rt-hint", relayReasons[proposal.reason] || `Lý do: ${proposal.reason}`));
+    const open = element("button", "rt-button", "Chuyển đường truyền");
     open.type = "button";
-    const dialog = element("dialog", "relay-dialog");
+    const dialog = element("dialog", "rt-dialog rt-stack");
     dialog.append(element("p", null, `Đường được đề nghị: ${proposal.relay_profile}. Dữ liệu còn thiếu `
       + "sẽ đi qua máy chủ chuyển tiếp. Các phần đã xác minh được giữ nguyên."));
-    const confirm = element("button", null, "Xác nhận chuyển");
+    const confirm = element("button", "rt-button rt-button-primary", "Xác nhận chuyển");
     confirm.type = "button";
-    const wait = element("button", "secondary", "Tiếp tục chờ");
+    const wait = element("button", "rt-button", "Tiếp tục chờ");
     wait.type = "button";
     wait.addEventListener("click", () => {
       dialog.close();
@@ -241,7 +261,9 @@
       act(() => post(`/api/offers/${job.offer_id}/relay`, { relay_profile: proposal.relay_profile }),
         "Đã xác nhận chuyển đường truyền.");
     });
-    dialog.append(confirm, " ", wait);
+    const actions = element("div", "rt-actions");
+    actions.append(confirm, wait);
+    dialog.append(actions);
     open.addEventListener("click", () => {
       dialog.showModal();
       confirm.focus();
@@ -284,11 +306,40 @@
     }
   }
 
+  function renderOverview(peers, offers, jobs) {
+    $("luot-truyen-dang-mo").textContent = jobs.filter((job) => job.progress.outcome === "open").length;
+    $("so-thiet-bi-da-ghep").textContent = peers.length;
+    $("loi-moi-dang-cho").textContent = offers.filter((offer) => offer.state === "PENDING").length;
+    $("luot-truyen-da-xac-minh").textContent = jobs.filter((job) => job.progress.file_verified).length;
+
+    const overviewPeers = $("tong-quan-thiet-bi");
+    if (peers.length) {
+      const list = element("ul", "rt-list");
+      for (const peer of peers) list.append(element("li", null, peer.peer_name || peer.peer_device_id));
+      overviewPeers.replaceChildren(list);
+    } else {
+      overviewPeers.replaceChildren(element("p", "rt-hint", "Chưa có thiết bị đã ghép."));
+    }
+
+    const overviewProgress = $("tong-quan-tien-do");
+    const recent = jobs[0];
+    const filename = $("tong-quan-ten-tep");
+    filename.hidden = !recent;
+    filename.textContent = recent?.file_name || "";
+    if (recent) {
+      ui().renderProgress(overviewProgress, recent.progress);
+    } else {
+      overviewProgress.replaceChildren(element("p", "rt-hint", "Chưa có lượt truyền."));
+    }
+  }
+
   function render(state) {
     lastState = state;
+    const peers = state.pairs.filter((pair) => pair.state === "ACTIVE" && pair.peer_device_id);
+    renderOverview(peers, state.offers, state.jobs);
     renderDevice(state.device);
     renderPairs(state.pairs);
-    renderTargets(state.pairs);
+    renderTargets(peers);
     renderOffers(state.offers);
     renderJobs(state.jobs);
   }
@@ -398,6 +449,8 @@
   }
 
   document.addEventListener("DOMContentLoaded", () => {
+    showView();
+    window.addEventListener("hashchange", () => showView(true));
     bind();
     session().catch(() => {});
     refresh();

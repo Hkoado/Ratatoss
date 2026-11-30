@@ -38,8 +38,7 @@
   }
 
   function button(label, focusKey, handler, primary = false) {
-    const control = element("button", primary
-      ? "rt-transfer-button rt-transfer-primary" : "rt-transfer-button", label);
+    const control = element("button", primary ? "rt-button rt-button-primary" : "rt-button", label);
     control.type = "button";
     control.dataset.transferFocus = focusKey;
     control.addEventListener("click", handler);
@@ -51,7 +50,7 @@
   }
 
   function card(title, status, tone) {
-    const content = element("div", "rt-transfer-card");
+    const content = element("div", "rt-card rt-transfer-card");
     const header = element("div", "rt-transfer-card-header");
     const heading = element("h2", "rt-transfer-heading", title);
     heading.tabIndex = -1;
@@ -109,12 +108,12 @@
   function consentControls(root, offerId) {
     const group = element("div", "rt-transfer-consent");
     const label = element("label", "rt-transfer-forward");
-    const forward = element("input", "rt-transfer-checkbox");
+    const forward = element("input", "rt-checkbox");
     forward.type = "checkbox";
     forward.dataset.transferFocus = "forward";
     label.append(forward, "Cho phép chuyển tiếp trong lượt gửi này");
 
-    const actions = element("div", "rt-transfer-actions");
+    const actions = element("div", "rt-actions");
     const decide = (decision) => emit(root, "ratatoss:offer-decision", {
       offer_id: offerId, decision, allow_forward: decision === "ACCEPT" && forward.checked,
     });
@@ -127,8 +126,8 @@
   }
 
   function withdrawControls(root, offerId) {
-    const actions = element("div", "rt-transfer-actions");
-    const dialog = element("dialog", "rt-transfer-dialog");
+    const actions = element("div", "rt-actions");
+    const dialog = element("dialog", "rt-dialog");
     dialog.setAttribute("aria-label", "Rút khỏi lượt gửi");
     const trigger = button("Rút khỏi lượt gửi", "withdraw", () => {
       trigger.focus({ preventScroll: true });
@@ -140,7 +139,7 @@
       dialog.close();
       emit(root, "ratatoss:offer-withdraw", { offer_id: offerId });
     });
-    const choices = element("div", "rt-transfer-actions");
+    const choices = element("div", "rt-actions");
     choices.append(cancel, confirm);
     dialog.append(element("p", "rt-transfer-note", "Rút khỏi lượt gửi sẽ dừng tải và chuyển tiếp."),
       choices);
@@ -179,7 +178,7 @@
         ? consentControls(root, view.offer_id) : withdrawControls(root, view.offer_id));
       if (view.state === "PENDING") {
         // The default follows the snapshot. Native checkbox edits keep their value.
-        controls.querySelector(".rt-transfer-checkbox").defaultChecked = view.allow_forward === true;
+        controls.querySelector(".rt-checkbox").defaultChecked = view.allow_forward === true;
       }
       if (!retainedControls) {
         controls.dataset.offerAction = view.state;
