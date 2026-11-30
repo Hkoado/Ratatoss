@@ -150,7 +150,7 @@ class TestSummarizeR22(unittest.TestCase):
             ({"synthetic": {**record, "receipts": {"C": b}}}, "expected target ID"),
             ({"synthetic": {**record, "receipts": {"B": {**b, "received_monotonic_ms": 90}}}}, "at or after"),
             ({"synthetic": {**record, "receipts": {"B": {**b, "sha256": "a" * 64}}}}, "does not match the fixture"),
-            ({"synthetic": {**record, "receipts": {}}}, "CSV makespan does not match"),
+            ({"synthetic": {**record, "receipts": {"B": {**b, "received_monotonic_ms": 121}}}}, "CSV makespan does not match"),
             ({"synthetic": {**record, "relay_payload_bytes": -1}}, "relay_payload_bytes must be"),
             ({"synthetic": {**record, "retry_count": True}}, "retry_count must be"),
         ):
@@ -160,6 +160,42 @@ class TestSummarizeR22(unittest.TestCase):
                 self.assertIn(message, result.stderr)
         run, = self.summarize(rows, configurations, run_evidence={"synthetic": record})["groups"][0]["runs"]
         self.assertEqual(run["measurements"]["makespan_ms"], 20)
+
+    def test_synthetic_pass_requires_start_and_receipts_for_all_targets(self):
+        rows = [self.run_row("synthetic", makespan="")]
+        configurations = {"synthetic": {"run_ids": ["synthetic"]}}
+        receipt = {"received_monotonic_ms": 120, "sha256": "b" * 64}
+        record = {"started_monotonic_ms": 100, "expected_targets": ["B"], "receipts": {"B": receipt}}
+        for override in ({"expected_targets": ["B", "C"]}, {"started_monotonic_ms": None}):
+            with self.subTest(override=override):
+                result = self.invoke(rows, configurations, run_evidence={"synthetic": {**record, **override}})
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("pass requires a start time and a verified receipt for every expected target", result.stderr)
+
+    def test_synthetic_run_evidence_includes_each_observed_transfer_target(self):
+        rows = [self.run_row("synthetic-pass", makespan=""), self.run_row("synthetic-timeout", status="timeout", makespan="")]
+        configurations = {"synthetic": {"run_ids": ["synthetic-pass", "synthetic-timeout"]}}
+        self.write_csv(self.transfers, self.headers["transfers"], [
+            {"run_id": "synthetic-pass", "target_peer": "B", "status": "pass", "notes": "Synthetic transfer."},
+            {"run_id": "synthetic-pass", "target_peer": "C", "status": "fail", "notes": "Synthetic failed attempt."},
+            {"run_id": "synthetic-timeout", "target_peer": "D", "status": "timeout", "notes": "Synthetic transfer."},
+        ])
+        receipt = {"received_monotonic_ms": 120, "sha256": "b" * 64}
+        evidence = {
+            "synthetic-pass": {"started_monotonic_ms": 100, "expected_targets": ["B"], "receipts": {"B": receipt}},
+            "synthetic-timeout": {"started_monotonic_ms": 100, "expected_targets": ["D", "E"], "receipts": {}},
+        }
+        result = self.invoke(rows, configurations, run_evidence=evidence)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Run 'synthetic-pass': expected_targets omits transfers.csv target_peer: ['C']", result.stderr)
+
+        evidence["synthetic-pass"]["expected_targets"].append("C")
+        evidence["synthetic-pass"]["receipts"]["C"] = {**receipt, "received_monotonic_ms": 125}
+        group, = self.summarize(rows, configurations, run_evidence=evidence)["groups"]
+        passed, timed_out = group["runs"]
+        self.assertEqual(passed["measurements"]["makespan_ms"], 25)
+        self.assertEqual(timed_out["destination_receipts"], {"D": None, "E": None})
+        self.assertIsNone(timed_out["measurements"]["makespan_ms"])
 
     def test_status_counts_raw_references_and_stats_from_passing_runs(self):
         rows = [
