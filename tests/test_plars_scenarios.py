@@ -175,6 +175,70 @@ class SeedingTests(unittest.TestCase):
         origin_sends = [key for key in keys(first) + keys(second) if key[0] == "A"]
         self.assertEqual(len(origin_sends), 1)
 
+    def test_seed_skips_a_target_that_cannot_forward_within_the_lease_budget(self):
+        # Review of PR #107 on f6a8587: B has a route to C, but B->C needs
+        # 800 + 4,000 ms against a 2,000 ms budget, so B cannot forward batch
+        # 0. C->B needs 100 + 125 ms. Seeding C lets A send batch 0 once.
+        def snapshot(b=(), c=()):
+            return Snapshot(
+                batches=(Batch(0, SIZE),),
+                devices=(
+                    device("A", (0,), rx=(), transmit=True, origin=True),
+                    device("B", b, target=True, transmit=True, eta=2_000),
+                    device("C", c, target=True, transmit=True, eta=5_000),
+                ),
+                routes=(
+                    Route("A", "B", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("A", "C", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("B", "C", WAN // 4, 800, wan=True),
+                    Route("C", "B", LAN, 100, resources=("lan",)),
+                ),
+                resources=(SharedResource("a-uplink", WAN), SharedResource("lan", LAN)),
+                target_order=SHORTEST_ETA_FIRST,
+                seed_first=True,
+                lease_budget_ms=2_000,
+            )
+
+        first = select_assignments(snapshot())
+        self.assertEqual(keys(first), [("A", "C", 0)])
+        second = select_assignments(snapshot(c=(0,)))
+        self.assertEqual(keys(second), [("C", "B", 0)])
+        origin_sends = [key for key in keys(first) + keys(second) if key[0] == "A"]
+        self.assertEqual(len(origin_sends), 1)
+
+    def test_starved_target_gets_a_batch_already_seeded_to_a_peer(self):
+        # Review of PR #107 on f6a8587: only batch 0 (1,000,000 bytes) fits the
+        # lease on A->D at 16 Mbit/s. B already holds batch 0 but cannot reach
+        # D. Filtering seeded batches left D with nothing, and B and C took the
+        # single origin slot in both ticks.
+        def snapshot(seed, b=(0,), c=()):
+            return Snapshot(
+                batches=(Batch(0, 1_000_000), Batch(1, SIZE), Batch(2, SIZE)),
+                devices=(
+                    device("A", (0, 1, 2), rx=(), transmit=True, origin=True),
+                    device("B", b, target=True, transmit=True, eta=4_000),
+                    device("C", c, target=True, transmit=True, eta=4_000),
+                    device("D", target=True, eta=9_000, idle_ms=30_000),
+                ),
+                routes=(
+                    Route("A", "B", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("A", "C", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("A", "D", WAN // 4, 500, wan=True, resources=("a-uplink",)),
+                    Route("B", "C", LAN, 100, resources=("lan",)),
+                    Route("C", "B", LAN, 100, resources=("lan",)),
+                ),
+                resources=(SharedResource("a-uplink", WAN), SharedResource("lan", LAN)),
+                seed_first=seed,
+                lease_budget_ms=2_000,
+                starvation_ms=1_000,
+            )
+
+        for seed in (False, True):
+            with self.subTest(seed_first=seed):
+                result = select_assignments(snapshot(seed))
+                self.assertIn(("A", "D", 0), keys(result))
+                self.assertNotIn("D", waiting(result))
+
     def test_non_forwarding_target_still_takes_the_origin_in_regular_passes(self):
         # Without a forwarder, seeding is skipped and A->B stays available.
         snapshot = Snapshot(

@@ -179,14 +179,18 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     Starved targets are ordered by the longest ``idle_ms`` first, then by
     ``target_order`` and device ID.
 
-    With ``seed_first``, a seeding phase runs before those passes. Only
-    targets that may transmit and have a route to another target take part,
-    plus starved targets. In each of its passes such a target may take one
-    batch from an origin on slots free now, limited to batches that no other
-    device has verified or holds a lease for. Each seeded batch goes to one
-    target only, so the origin spreads distinct batches that peers can
-    forward. The regular passes then share what capacity is left, including
-    origin routes to targets that cannot forward.
+    With ``seed_first``, each starved target first takes its first regular
+    pass, so seeding cannot claim the origin before a target past the
+    threshold has been considered. A seeding phase follows. In each of its
+    passes a target that may transmit can take one batch from an origin on
+    slots free now, limited to batches that no other device has verified or
+    holds a lease for, and that the target could forward to another target
+    still missing it. Forwarding counts only when that route's setup,
+    transfer at its route goodput, the other target's verification and the
+    lease margin fit the lease budget. Each seeded batch goes to one target
+    only, so the origin spreads distinct batches that peers can forward. The
+    regular passes then share what capacity is left, including origin routes
+    to targets that cannot forward.
 
     Routes that offered a target no option when last considered are listed
     in ``rejected`` with NO_BANDWIDTH or LEASE_BUDGET. A target without any
@@ -249,28 +253,80 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
             origin_bytes=choice.origin_bytes,
         ))
 
+    waiting: dict[str, str] = {}
+    rejected: dict[tuple[str, str], str] = {}
+
+    def visit(target: Device) -> bool:
+        """Give the target at most one regular assignment; tell whether it got one."""
+        if target.device_id in waiting:
+            return False
+        missing = missing_for(target)
+        if not missing:
+            return False
+        options = list(_options(target, missing, sources, sizes, routes, available,
+                                rx_slots, tx_slots, limits, rejected))
+        if not options:
+            if target.device_id not in granted:
+                over_budget = any(
+                    reason == LEASE_BUDGET and target_id == target.device_id
+                    for (_, target_id), reason in rejected.items()
+                )
+                waiting[target.device_id] = LEASE_BUDGET if over_budget else NO_CANDIDATE
+            return False
+        choice = _choose(options, snapshot.tolerance_ms)
+        if choice.wait_ms:
+            held = choice
+            immediate = [
+                option for option in options
+                if not option.wait_ms and option.batch_id != held.batch_id
+                and not _delays(held, option, target, devices[held.source_id],
+                                sizes, routes, available, rx_slots, tx_slots, limits)
+            ]
+            if not immediate:
+                waiting[target.device_id] = WAIT_FOR_SLOT
+                return False
+            choice = _choose(immediate, snapshot.tolerance_ms)
+        grant(choice, target)
+        return True
+
+    def forwards(target: Device, batch_id: int) -> bool:
+        """Tell whether the target could pass the batch on within the lease budget."""
+        budget_ms, margin_ms = limits
+        for other in targets:
+            route = routes.get((target.device_id, other.device_id))
+            if (route is None or batch_id in other.verified_batches
+                    or (other.device_id, batch_id) in reserved):
+                continue
+            work_ms = route.setup_ms + _transfer_ms(sizes[batch_id], route.goodput_bps)
+            if budget_ms is None or work_ms + other.verify_ms + margin_ms <= budget_ms:
+                return True
+        return False
+
+    # Targets already given their first regular pass, mapped to whether it granted.
+    visited_first: dict[str, bool] = {}
     origins = [source for source in sources if source.is_origin]
     if snapshot.seed_first and origins:
+        # Starved targets take their regular pass before seeding claims the
+        # origin, so a batch already seeded to a peer can still reach them.
+        for target in targets:
+            if starved(target):
+                visited_first[target.device_id] = visit(target)
+
         seeded = {batch_id for device in devices.values() if not device.is_origin
                   for batch_id in device.verified_batches}
         seeded.update(batch_id for target_id, batch_id in reserved
                       if not devices[target_id].is_origin)
-        # Seed only targets that can pass a batch on to another target, so the
-        # origin sends each batch once. Starved targets keep their priority.
+        # Seed a batch only to a target that can forward that batch to another
+        # target missing it, so the origin sends each batch once.
         source_ids = {source.device_id for source in sources}
-        forwarders = {
-            target.device_id for target in targets
-            if target.device_id in source_ids
-            and any((target.device_id, other.device_id) in routes
-                    for other in targets if other.device_id != target.device_id)
-        }
         progress = True
         while progress:
             progress = False
             for target in targets:
-                if target.device_id not in forwarders and not starved(target):
+                if target.device_id not in source_ids or target.device_id in waiting:
                     continue
-                missing =[batch_id for batch_id in missing_for(target) if batch_id not in seeded]
+                missing = [batch_id for batch_id in missing_for(target)
+                           if batch_id not in seeded and forwards(target, batch_id)]
                 options = [
                     option for option in _options(target, missing, origins, sizes, routes,
                                                   available, rx_slots, tx_slots, limits, None)
@@ -283,43 +339,14 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
                 seeded.add(choice.batch_id)
                 progress = True
 
-    waiting: dict[str, str] = {}
-    rejected: dict[tuple[str, str], str] = {}
     progress = True
     while progress:
         progress = False
         for target in targets:
-            if target.device_id in waiting:
+            if target.device_id in visited_first:
+                progress = visited_first.pop(target.device_id) or progress
                 continue
-            missing = missing_for(target)
-            if not missing:
-                continue
-            options = list(_options(target, missing, sources, sizes, routes, available,
-                                    rx_slots, tx_slots, limits, rejected))
-            if not options:
-                if target.device_id not in granted:
-                    over_budget = any(
-                        reason == LEASE_BUDGET and target_id == target.device_id
-                        for (_, target_id), reason in rejected.items()
-                    )
-                    waiting[target.device_id] = LEASE_BUDGET if over_budget else NO_CANDIDATE
-                continue
-            choice = _choose(options, snapshot.tolerance_ms)
-            if choice.wait_ms:
-                held = choice
-                immediate = [
-                    option for option in options
-                    if not option.wait_ms and option.batch_id != held.batch_id
-                    and not _delays(held, option, target, devices[held.source_id],
-                                    sizes, routes, available, rx_slots, tx_slots, limits)
-                ]
-                if not immediate:
-                    waiting[target.device_id] = WAIT_FOR_SLOT
-                    continue
-                choice = _choose(immediate, snapshot.tolerance_ms)
-
-            grant(choice, target)
-            progress = True
+            progress = visit(target) or progress
 
     return SelectionRound(
         selections=tuple(selections),
