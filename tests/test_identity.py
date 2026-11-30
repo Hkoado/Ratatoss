@@ -242,8 +242,10 @@ class NodeIdentityStartupTests(unittest.TestCase):
     def test_macos_launcher_explains_an_unreadable_identity(self):
         import importlib.util
 
-        spec = importlib.util.spec_from_file_location(
-            "macos_launcher", Path(__file__).resolve().parents[1] / "packaging" / "macos" / "launcher.py")
+        source = Path(__file__).resolve().parents[1] / "packaging" / "macos" / "launcher.py"
+        if not source.is_file():
+            self.skipTest("packaging sources are not shipped with the installed-package test copy")
+        spec = importlib.util.spec_from_file_location("macos_launcher", source)
         launcher = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(launcher)
         self.data.mkdir(parents=True)
