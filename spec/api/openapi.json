@@ -1977,7 +1977,7 @@
       "post": {
         "operationId": "confirmOfferRelay",
         "summary": "Confirm that a relay may carry the target's missing batches",
-        "description": "Only the target of an ACCEPTED offer in an OPEN job may confirm, and only a relay link that has a configured route to it. Other devices get 404; another link gets 409. A repeat returns the same confirmed_at. The scheduler issues relay leases, lists them and accepts ready only after this confirmation (ADR 0003).",
+        "description": "Only the target of an ACCEPTED offer in an OPEN job may confirm, and its first confirmation must match the current relay proposal in the write transaction. Other devices get 404. A missing or changed proposal gets 409. A repeat returns the same confirmed_at. The scheduler issues relay leases, lists them and accepts ready only after this confirmation (ADR 0003).",
         "security": [
           {
             "DeviceBearer": []

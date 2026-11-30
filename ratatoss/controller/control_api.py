@@ -219,7 +219,8 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
     async def relay_consent(offer_id: str, request: Request):
         def apply(registry, device_id, body, _replay):
             _keys(body, "relay_profile")
-            return confirm_relay(registry, runtime.config.schedule, device_id, offer_id, body["relay_profile"])
+            return confirm_relay(registry, runtime.config.schedule, runtime.config.lease_profiles,
+                                 device_id, offer_id, body["relay_profile"])
         return await run(request, apply, resource_id=offer_id, json_body=True, durable=True, resource="offer")
 
     @router.post("/devices/me/heartbeat")
