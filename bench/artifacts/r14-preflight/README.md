@@ -110,9 +110,9 @@ Ghi phiếu phiên vào một tệp JSON UTF-8 trong thư mục này, cạnh cá
 | Trường | Nội dung |
 | --- | --- |
 | `installer` | `version`, SHA-256 của bộ cài và `evidence` (manifest hoặc log `Get-FileHash` đã lược bí mật) |
-| `nodes.A` … `nodes.D` | `os`, `installer_sha256` đọc tại máy, `loopback_ui`, `enrolled`, `paired_with` (định danh máy khác) và `evidence` |
-| `lan_bc` | `croc_version`, `croc_sha256`, `config` gồm `relay`, `route` (`direct`, `relay` hoặc `unknown`) và `flags` |
-| `lan_bc.directions` | `b-to-c` và `c-to-b`; mỗi chiều có `bytes`, `payload_sha256`, `elapsed_ms` và `evidence` |
+| `nodes.A` … `nodes.D` | `os`, `installer_sha256` đọc tại máy, `loopback_ui`, `enrolled`, `paired_with` (định danh máy khác) và `evidence`. Mỗi Node cần ít nhất một máy trong `paired_with` cũng liệt kê lại Node đó, tức cặp được xác nhận ở cả hai đầu |
+| `lan_bc` | `croc_version`, `croc_sha256`, `machine_ids` gồm `B` và `C` là định danh hai máy vật lý khác nhau, `config` gồm `relay`, `route` (`direct` hoặc `relay`) và `flags` |
+| `lan_bc.directions` | `b-to-c` và `c-to-b`; mỗi chiều có `from`, `to`, `route` quan sát từ bằng chứng đường truyền của chính chiều đó (phải trùng `config.route`), `bytes`, `payload_sha256`, `elapsed_ms` hữu hạn và dương, cùng `evidence` |
 | `cases` | Bốn ca ở bảng trên; mỗi ca có `status` kèm `evidence` khi `pass`, hoặc `reason` khi khác `pass` |
 
 ```powershell
@@ -122,9 +122,9 @@ python -m scripts.collect_r14_preflight `
 python -m scripts.collect_r14_preflight --check bench/artifacts/r14-preflight/readiness.json
 ```
 
-`evidence` là đường dẫn tương đối trong cùng thư mục phiếu, không dùng `..` và không dùng đường dẫn tuyệt đối. Script băm từng tệp bằng `hashlib.file_digest(..., "sha256")` rồi ghi SHA-256 chữ thường, đúng định dạng mà `report_blocker` của [Issue readiness](../../../.github/scripts/issue_readiness.py) đối chiếu. `--check` kiểm lại báo cáo với tệp trên đĩa nên chạy trước khi mở PR.
+`evidence` là đường dẫn tương đối trong cùng thư mục phiếu, không dùng `..`, không dùng đường dẫn tuyệt đối và không dùng symlink trỏ ra ngoài thư mục. `--output` phải nằm cùng thư mục với `--session`. Script băm từng tệp bằng `hashlib.file_digest(..., "sha256")` rồi ghi SHA-256 chữ thường, đúng định dạng mà `report_blocker` của [Issue readiness](../../../.github/scripts/issue_readiness.py) đối chiếu. `--check` kiểm lại báo cáo với tệp trên đĩa nên chạy trước khi mở PR.
 
-Trạng thái dùng `pass`, `fail`, `timeout`, `blocked`, `not_run` theo [runbook thu bằng chứng](../../../docs/experiments.md#thu-thập-và-lưu-bằng-chứng). Giữ token, mã Croc, mật khẩu relay, khóa TLS và dữ liệu người dùng ngoài hiện vật; đánh dấu `<redacted>` tại dòng đã lược. Khi phiếu thiếu mục, script để khóa ở `blocked` kèm lý do thay vì suy ra số đo.
+Trạng thái dùng `pass`, `fail`, `timeout`, `blocked`, `not_run` theo [runbook thu bằng chứng](../../../docs/experiments.md#thu-thập-và-lưu-bằng-chứng). Giữ token, mã Croc, mật khẩu relay, khóa TLS và dữ liệu người dùng ngoài hiện vật; thay giá trị của từng trường bí mật bằng `<redacted>`. Script kiểm từng trường, nên một trường đã lược không che trường khác trên cùng dòng. Log văn bản phải đọc được dạng UTF-8 hoặc UTF-16; tệp văn bản không giải mã được bị chặn, còn ảnh, video và PDF không qua bước quét. Khi phiếu thiếu mục, script để khóa ở `blocked` kèm lý do thay vì suy ra số đo.
 
 ## Bàn giao
 
