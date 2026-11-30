@@ -16,6 +16,7 @@ import secrets
 import sys
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -26,6 +27,7 @@ IDENTITY_FORMAT = 1
 _REQUIRED_FIELDS = {"format", "listen_key", "dial_key"}
 _OPTIONAL_FIELDS = {"derp_home_region"}
 STALE_PART_AGE_S = 60
+PIN_LOCK_TIMEOUT_S = 10.0
 # Exit code and message the launchers use when the identity file is unusable.
 EXIT_IDENTITY = 4
 IDENTITY_ERROR_MESSAGE = (
@@ -210,6 +212,104 @@ def load_or_create_identity(data_dir: Path) -> DeviceIdentity:
     finally:
         temporary.unlink(missing_ok=True)
     return identity
+
+
+def pin_derp_home_region(data_dir: Path, region_id: int) -> DeviceIdentity:
+    """Record the DERP home region once, keeping both keys byte for byte.
+
+    The region is the rendezvous paired devices use to find this listener
+    (ADR 0004 §1), so a region already in the file wins and is returned as is.
+    An OS file lock serializes pinning across processes; the new file replaces
+    the old one atomically and is read back before use.
+    """
+    if type(region_id) is not int or region_id <= 0:
+        raise ValueError("DERP home region must be a positive integer")
+    data_dir = Path(data_dir)
+    path = data_dir / IDENTITY_NAME
+    current = _read(path)
+    if current.derp_home_region is not None:
+        return current
+    with _pin_lock(data_dir):
+        # Re-read under the lock: whoever pinned first keeps its region.
+        current = _read(path)
+        if current.derp_home_region is not None:
+            return current
+        content = json.dumps({"format": IDENTITY_FORMAT, "listen_key": current.listen_private,
+                              "dial_key": current.dial_private, "derp_home_region": region_id})
+        temporary = data_dir / f".{IDENTITY_NAME}.{secrets.token_hex(8)}.part"
+        try:
+            _write_new(temporary, content)
+            _replace(temporary, path)
+            _fsync_directory(data_dir)
+        finally:
+            temporary.unlink(missing_ok=True)
+        pinned = _read(path)
+    if (pinned.listen_private, pinned.dial_private) != (current.listen_private, current.dial_private):
+        raise IdentityError(f"Device identity at {path} changed while the DERP home region was pinned.")
+    return pinned
+
+
+@contextmanager
+def _pin_lock(data_dir: Path):
+    """Hold an OS lock on a lock file next to the identity.
+
+    The lock belongs to the open handle, so the system drops it when the holder
+    exits or crashes; the lock file itself is never removed.
+    """
+    descriptor = os.open(data_dir / f".{IDENTITY_NAME}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + PIN_LOCK_TIMEOUT_S
+        while not _try_lock(descriptor):
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"Device identity at {data_dir / IDENTITY_NAME} is locked by another process")
+            time.sleep(0.02)
+        try:
+            yield
+        finally:
+            _unlock(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock(descriptor: int) -> bool:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(descriptor: int) -> None:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _try_lock(descriptor: int) -> bool:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    def _unlock(descriptor: int) -> None:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+
+
+def _replace(source: Path, target: Path) -> None:
+    # Windows refuses to replace a file another process has open for a moment
+    # (a concurrent load); retry briefly instead of failing the pin.
+    for attempt in range(50):
+        try:
+            os.replace(source, target)
+            return
+        except PermissionError:
+            if sys.platform != "win32" or attempt == 49:
+                raise
+            time.sleep(0.02)
 
 
 def _write_new(path: Path, content: str) -> None:

@@ -78,9 +78,19 @@ jobs:
             --croc "$RUNNER_TEMP/croc-direct-dist/linux-amd64/croc" \
             --work "$RUNNER_TEMP/croc-direct-e2e" \
             --report "$RUNNER_TEMP/croc-direct-e2e-report.json"
+      - name: Run ratatoss-link sidecar cases
+        if: always()
+        run: |
+          chmod +x "$RUNNER_TEMP/croc-direct-dist/ratatoss-link/linux-amd64/ratatoss-link"
+          python3 packaging/croc-direct/link_e2e.py \
+            --link "$RUNNER_TEMP/croc-direct-dist/ratatoss-link/linux-amd64/ratatoss-link" \
+            --work "$RUNNER_TEMP/ratatoss-link-e2e" \
+            --report "$RUNNER_TEMP/ratatoss-link-e2e-report.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: croc-direct-e2e-report
-          path: ${{ runner.temp }}/croc-direct-e2e-report.json
+          path: |
+            ${{ runner.temp }}/croc-direct-e2e-report.json
+            ${{ runner.temp }}/ratatoss-link-e2e-report.json
           if-no-files-found: ignore
