@@ -249,6 +249,17 @@
     box.append(open, dialog);
   }
 
+  const targetStates = {
+    PENDING: "Chờ đồng ý",
+    ACCEPTED: "Đã đồng ý",
+    VERIFIED: "Đã xác minh",
+    DECLINED: "Từ chối",
+    EXPIRED: "Hết hạn",
+    REVOKED: "Đã thu hồi",
+    WITHDRAWN: "Đã rút",
+    CANCELED: "Đã hủy",
+  };
+
   function renderTargetProgress(box, job) {
     const targets = job.role === "SOURCE" ? job.targets || [] : [];
     const seen = new Set();
@@ -263,6 +274,8 @@
       }
       const name = item.querySelector(".job-target-name");
       name.textContent = target.device_name || target.device_id;
+      const status = targetStates[target.state];
+      if (status) name.append(" · ", status);
       if (target.relay === "WAITING_CONFIRMATION") name.append(" · Chờ máy nhận xác nhận chuyển đường truyền");
       ui().renderProgress(item.querySelector(".job-target-progress"), target.progress);
     }

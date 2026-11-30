@@ -702,6 +702,80 @@ class EndToEndTests(Lab):
                 self.assertEqual(mode, 0o600)
 
 
+    def test_source_shows_offer_states_while_job_remains_open(self):
+        nodes = {name: self.node(name) for name in "abcd"}
+        ids = {name: tab.post("/api/enroll", {"enrollment_code": self.enrollment_code(),
+                                             "display_name": name.upper()})["device_id"]
+               for name, (_, tab) in nodes.items()}
+        for name in "bcd":
+            self.pair(nodes["a"], nodes[name])
+        a, b, c, d = (nodes[name][1] for name in "abcd")
+
+        page = None
+        try:
+            from playwright.sync_api import expect, sync_playwright
+        except ImportError:
+            pass
+        else:
+            playwright = self.enterContext(sync_playwright())
+            browser = self.enterContext(playwright.chromium.launch(
+                executable_path=os.environ.get("RATATOSS_TEST_CHROMIUM")))
+            page = browser.new_page()
+            page.goto(f"http://127.0.0.1:{a.port}/")
+
+        fixture = self.source_file(30)
+
+        def submit(*names):
+            return a.post("/api/jobs", {"path": str(fixture), "target_device_ids": [ids[name] for name in names]})
+
+        def decide(tab, decision):
+            offer = wait(lambda: next((offer for offer in tab.state()["offers"] if offer["state"] == "PENDING"), None))
+            tab.post(f"/api/offers/{offer['offer_id']}/decision", {"decision": decision, "allow_forward": False})
+
+        def source_view(job_id):
+            return next((job for job in a.state()["jobs"] if job["job_id"] == job_id), {})
+
+        job_id = submit("b", "c", "d")["job_id"]
+        decide(c, "ACCEPT")
+        decide(d, "DECLINE")
+        states = {ids["b"]: "PENDING", ids["c"]: "ACCEPTED", ids["d"]: "DECLINED"}
+
+        def open_job_with_three_states():
+            view = source_view(job_id)
+            observed = {target["device_id"]: target["state"] for target in view.get("targets", ())}
+            return view if observed == states else None
+
+        view = wait(open_job_with_three_states)
+        self.assertEqual((view["state"], view["progress"]["outcome"]), ("OPEN", "open"))
+        outcomes = {target["state"]: target["progress"]["outcome"] for target in view["targets"]}
+        self.assertEqual(outcomes, {"PENDING": "open", "ACCEPTED": "open", "DECLINED": "closed"})
+        if page:
+            job = page.locator(f'[data-id="{job_id}"]')
+            partial_status = job.locator(".rt-transfer-status").filter(has_text="Hoàn tất một phần")
+            for name, label in (("b", "Chờ đồng ý"), ("c", "Đã đồng ý"), ("d", "Từ chối")):
+                card = job.locator(f'[data-device="{ids[name]}"] .job-target-name')
+                expect(card).to_have_text(f"{name.upper()} · {label}")
+            expect(partial_status).to_have_count(0)
+
+        self.routes[ids["a"], ids["c"]] = LINK
+        wait(lambda: any(target["device_id"] == ids["c"] and target["state"] == "VERIFIED"
+                         for target in source_view(job_id).get("targets", ())))
+        decide(b, "DECLINE")
+        wait(lambda: source_view(job_id).get("progress", {}).get("outcome") == "partial")
+        if page:
+            expect(partial_status).to_have_count(1)
+            expect(job.locator(".job-progress .rt-transfer-status")).to_have_text("Hoàn tất một phần")
+            expect(job.get_by_text("1 / 3 đích xác minh", exact=True)).to_be_visible()
+
+        no_delivery_job = submit("d")["job_id"]
+        decide(d, "DECLINE")
+        wait(lambda: source_view(no_delivery_job).get("progress", {}).get("outcome") == "no_delivery")
+        if page:
+            failed = page.locator(f'[data-id="{no_delivery_job}"]')
+            expect(failed.locator(".job-progress .rt-transfer-status")).to_have_text("Không có đích nào hoàn tất")
+            expect(failed.get_by_text("Hoàn tất một phần", exact=True)).to_have_count(0)
+
+
 class _StubAgent:
     budgets = {}
 

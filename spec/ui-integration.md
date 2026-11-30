@@ -50,7 +50,7 @@ trong snapshot mới nếu muốn khôi phục lựa chọn đó.
 | `ProgressView` | `job_id`, `total_bytes`, `verified_bytes` | ID job, tổng byte và byte đã xác minh. Sau đối chiếu, snapshot có thể trả ít byte đã xác minh hơn snapshot trước. |
 | `ProgressView` | `activity`, `connection`, `rechecking` | Danh sách hoạt động từ `downloading\|verifying\|forwarding\|assembling`, trạng thái kết nối `ok\|peer_offline\|controller_offline\|waiting_source` và cờ đang kiểm tra lại dữ liệu. |
 | `ProgressView` | `receipt`, `file_verified`, `location` | `pending\|sent`, cờ Node đã xác minh và công bố tệp cuối, vị trí tệp hoặc `null`. Trạng thái xác minh và vị trí phụ thuộc vào `file_verified`. |
-| `ProgressView` | `eta`, `outcome` | ETA có cơ sở đo, theo mili-giây, `"estimating"` hoặc `null`. Kết quả job là `open\|partial\|complete`. |
+| `ProgressView` | `eta`, `outcome` | ETA có cơ sở đo, theo mili-giây, `"estimating"` hoặc `null`. Kết quả tổng ở nguồn là `open\|partial\|complete\|no_delivery\|canceled`. Dùng `partial` khi job đã kết thúc và chỉ một số đích có receipt. Tiến độ của một đích dùng `open\|complete\|closed`. Thẻ đích của màn Gửi hiển thị thêm trạng thái offer từ `target.state`. |
 | `ProgressView` | `recipient_results` (tùy chọn) | Với `partial`, snapshot của nguồn có thể kèm mảng `{device_name, file_verified, reason?}` để hiện số đích đã xác minh và lý do của các đích còn lại. Bỏ trường này khi người xem chỉ có quyền xem phần của mình. |
 
 | Sự kiện phát từ `root`, có bubble | `event.detail` | Xử lý tại #9 |

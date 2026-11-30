@@ -227,6 +227,8 @@
 
   function renderProgress(root, view) {
     const outcome = view.outcome === "partial" ? "Hoàn tất một phần"
+      : view.outcome === "canceled" ? "Đã hủy lượt gửi"
+      : view.outcome === "no_delivery" ? "Không có đích nào hoàn tất"
       : view.outcome === "complete" && view.file_verified ? "Hoàn tất"
       : view.outcome === "open" && view.connection === "peer_offline" ? "Đang chờ" : null;
     const content = card("Tiến độ", outcome, view.outcome === "complete" ? "success" : "warning");
