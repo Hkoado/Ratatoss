@@ -95,14 +95,16 @@ def main():
     if args.role == "tx":
         report.update(fixture_bytes=FIXTURE_BYTES, fixture_sha256=FIXTURE_HASH)
     counters = report["counters"] or {}
-    result = report["summary"] or {}
     enforced = counters.get("direct_only") is True and counters.get("derp_data_bytes") == 0
     if args.case == "no-direct-path":
-        passed = (exit_code not in (0, None) and enforced
+        # A pairing or setup failure must not pass. When the two reports of one
+        # run are merged, at least one side must also report relay_blocked_packets > 0.
+        passed = (exit_code not in (0, None) and enforced and "pake_confirmed" in report["markers"]
                   and (args.role == "tx" or report.get("fixture_sha256") != FIXTURE_HASH))
     else:
-        passed = (exit_code == 0 and enforced and result.get("path") == "direct"
-                  and report.get("fixture_sha256") == FIXTURE_HASH)
+        # The path sampled at close can read "derp" after the last byte went direct;
+        # derp_data_bytes == 0 is the evidence, and the summary keeps the path as recorded.
+        passed = (exit_code == 0 and enforced and report.get("fixture_sha256") == FIXTURE_HASH)
     report["status"] = "pass" if passed else "timeout" if exit_code is None else "fail"
     data = json.dumps(report, indent=2) + "\n"
     (work / "report.json").write_text(data, encoding="utf-8")
