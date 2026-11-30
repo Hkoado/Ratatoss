@@ -893,4 +893,3 @@ class NodeAgent:
             "consent": job["consent"], "allow_forward": job["allow_forward"],
             "error": self.job_errors.get(job_id), "progress": progress,
         }
-
