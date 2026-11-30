@@ -86,7 +86,7 @@ erDiagram
     local_attempts o|--o| outbox : acknowledges
 ```
 
-`pairs` đứng riêng, không có khóa ngoại tới job. Khóa riêng của chính Node không nằm trong SQLite mà trong `device-identity.json` của thư mục dữ liệu, cùng cách bảo vệ với token: quyền `0600`, trên Windows theo ACL của thư mục dữ liệu. Node chỉ tạo tệp này khi chưa có; tệp có mà đọc lỗi thì Node dừng và báo lỗi, không tạo khóa mới.
+`pairs` đứng riêng, không có khóa ngoại tới job. Khóa riêng của chính Node không nằm trong SQLite mà trong `device-identity.json` của thư mục dữ liệu, cùng cách bảo vệ với token: quyền `0600`, trên Windows theo ACL của thư mục dữ liệu. Định dạng 1 gồm `format`, `listen_key`, `dial_key` (`privkey:` + 64 hex) và trường tùy chọn `derp_home_region` (số nguyên dương), để PR sidecar ghim vùng mà không cần đổi định dạng. Node chỉ tạo tệp này khi chưa có và không bao giờ ghi đè; tệp có mà đọc lỗi thì Node dừng với mã thoát 4, launcher hiện thông báo hướng dẫn khôi phục hoặc xóa tệp, không tạo khóa mới.
 
 ### Giao dịch và phục hồi Node
 

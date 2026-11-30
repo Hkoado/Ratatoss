@@ -14,12 +14,25 @@ import os
 import re
 import secrets
 import sys
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 
 IDENTITY_NAME = "device-identity.json"
 IDENTITY_FORMAT = 1
+# Format 1 fields. `derp_home_region` is optional so the sidecar PR can pin the
+# region without a format bump that older Nodes would refuse.
+_REQUIRED_FIELDS = {"format", "listen_key", "dial_key"}
+_OPTIONAL_FIELDS = {"derp_home_region"}
+STALE_PART_AGE_S = 60
+# Exit code and message the launchers use when the identity file is unusable.
+EXIT_IDENTITY = 4
+IDENTITY_ERROR_MESSAGE = (
+    "Không đọc được tệp danh tính thiết bị device-identity.json trong thư mục dữ liệu Ratatoss. "
+    "Ratatoss không tự tạo danh tính mới để giữ các thiết bị đã ghép. Hãy khôi phục tệp từ bản sao lưu, "
+    "hoặc xóa tệp nếu muốn bắt đầu lại với danh tính mới và ghép lại từ đầu."
+)
 CODE_PREFIX = "RTS"
 _CROCKFORD = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _PRIVATE = re.compile(r"privkey:[0-9a-f]{64}")
@@ -107,15 +120,19 @@ class DeviceIdentity:
     dial_public: str
     device_id: str
     identity_code: str
+    derp_home_region: int | None = None
 
     @classmethod
-    def from_private_keys(cls, listen_private: str, dial_private: str) -> "DeviceIdentity":
+    def from_private_keys(cls, listen_private: str, dial_private: str,
+                          derp_home_region: int | None = None) -> "DeviceIdentity":
         listen_public = public_key_text(listen_private)
         dial_public = public_key_text(dial_private)
         if listen_public == dial_public:
             raise ValueError("Listening and dialing keys must differ")
+        if derp_home_region is not None and (type(derp_home_region) is not int or derp_home_region <= 0):
+            raise ValueError("DERP home region must be a positive integer")
         return cls(listen_private, dial_private, listen_public, dial_public,
-                   device_id_for(listen_public), identity_code_for(listen_public))
+                   device_id_for(listen_public), identity_code_for(listen_public), derp_home_region)
 
     def public_view(self) -> dict:
         """Fields that may leave the process: no private key material."""
@@ -125,10 +142,11 @@ class DeviceIdentity:
 def _read(path: Path) -> DeviceIdentity:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if (not isinstance(raw, dict) or raw.keys() != {"format", "listen_key", "dial_key"}
-                or raw["format"] != IDENTITY_FORMAT):
+        if (not isinstance(raw, dict) or not _REQUIRED_FIELDS <= raw.keys()
+                or raw.keys() - _REQUIRED_FIELDS - _OPTIONAL_FIELDS
+                or type(raw["format"]) is not int or raw["format"] != IDENTITY_FORMAT):
             raise ValueError("unexpected fields or format")
-        return DeviceIdentity.from_private_keys(raw["listen_key"], raw["dial_key"])
+        return DeviceIdentity.from_private_keys(raw["listen_key"], raw["dial_key"], raw.get("derp_home_region"))
     except FileNotFoundError:
         raise
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -159,28 +177,55 @@ def load_or_create_identity(data_dir: Path) -> DeviceIdentity:
     data_dir = Path(data_dir)
     path = data_dir / IDENTITY_NAME
     try:
-        return _read(path)
+        identity = _read(path)
     except FileNotFoundError:
         pass
+    else:
+        _remove_stale_parts(data_dir)
+        return identity
 
     data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     while True:
         identity = DeviceIdentity.from_private_keys(_new_private_key(), _new_private_key())
         if identity.listen_public != identity.dial_public:
             break
+    content = json.dumps({"format": IDENTITY_FORMAT, "listen_key": identity.listen_private,
+                          "dial_key": identity.dial_private})
     temporary = data_dir / f".{IDENTITY_NAME}.{secrets.token_hex(8)}.part"
-    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump({"format": IDENTITY_FORMAT, "listen_key": identity.listen_private,
-                       "dial_key": identity.dial_private}, stream)
-            stream.flush()
-            os.fsync(stream.fileno())
+        _write_new(temporary, content)
         try:
             os.link(temporary, path)
         except FileExistsError:
             return _read(path)
+        except OSError:
+            # No hard links here (error codes differ by platform and filesystem): create the
+            # final file exclusively instead. It still never overwrites; a crash mid-write leaves
+            # a file that stops startup rather than a silent new identity.
+            try:
+                _write_new(path, content)
+            except FileExistsError:
+                return _read(path)
         _fsync_directory(data_dir)
     finally:
         temporary.unlink(missing_ok=True)
     return identity
+
+
+def _write_new(path: Path, content: str) -> None:
+    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _remove_stale_parts(data_dir: Path) -> None:
+    """Drop temporaries left by a crash during creation; a live creator's file is recent."""
+    cutoff = time.time() - STALE_PART_AGE_S
+    for part in data_dir.glob(f".{IDENTITY_NAME}.*.part"):
+        try:
+            if part.stat().st_mtime < cutoff:
+                part.unlink()
+        except FileNotFoundError:
+            pass

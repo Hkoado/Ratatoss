@@ -43,6 +43,7 @@ from launcher import (
 )
 from node_ipc import NodeDataPermissionError, NodeIPC
 from ratatoss.database import APPLICATION_IDS, NODE_DATABASE_NAME, initialize_database
+from ratatoss.identity import EXIT_IDENTITY, IDENTITY_ERROR_MESSAGE, IdentityError
 from ratatoss.settings import LOOPBACK
 
 INSTALL = os.environ.get("RATATOSS_TEST_WINDOWS_APP")
@@ -154,6 +155,25 @@ class LauncherTests(unittest.TestCase):
             launch.return_value.poll.return_value = EXIT_DATA_PERMISSION
             self.assertEqual(main(), 2)
             display.assert_called_once_with(DATA_PERMISSION_ERROR, 0x15)
+
+    def test_unreadable_identity_exits_with_its_code_and_the_launcher_explains_it(self):
+        with (
+            patch("launcher.sys.argv", ["Ratatoss.exe", "--node"]),
+            patch("launcher.NodeIPC"),
+            patch("launcher.run_node", side_effect=IdentityError("broken")),
+        ):
+            self.assertEqual(main(), EXIT_IDENTITY)
+        with (
+            patch("launcher.sys.argv", ["Ratatoss.exe"]),
+            patch("launcher.sys.executable", "Ratatoss.exe"),
+            patch("launcher.NodeIPC") as ipc,
+            patch("launcher.subprocess.Popen") as launch,
+            patch("launcher.message_box", return_value=2) as display,
+        ):
+            ipc.return_value.read_port.return_value = None
+            launch.return_value.poll.return_value = EXIT_IDENTITY
+            self.assertEqual(main(), 2)
+            display.assert_called_once_with(IDENTITY_ERROR_MESSAGE, 0x15)
 
     def test_setup_launch_waits_for_slow_node_and_reports_timeout(self):
         for args, ready_after, expected_code in ((["--from-setup"], 80, 0), ([], 80, 2),

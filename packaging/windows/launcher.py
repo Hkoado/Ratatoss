@@ -18,6 +18,7 @@ import uvicorn
 from node_ipc import NodeDataPermissionError, NodeIPC
 from ratatoss.__main__ import prepare_node
 from ratatoss.database import NODE_DATABASE_NAME
+from ratatoss.identity import EXIT_IDENTITY, IDENTITY_ERROR_MESSAGE, IdentityError
 from ratatoss.settings import LOOPBACK, NodeSettings
 
 START_TIMEOUT = 20
@@ -37,6 +38,10 @@ EXECUTABLE = "Ratatoss.exe"
 
 class NodeStartupTimeout(TimeoutError):
     """The launcher did not receive a ready port before its deadline."""
+
+
+class NodeIdentityUnreadable(OSError):
+    """The Node stopped because device-identity.json exists but cannot be used."""
 
 
 def bind_loopback(listener, port):
@@ -127,8 +132,11 @@ def get_node_port(ipc, *, timeout=START_TIMEOUT):
         port = ipc.read_port(min(0.25, remaining))
         if port is not None:
             return port
-        if process.poll() == EXIT_DATA_PERMISSION:
+        code = process.poll()
+        if code == EXIT_DATA_PERMISSION:
             raise NodeDataPermissionError()
+        if code == EXIT_IDENTITY:
+            raise NodeIdentityUnreadable()
         time.sleep(0.05)
     raise NodeStartupTimeout(f"Ratatoss chưa báo sẵn sàng sau {timeout} giây. Hãy thử lại.")
 
@@ -140,6 +148,8 @@ def message_box(message, flags):
 def startup_error(exc):
     if isinstance(exc, NodeStartupTimeout):
         return str(exc)
+    if isinstance(exc, NodeIdentityUnreadable):
+        return IDENTITY_ERROR_MESSAGE
     return DATA_PERMISSION_ERROR if isinstance(exc, NodeDataPermissionError) else START_ERROR
 
 
@@ -196,6 +206,8 @@ def main():
             return run_node(ipc)
         except NodeDataPermissionError:
             return EXIT_DATA_PERMISSION
+        except IdentityError:
+            return EXIT_IDENTITY
         except (OSError, ValueError, sqlite3.Error, pywintypes.error):
             return 2
 

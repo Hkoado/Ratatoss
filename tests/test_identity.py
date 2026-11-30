@@ -50,13 +50,27 @@ def asgi_get(app, path: str, port: int):
         "client": ("127.0.0.1", 50000), "server": ("127.0.0.1", port),
     }
 
-    async def receive():
-        return {"type": "http.request", "body": b"", "more_body": False}
+    async def run():
+        # Like a real client: one request message, then a disconnect only after the response ends.
+        requested = False
+        finished = asyncio.Event()
 
-    async def send(message):
-        messages.append(message)
+        async def receive():
+            nonlocal requested
+            if not requested:
+                requested = True
+                return {"type": "http.request", "body": b"", "more_body": False}
+            await finished.wait()
+            return {"type": "http.disconnect"}
 
-    asyncio.run(app(scope, receive, send))
+        async def send(message):
+            messages.append(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                finished.set()
+
+        await app(scope, receive, send)
+
+    asyncio.run(run())
     body = b"".join(m.get("body", b"") for m in messages if m["type"] == "http.response.body")
     return messages[0]["status"], body
 
@@ -129,6 +143,9 @@ class IdentityTests(unittest.TestCase):
             {"format": 2, "listen_key": good.listen_private, "dial_key": good.dial_private},
             {"format": 1, "listen_key": "privkey:" + ALICE.hex(), "dial_key": good.dial_private},
             {"format": 1, "listen_key": good.listen_private, "dial_key": good.listen_private},
+            {"format": True, "listen_key": good.listen_private, "dial_key": good.dial_private},
+            {"format": 1, "listen_key": good.listen_private, "dial_key": good.dial_private, "derp_home_region": 0},
+            {"format": 1, "listen_key": good.listen_private, "dial_key": good.dial_private, "extra": 1},
         ]
         for value in cases:
             with self.subTest(value=value):
@@ -138,6 +155,43 @@ class IdentityTests(unittest.TestCase):
                     load_or_create_identity(self.data)
                 self.assertNotIn(good.listen_private.removeprefix("privkey:"), str(raised.exception))
                 self.assertEqual(path.read_bytes(), before)
+
+    def test_format_one_accepts_a_pinned_derp_region(self):
+        good = load_or_create_identity(self.data)
+        self.write({"format": 1, "listen_key": good.listen_private, "dial_key": good.dial_private,
+                    "derp_home_region": 9})
+        loaded = load_or_create_identity(self.data)
+        self.assertEqual((loaded.device_id, loaded.derp_home_region), (good.device_id, 9))
+        self.assertIsNone(good.derp_home_region)
+
+    def test_filesystem_without_hard_links_still_creates_exclusively(self):
+        with patch.object(identity_module.os, "link", side_effect=OSError(1, "no hard links")):
+            created = load_or_create_identity(self.data)
+        self.assertEqual(load_or_create_identity(self.data), created)
+        self.assertEqual([path.name for path in self.data.iterdir()], [IDENTITY_NAME])
+
+        rival = DeviceIdentity.from_private_keys("privkey:" + clamped(ALICE).hex(), "privkey:" + clamped(BOB).hex())
+        (self.data / IDENTITY_NAME).unlink()
+        real_write = identity_module._write_new
+
+        def rival_first(path, content):
+            if path.name == IDENTITY_NAME:
+                self.write({"format": 1, "listen_key": rival.listen_private, "dial_key": rival.dial_private})
+            return real_write(path, content)
+
+        with (patch.object(identity_module.os, "link", side_effect=OSError(1, "no hard links")),
+              patch.object(identity_module, "_write_new", side_effect=rival_first)):
+            self.assertEqual(load_or_create_identity(self.data), rival)
+
+    def test_stale_temporaries_from_a_crash_are_removed_on_load(self):
+        load_or_create_identity(self.data)
+        stale, fresh = (self.data / f".{IDENTITY_NAME}.{name}.part" for name in ("old", "new"))
+        stale.write_text("x", encoding="utf-8")
+        fresh.write_text("x", encoding="utf-8")
+        os.utime(stale, (0, 0))
+        load_or_create_identity(self.data)
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
 
     def test_concurrent_creation_keeps_the_first_identity(self):
         rival = DeviceIdentity.from_private_keys("privkey:" + clamped(ALICE).hex(), "privkey:" + clamped(BOB).hex())
@@ -183,6 +237,26 @@ class NodeIdentityStartupTests(unittest.TestCase):
             prepare_node(NodeSettings(8765, self.data), 8765)
         self.assertEqual(path.read_text(encoding="utf-8"), "{}")
         self.assertFalse((self.data / NODE_DATABASE_NAME).exists())
+
+    @unittest.skipIf(sys.platform == "win32", "macOS launcher uses POSIX-only modules")
+    def test_macos_launcher_explains_an_unreadable_identity(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "macos_launcher", Path(__file__).resolve().parents[1] / "packaging" / "macos" / "launcher.py")
+        launcher = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(launcher)
+        self.data.mkdir(parents=True)
+        (self.data / IDENTITY_NAME).write_text("{}", encoding="utf-8")
+        with patch.dict(os.environ, {"RATATOSS_NODE_DATA_DIR": str(self.data)}):
+            self.assertEqual(launcher.serve(-1), identity_module.EXIT_IDENTITY)
+
+        class Stopped:
+            def poll(self):
+                return identity_module.EXIT_IDENTITY
+
+        with self.assertRaisesRegex(RuntimeError, "device-identity.json"):
+            launcher.wait_ready(1, Stopped())
 
 
 if __name__ == "__main__":
