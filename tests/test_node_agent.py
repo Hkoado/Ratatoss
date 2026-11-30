@@ -762,9 +762,11 @@ class ControllerContractTests(Lab):
         with self.assertRaises(ControllerError) as conflict:
             a.post("/v1/jobs", body, key=str(uuid4()))
         self.assertEqual(conflict.exception.status, 409)
-        with self.assertRaises(ControllerError) as invalid:
-            a.post("/v1/jobs", dict(body, job_id="not-a-uuid"), key=str(uuid4()))
-        self.assertEqual(invalid.exception.status, 400)
+        for invalid_id in ("not-a-uuid", None):
+            with self.subTest(job_id=invalid_id):
+                with self.assertRaises(ControllerError) as invalid:
+                    a.post("/v1/jobs", dict(body, job_id=invalid_id), key=str(uuid4()))
+                self.assertEqual(invalid.exception.status, 400)
 
 
 class HelperTests(unittest.TestCase):

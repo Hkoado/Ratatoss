@@ -65,7 +65,7 @@ def validate_job(payload: dict, *, max_targets: int) -> tuple[Manifest, list[str
                                   {"job_id", "manifest", "target_device_ids"}):
             raise ValueError("Invalid job fields")
         job_id = payload.get("job_id")
-        if job_id is not None and not is_uuid4(job_id):
+        if "job_id" in payload and not is_uuid4(job_id):
             raise ValueError("Invalid job ID")
         targets = payload["target_device_ids"]
         if (
