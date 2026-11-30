@@ -1,4 +1,4 @@
-param([string]$Setup, [string]$Work)
+﻿param([string]$Setup, [string]$Work)
 $ErrorActionPreference = 'Stop'
 $inst = Join-Path $Work 'inst'
 $bk = Join-Path $Work 'backup'
@@ -72,25 +72,29 @@ try {
         $id1 = Get-Identity $n.port
     } finally { $busy.Stop() }
 
-    # 2b. Terminal menu starts the Node by itself: 2 = status, 1 = open web, 3 = close menu
+    # 2b. Terminal turns Ratatoss on and off: 1 = start and open web, 2 + y = stop completely, 3 = close
     Stop-TestNode
     $keys = Join-Path $Work 'terminal-keys.txt'
     $out = Join-Path $Work 'terminal-out.txt'
-    [IO.File]::WriteAllText($keys, "2`r`n1`r`n3`r`n")
+    [IO.File]::WriteAllText($keys, "1`r`n2`r`ny`r`n3`r`n")
     # Wait on the Terminal process only: -Wait would also wait for the Node it starts.
     $t = Start-Process (Join-Path $inst 'Ratatoss-Terminal.exe') -WorkingDirectory $env:LOCALAPPDATA -RedirectStandardInput $keys -RedirectStandardOutput $out -NoNewWindow -PassThru
     $null = $t.Handle  # keep the handle so ExitCode is readable after exit
     if (-not $t.WaitForExit(60000)) { $t.Kill(); throw 'Terminal menu did not close within 60 s' }
     $text = [IO.File]::ReadAllText($out, [Text.Encoding]::UTF8)
-    $n = Get-NodePort
+    $started = [regex]::Match($text, 'Ratatoss đang chạy · http://127\.0\.0\.1:(\d+)/')
+    $port = if ($started.Success) { [int]$started.Groups[1].Value } else { 0 }
     $res.terminal_menu = [ordered]@{
         exit = $t.ExitCode
-        started_node = ($n.listeners -eq 1)
-        status_shows_node_url = $text.Contains("http://127.0.0.1:$($n.port)/")
-        node_still_running_after_close = (@(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($inst, 'OrdinalIgnoreCase') }).Count -gt 0)
-        health = Get-Code $n.port @{ Origin = "http://127.0.0.1:$($n.port)" }
-        keeps_identity = ((Get-Identity $n.port) -eq $id1)
+        started_node_and_showed_url = $started.Success
+        reported_stopped = $text.Contains('Đã tắt Ratatoss.')
+        node_processes_after_stop = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($inst, 'OrdinalIgnoreCase') }).Count
+        port_closed_after_stop = (@(Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue).Count -eq 0)
     }
+    # Starting again after a full stop keeps the same identity.
+    Start-Process (Join-Path $menu 'Ratatoss.lnk')
+    $n = Get-NodePort
+    $res.terminal_menu.restart_keeps_identity = ((Get-Identity $n.port) -eq $id1)
 
     # 3. Install over the running copy's data (stop Node first, as the installer requires)
     Stop-TestNode

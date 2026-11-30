@@ -12,7 +12,7 @@
     "Ratatoss Terminal.lnk -> Ratatoss-Terminal.exe (in install dir: True)"
   ],
   "busy_port": {
-    "node_port": 61769,
+    "node_port": 63261,
     "port_is_not_8765": true,
     "second_open_same_port": true,
     "listeners": 1,
@@ -22,11 +22,11 @@
   },
   "terminal_menu": {
     "exit": 0,
-    "started_node": true,
-    "status_shows_node_url": true,
-    "node_still_running_after_close": true,
-    "health": "200",
-    "keeps_identity": true
+    "started_node_and_showed_url": true,
+    "reported_stopped": true,
+    "node_processes_after_stop": 0,
+    "port_closed_after_stop": true,
+    "restart_keeps_identity": true
   },
   "upgrade_exit": 0,
   "upgrade_keeps_identity": true,

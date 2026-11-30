@@ -7,24 +7,24 @@ Hồ sơ đầu vào của [#13](https://github.com/Hkoado/Ratatoss/issues/13). 
 | Phép kiểm | Trạng thái | Còn thiếu |
 | --- | --- | --- |
 | `clean-windows-11-x64` | `pass` | Windows 11 Pro x64 23H2 build 22631.6199, bản Ratatoss cài mới tách biệt và có khôi phục bản cũ. Xem [environment-2026-12-01.json](environment-2026-12-01.json) |
-| `installer-candidate` | `pass` | 6 ca đạt với installer `da547ad3…189c`. Ca offline bỏ theo quyết định của chủ dự án. Xem [Ca nghiệm thu](#ca-nghiệm-thu--2026-12-01) |
+| `installer-candidate` | `pass` | 6 ca đạt với installer `73b3e86e…30f3`. Ca offline bỏ theo quyết định của chủ dự án. Xem [Ca nghiệm thu](#ca-nghiệm-thu--2026-12-01) |
 
 **Quyết định của chủ dự án ngày 2026-12-01:** môi trường nghiệm thu không cần máy Windows sạch hoàn toàn, chỉ cần một bản Ratatoss cài mới và tách biệt với bản đang có trên máy. Bỏ ca offline. Hai điều kiện dưới đây được áp dụng theo quyết định này.
 
 ## Ứng viên đã build
 
-Build ngày 2026-12-01 từ commit `5b7f0a7` của nhánh PR này (`main` ở `150af5e` cộng menu Terminal mới), theo [recipe bộ cài](../../../packaging/windows/README.md#build). Manifest đầy đủ: [candidate-5b7f0a7.manifest.json](candidate-5b7f0a7.manifest.json).
+Build ngày 2026-12-01 từ commit `41e3a36` của nhánh PR này (`main` ở `150af5e` cộng công tắc bật/tắt trong Ratatoss Terminal), theo [recipe bộ cài](../../../packaging/windows/README.md#build). Manifest đầy đủ: [candidate-41e3a36.manifest.json](candidate-41e3a36.manifest.json).
 
 | Mục | Giá trị |
 | --- | --- |
 | Installer | `Ratatoss-Setup-0.1.0-win-x64.exe` |
-| SHA-256 installer | `da547ad32305e7c2ad6f9b12789cf1ac276e9c0f63e0d29bde21cf57be66189c` (`Get-FileHash` trên tệp khớp manifest) |
+| SHA-256 installer | `73b3e86e25ecafe6d81119c4afbc5f3667ddea4bce361b7300a31cc4c92530f3` (`Get-FileHash` trên tệp khớp manifest) |
 | Authenticode | `NotSigned` |
 | Croc gốc | 11.6.5, `croc.exe` SHA-256 `1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e` |
 | Croc direct-only | `11.6.5-ratatoss.direct.1`, `croc-direct.exe` SHA-256 `cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944` |
 | Công cụ build | Python 3.14.2, Inno Setup 6.7.4, Windows 11 x64 build 22631 |
 
-Trên máy build, `python -m unittest discover -s packaging/windows` cho 12 test đạt, 1 bỏ qua (smoke cần bản cài). Tệp installer không đưa vào repo. Để dùng lại, build lại từ cùng commit và đối chiếu SHA-256.
+Trên máy build, `python -m unittest discover -s packaging/windows` cho 16 test đạt, 1 bỏ qua (smoke cần bản cài). Tệp installer không đưa vào repo. Để dùng lại, build lại từ cùng commit và đối chiếu SHA-256.
 
 ## Điều kiện đạt
 
@@ -42,7 +42,7 @@ Mỗi ca lưu log hoặc ảnh đã lược bí mật trong thư mục này. Ca 
 
 ## Ca nghiệm thu · 2026-12-01
 
-Chạy [host-cases.ps1](host-cases.ps1) với đúng installer `da547ad3…189c` trên máy build Windows 11 Pro x64 (build 22631), bằng tài khoản không nâng quyền. Kết quả gốc: [host-cases-5b7f0a7.json](host-cases-5b7f0a7.json).
+Chạy [host-cases.ps1](host-cases.ps1) với đúng installer `73b3e86e…30f3` trên máy build Windows 11 Pro x64 (build 22631), bằng tài khoản không nâng quyền. Kết quả gốc: [host-cases-41e3a36.json](host-cases-41e3a36.json).
 
 Máy đã có Python và một bản Ratatoss lab cũ cùng `AppId`. Bộ cài không dùng Python của máy vì runtime được đóng gói sẵn. Script cất riêng thư mục dữ liệu, mục gỡ cài đặt và shortcut của bản cũ trước khi thử, chạy các ca với dữ liệu mới, rồi khôi phục. Sau ca, mục đăng ký, hai shortcut và dữ liệu của bản cũ đều như trước.
 
@@ -50,10 +50,10 @@ Máy đã có Python và một bản Ratatoss lab cũ cùng `AppId`. Bộ cài k
 | --- | --- |
 | Cài silent, không nâng quyền | Đạt. Setup trả 0. Có `Ratatoss.exe`, `Ratatoss-Terminal.exe`, `croc.exe`, `croc-direct.exe`. Hai shortcut Start Menu trỏ vào thư mục cài |
 | Cổng 8765 bận, mở shortcut **Ratatoss** hai lần | Đạt. Node chọn cổng khác, lần mở thứ hai tới cùng cổng, một listener. Health trả 200. Host hoặc Origin cổng 8765 trả 403 |
-| Mở **Ratatoss Terminal** khi Node đang tắt, chọn 2 → 1 → 3 | Đạt. Terminal tự bật Node và mở web, mục 2 in đúng địa chỉ Node, đóng menu với mã 0, Node vẫn chạy và giữ mã nhận diện |
+| **Ratatoss Terminal** khi Node đang tắt: 1 → 2 → y → 3 | Đạt. Mục 1 bật Node, mở web và hiện địa chỉ. Mục 2 với `y` tắt hẳn Ratatoss: không còn tiến trình nào, cổng đóng. Terminal thoát với mã 0. Mở lại bằng shortcut **Ratatoss** giữ cùng mã nhận diện |
 | Cài đè khi đã có dữ liệu | Đạt. Setup trả 0, `device_id` và mã nhận diện giữ nguyên |
 | Gỡ cài | Đạt. Binary và shortcut bị xóa, thư mục dữ liệu và `device-identity.json` còn |
 | Cài lại sau khi gỡ | Đạt. Setup trả 0, giữ cùng `device_id` và mã nhận diện |
 | Chạy offline | Bỏ theo quyết định của chủ dự án |
 
-Ca Terminal đưa phím qua stdin, nên dùng menu đọc số theo dòng. Menu phím mũi tên trong cửa sổ console được kiểm bằng unit test. Ca cài đè dùng lại cùng bộ cài; chủ dự án chấp nhận cách này vì hai lần cài dùng tệp giống hệt nhau.
+Ca Terminal đưa phím qua stdin, nên dùng menu đọc số theo dòng. Menu phím mũi tên trong cửa sổ console, bước xác nhận tắt và event dừng được kiểm bằng unit test. Ca cài đè dùng lại cùng bộ cài; chủ dự án chấp nhận cách này vì hai lần cài dùng tệp giống hệt nhau.

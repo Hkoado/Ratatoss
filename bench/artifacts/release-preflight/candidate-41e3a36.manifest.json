@@ -46,7 +46,7 @@
   },
   "installer": {
     "file": "Ratatoss-Setup-0.1.0-win-x64.exe",
-    "sha256": "da547ad32305e7c2ad6f9b12789cf1ac276e9c0f63e0d29bde21cf57be66189c",
+    "sha256": "73b3e86e25ecafe6d81119c4afbc5f3667ddea4bce361b7300a31cc4c92530f3",
     "authenticode": "NotSigned"
   },
   "licenses": [
