@@ -1133,6 +1133,22 @@ class HelperTests(unittest.TestCase):
             direct_only = NodeConfig.load(path, bundled_croc=regular, bundled_direct_croc=patched)
             self.assertEqual((direct_only.croc_executable, direct_only.direct_only_executable), (None, patched))
             self.assertEqual(direct_only.relay_links(), frozenset())
+            # An older direct-only config names the patched Croc in
+            # croc.executable. That declared path still wins over the bundle.
+            legacy = root / "legacy" / "croc-direct.exe"
+            path.write_text(header + f"executable = '{legacy}'\n[links.direct]\n{budget}direct_only = true\n",
+                            encoding="utf-8")
+            kept = NodeConfig.load(path, bundled_croc=regular, bundled_direct_croc=patched)
+            self.assertEqual((kept.croc_executable, kept.direct_only_executable), (legacy, None))
+            with patch("ratatoss.transport.CrocAdapter") as build:
+                kept.croc_adapters(root / "work")("direct")
+                self.assertEqual([(call.args[0], call.args[2].direct_only) for call in build.call_args_list],
+                                 [(legacy, True)])
+            # With a relay link too, croc.executable serves relay and the
+            # bundled direct-only Croc serves the direct link.
+            path.write_text(header + f"executable = '{legacy}'\n" + links, encoding="utf-8")
+            mixed = NodeConfig.load(path, bundled_croc=regular, bundled_direct_croc=patched)
+            self.assertEqual((mixed.croc_executable, mixed.direct_only_executable), (legacy, patched))
 
     def test_node_config_rejects_insecure_controllers_and_resolves_relative_files(self):
         with tempfile.TemporaryDirectory() as directory:
