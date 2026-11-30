@@ -12,6 +12,8 @@ Khi triển khai, đọc phần yêu cầu liên quan trong brief, phần kế h
 
 ## Tuyến theo ticket
 
+Với truyền tệp lớn, lựa chọn PLARS và xác nhận chuyển relay, áp dụng [ADR 0003](spec/governance/adr/0003-direct-transfer-preference.md) cùng các tài liệu theo tuyến dưới đây.
+
 | Tuyến | Ticket | Đọc trước trong tuyến |
 | --- | --- | --- |
 | `transport` | R0.1, R0.2 | [Brief §8 giai đoạn 0](docs/source/Ratatoss_Project_Brief_v1.3.md#giai-đoạn-0--kiểm-chứng-croc), [dòng cổng 0 trong kế hoạch](plan/ASTRA_PLAN.md), [runbook cổng 0](docs/experiments.md#cổng-0--transport), [Croc adapter](spec/operations/croc-adapter-runbook.md), [hồ sơ lab Croc](spec/operations/croc-lab.md). Với R0.2, đọc thêm [mẫu số liệu](bench/README.md). |

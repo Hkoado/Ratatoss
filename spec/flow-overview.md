@@ -1,10 +1,10 @@
 # Luồng hoạt động Ratatoss
 
-[Mở sơ đồ minh họa dạng PDF](../output/pdf/Ratatoss-so-do-luong-hoat-dong.pdf)
+[Mở bản PDF trước ADR 0003](../output/pdf/Ratatoss-so-do-luong-hoat-dong.pdf)
 
 **Phạm vi:** Một bản chính thức có PLARS. [Phạm vi phát hành và phần mở rộng](governance/adr/0001-single-release.md)
 
-**Hiện trạng:** Bản hiện tại có CLI tạo và kiểm tra manifest SHA-256 cùng giao diện loopback chỉ đọc. [Mã và cách chạy](../README.md)
+**Thiết kế triển khai:** Luồng tệp lớn theo [ADR 0003](governance/adr/0003-direct-transfer-preference.md). Xem trạng thái tích hợp tại [#9](https://github.com/Hkoado/Ratatoss/issues/9) và [#10](https://github.com/Hkoado/Ratatoss/issues/10).
 
 ## 1. Ghép thiết bị và gửi lời mời
 
@@ -25,12 +25,15 @@ Quyền chuyển tiếp được bật riêng cho từng lượt gửi và mặc
 flowchart LR
     A["Đích còn thiếu batch"] --> B["Tìm nguồn online có batch đã xác minh"]
     B --> C["Ước lượng ETA theo goodput, tải, slot và nghẽn chung"]
-    C --> D["Ưu tiên đích có ETA cao nhất, chọn tuyến giao batch sớm nhất"]
-    D --> E["Truyền qua Croc, kiểm hash, lưu bền và gửi ACK"]
+    C --> D["Giữ năng lực gieo batch, ưu tiên ETA ngắn hơn khi tranh chấp phần còn lại"]
+    D --> F{"Có đường trực tiếp?"}
+    F -- "Có" --> E["Tái sử dụng kết nối theo cặp, truyền, kiểm hash, lưu bền và ACK từng batch"]
+    F -- "Hết lựa chọn trực tiếp" --> G["Hiện lý do và đề nghị chuyển relay tại đích"]
+    G -- "Đích xác nhận" --> E
     E --> A
 ```
 
-Sau ACK, B có thể chuyển batch vừa xác minh cho C trong khi vẫn nhận batch khác từ A. Lịch chia chẵn/lẻ dùng làm đối chứng benchmark. [PLARS cơ bản](../plan/ASTRA_PLAN.md#plars-cơ-bản)
+Sau ACK, B có thể chuyển batch vừa xác minh cho C trong khi vẫn nhận batch khác từ A. Đích đang chờ chuyển relay có trạng thái riêng. Lịch chia chẵn/lẻ dùng làm đối chứng benchmark. [ADR 0003](governance/adr/0003-direct-transfer-preference.md)
 
 ## 3. Phục hồi và hoàn tất
 
@@ -43,4 +46,4 @@ flowchart LR
     E --> F["Gửi receipt về controller"]
 ```
 
-Makespan tính từ lệnh chạy sau consent đến khi controller nhận receipt xác minh của đích cuối cùng. [Khởi động lại và mất kết nối](../docs/storage-and-recovery.md#khởi-động-lại-và-mất-kết-nối) · [Thu thập và lưu bằng chứng](../docs/experiments.md#thu-thập-và-lưu-bằng-chứng)
+Từng đích hoàn tất khi có receipt xác minh riêng. Ghi thời gian tới receipt của từng đích. Makespan vẫn tính từ lệnh chạy sau consent đến receipt của đích cuối. [Khởi động lại và mất kết nối](../docs/storage-and-recovery.md#khởi-động-lại-và-mất-kết-nối) · [Thu thập và lưu bằng chứng](../docs/experiments.md#thu-thập-và-lưu-bằng-chứng)
