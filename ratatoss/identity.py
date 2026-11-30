@@ -212,6 +212,38 @@ def load_or_create_identity(data_dir: Path) -> DeviceIdentity:
     return identity
 
 
+def pin_derp_home_region(data_dir: Path, region_id: int) -> DeviceIdentity:
+    """Record the DERP home region once, keeping both keys byte for byte.
+
+    The region is the rendezvous paired devices use to find this listener
+    (ADR 0004 §1), so a region already in the file wins and is returned as is.
+    The new file replaces the old one atomically and is read back before use.
+    """
+    if type(region_id) is not int or region_id <= 0:
+        raise ValueError("DERP home region must be a positive integer")
+    data_dir = Path(data_dir)
+    path = data_dir / IDENTITY_NAME
+    current = _read(path)
+    if current.derp_home_region is not None:
+        return current
+    content = json.dumps({"format": IDENTITY_FORMAT, "listen_key": current.listen_private,
+                          "dial_key": current.dial_private, "derp_home_region": region_id})
+    temporary = data_dir / f".{IDENTITY_NAME}.{secrets.token_hex(8)}.part"
+    try:
+        _write_new(temporary, content)
+        if _read(path).derp_home_region is not None:
+            # Another process pinned first; its region stays.
+            return _read(path)
+        os.replace(temporary, path)
+        _fsync_directory(data_dir)
+    finally:
+        temporary.unlink(missing_ok=True)
+    pinned = _read(path)
+    if (pinned.listen_private, pinned.dial_private) != (current.listen_private, current.dial_private):
+        raise IdentityError(f"Device identity at {path} changed while the DERP home region was pinned.")
+    return pinned
+
+
 def _write_new(path: Path, content: str) -> None:
     descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(descriptor, "w", encoding="utf-8") as stream:

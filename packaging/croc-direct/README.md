@@ -1,5 +1,7 @@
 # Croc chỉ truyền trực tiếp · Issue #89
 
+Thư mục này còn dựng sidecar kênh điều khiển `ratatoss-link` của #98, xem [mục riêng](#sidecar-kênh-điều-khiển-ratatoss-link--98).
+
 Bản dựng Croc v11.6.5 có thêm chính sách chỉ truyền trực tiếp theo [ADR 0003](../../spec/governance/adr/0003-direct-transfer-preference.md#thiết-kế-phiên-croc-và-chọn-ipv4ipv6). Croc upstream và Tailscale v1.104.5 chưa có cơ chế này. Profile `derp` của bản ghim mở luồng tệp trên DERP trước khi có đường UDP trực tiếp, nên việc Ratatoss đọc `path=` rồi dừng tiến trình không chứng minh được rằng không có byte tệp nào đi qua relay.
 
 ## Bản vá
@@ -18,7 +20,8 @@ Workflow [Croc direct-only](../../.github/workflows/croc-direct.yml) chạy khi 
 1. [build.py](build.py) clone Croc tại commit đã ghim, kiểm Go `go1.27.3`, áp bản vá Croc, chạy `go mod vendor`, rồi áp bản vá magicsock vào `vendor/tailscale.com`.
 2. Chạy `go vet` cho các gói đã sửa cùng test của chúng, và test Go mới cho ràng buộc chính sách PAKE và ngưỡng mất đường trực tiếp.
 3. Dựng `windows-amd64/croc.exe` và `linux-amd64/croc` với `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`. Ghi `manifest.json` gồm commit, toolchain, SHA-256 của bản vá và từng binary. Job `pins` chạy `build.py --check-manifest` để so manifest với bản vá trong checkout và `PINNED_SHA256`, báo lỗi khi lệch hoặc chưa ghim.
-4. [e2e.py](e2e.py) chạy năm ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, peer thiếu khả năng bị từ chối ở bước PAKE, và mất UDP sau khi RX đã ghi dữ liệu. Ca mất đường dùng sudo không tương tác cho iptables/ip6tables trên runner Linux, chỉ chặn cổng UDP của RX và gỡ luật khi kết thúc. Báo cáo kiểm cả hai tiến trình tự kết thúc, không reconnect và hai bộ đếm DERP bằng 0. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
+4. Sau khi dựng xong Croc, chép `ratatoss-link/*.go` vào `cmd/ratatoss-link` và `ratatoss-link/tailcat/ratatoss_link.go` vào `internal/tailcat` của cùng cây nguồn, chạy `go vet` và `go test`, rồi dựng `ratatoss-link` cho `windows-amd64`, `linux-amd64` và `darwin-arm64` với cùng cờ dựng. Croc dựng trước khi chép nên digest Croc không đổi. Manifest ghi thêm khóa `ratatoss_link` gồm phiên bản, SHA-256 từng tệp nguồn và từng binary. `--check-manifest` so cả ba với `LINK_VERSION`, nguồn trong checkout và `PINNED_LINK_SHA256`.
+5. [e2e.py](e2e.py) chạy năm ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, peer thiếu khả năng bị từ chối ở bước PAKE, và mất UDP sau khi RX đã ghi dữ liệu. Ca mất đường dùng sudo không tương tác cho iptables/ip6tables trên runner Linux, chỉ chặn cổng UDP của RX và gỡ luật khi kết thúc. Báo cáo kiểm cả hai tiến trình tự kết thúc, không reconnect và hai bộ đếm DERP bằng 0. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
 
 Digest đã ghim của bản dựng hiện tại:
 
@@ -26,21 +29,42 @@ Digest đã ghim của bản dựng hiện tại:
 | --- | --- | --- |
 | `windows-amd64/croc.exe` | `cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944` | 24.074.752 |
 | `linux-amd64/croc` | `be440f6d2fbd25003b1f0260ebc00a010fd6387e3bb80f36ea9b7681d1977060` | 23.990.396 |
+| `ratatoss-link/windows-amd64/ratatoss-link.exe` | `52467015b9da8ca49fd6939af95afa517cde438c5705148bfd1a4b018540cb58` | 20.643.328 |
+| `ratatoss-link/linux-amd64/ratatoss-link` | `4d918b15a46aa5c6e114216e38ba5a21fc68c04de3d8187ecb4d1359042d904f` | 20.607.100 |
+| `ratatoss-link/darwin-arm64/ratatoss-link` | `21346a3034665a2305cc60228e2cee76ad08e463f7ae166d6f56996e7a8a3174` | 18.986.658 |
 
 Khi đổi bản vá hoặc toolchain, cập nhật `PINNED_SHA256` trong `build.py` và `DIRECT_ONLY_WINDOWS_X64_SHA256` trong `transport.py` cùng một commit.
+
+Khi đổi nguồn `ratatoss-link`, bản vá hoặc toolchain, cập nhật `PINNED_LINK_SHA256` trong `build.py`, `LINK_WINDOWS_X64_SHA256` trong [link.py](../../ratatoss/link.py) và bảng trên cùng một commit. Đổi `Version` trong `main.go` thì đổi `LINK_VERSION` ở cả `build.py` và `link.py`.
 
 Chạy tại chỗ trên máy có Go đúng phiên bản:
 
 ```sh
 python packaging/croc-direct/build.py --work /tmp/croc-direct-src --out /tmp/croc-direct-dist --check-pins
 python packaging/croc-direct/e2e.py --croc /tmp/croc-direct-dist/linux-amd64/croc --work /tmp/croc-direct-e2e --report /tmp/croc-direct-e2e.json
+python packaging/croc-direct/link_e2e.py --link /tmp/croc-direct-dist/ratatoss-link/linux-amd64/ratatoss-link --work /tmp/ratatoss-link-e2e --report /tmp/ratatoss-link-e2e.json
 ```
 
 ## Dùng trong adapter
 
 `RelayProfile(..., transport="derp", direct_only=True)` yêu cầu binary có digest `DIRECT_ONLY_WINDOWS_X64_SHA256` trong [transport.py](../../ratatoss/transport.py), báo đúng phiên bản trên và có cờ `--direct-only` trong help. Adapter thêm cờ cho cả TX và RX. Một lượt chỉ được công bố khi tóm tắt báo `direct_only=true` và `derp_data_bytes=0`, tiến trình thành công và batch qua kiểm SHA-256. Mẫu `path` khi đóng chỉ dùng để chẩn đoán. Lỗi được phân loại thành `DIRECT_ONLY_UNSUPPORTED`, `DIRECT_PATH_UNAVAILABLE`, `DIRECT_PATH_LOST` hoặc `RELAY_PAYLOAD_DETECTED` để #9 hiển thị lý do cho đúng đích. Xem [runbook adapter](../../spec/operations/croc-adapter-runbook.md#profile-chỉ-truyền-trực-tiếp).
 
+## Sidecar kênh điều khiển `ratatoss-link` · #98
+
+[ADR 0004 §2](../../spec/governance/adr/0004-device-identity-discovery.md#quyết-định) đặt kênh điều khiển giữa các Node trên Tailcat. Gói `internal/tailcat` của Croc không import được từ ngoài module, nên sidecar được dựng ngay trong cây nguồn Croc đã vá. Nguồn ở [ratatoss-link/](ratatoss-link/), phía Node ở [ratatoss/link.py](../../ratatoss/link.py).
+
+- **Khởi động.** `ratatoss-link serve` đọc một dòng JSON trên stdin gồm khóa nghe, khóa quay số, vùng DERP ghim và token API ngẫu nhiên của lần chạy. Khóa riêng không nằm trên dòng lệnh hay log. Sidecar in một dòng sẵn sàng gồm địa chỉ API loopback, hai khóa công khai, vùng và phiên bản. Node kiểm dòng này khớp danh tính của mình. Khi stdin đóng (Node thoát), sidecar tự dừng.
+- **Listener.** Listener Tailcat dùng khóa nghe và chỉ có vùng DERP ghim trong DERP map. Sidecar kiểm điều này khi khởi động. Allowlist luôn có một khóa canh vô chủ, vì allowlist rỗng của Tailcat cho mọi client vào. Kết nối vào chỉ được chuyển tiếp khi cổng đường hầm có trong bảng dịch vụ (đích bắt buộc là loopback) và khóa quay số của đầu kia còn trong danh sách cho phép. Gỡ một khóa thì cắt ngay kết nối đang mở của nó và từ chối kết nối mới, kể cả khi peer WireGuard cũ còn trong Tailcat.
+- **Quay số.** Mỗi cặp (khóa nghe của đầu kia, vùng) dùng một client Tailcat với khóa quay số của thiết bị, và mỗi cổng đường hầm có một cổng loopback riêng. Client chỉ đăng ký với listener ở lần dùng đầu, nên khi lần quay số đầu thất bại, sidecar dựng client mới và thử lại một lần.
+- **API loopback** (`Authorization: Bearer <token>`): `GET /v1/status`, `PUT /v1/allowed`, `PUT /v1/services`, `POST /v1/dials`, `DELETE /v1/dials?peer=…`, `POST /v1/shutdown`. Status ghi đường đi của từng peer (`direct`, `derp`, `idle`) cùng họ địa chỉ, không ghi IP, kèm bộ đếm `derp_data_bytes` của cả tiến trình. Bộ đếm này lấy từ bản vá magicsock, đếm mọi byte WireGuard giao cho DERP. Sidecar không bật direct-only, vì ADR 0004 cho phép lưu lượng điều khiển đi DERP.
+- **Vùng nhà.** `ratatoss-link pick-region` đo độ trễ tới DERP map Tailcat một lần. `ensure_derp_home_region()` ghi kết quả vào `device-identity.json` bằng `pin_derp_home_region()`, giữ nguyên hai khóa từng byte. Vùng đã ghim không bị thay ở đây. DERP map được cache ở `link-derpmap.json` trong thư mục dữ liệu Node.
+
+[link_e2e.py](link_e2e.py) chạy nhiều sidecar trên một máy qua DERP công cộng, mỗi sidecar có danh tính riêng cùng ghim một vùng: listener chỉ có vùng ghim, khóa được phép đi vòng tròn qua dịch vụ loopback khớp SHA-256 và ghi đường cùng họ địa chỉ, listener từ chối chính khóa của mình, khóa lạ và cổng không phục vụ không nhận được byte nào, gỡ khóa thì cắt kết nối đang mở, ca chặn UDP trực tiếp vẫn đi được qua DERP với bộ đếm dương, một khóa quay số tới được hai listener cùng vùng, listener khởi động lại giữ khóa và vùng còn đầu kia nối lại không cần cấu hình lại, đóng stdin thì sidecar dừng. Job `e2e` của workflow chạy script này sau các ca Croc.
+
+Ở PR này Node chưa tự chạy sidecar. Luồng ghép cặp (PR 3 của #98) sẽ ghim vùng nhà và bật listener.
+
 ## Chưa chạy
 
 - Các ca nghiệm thu LAN, WAN chỉ IPv4, WAN chỉ IPv6, hai họ cùng thông, cả hai không thông và mất đường giữa phiên trên máy thật. Hồ sơ #60 và #78 giữ nguyên làm mốc đối chứng.
 - Tái sử dụng kết nối theo cặp (phần 2 của #89). Issue yêu cầu làm sau khi đã chứng minh đường trực tiếp trên lab. Croc CLI hiện mở một phiên cho mỗi tệp.
+- `ratatoss-link` trên hai máy, hai mạng khác nhau hay sau CGNAT. Hiện mới chạy nhiều sidecar trên cùng một máy macOS arm64.

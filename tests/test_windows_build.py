@@ -5,6 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from ratatoss.link import LINK_VERSION, LINK_WINDOWS_X64_SHA256
 from ratatoss.transport import DIRECT_ONLY_VERSION, DIRECT_ONLY_WINDOWS_X64_SHA256
 
 BUILD = Path(__file__).resolve().parents[1] / "packaging" / "windows" / "build.py"
@@ -55,6 +56,50 @@ class DirectOnlyCrocBundleTests(unittest.TestCase):
         self.assertEqual(record, {
             "version": DIRECT_ONLY_VERSION, "version_output": output.strip(),
             "executable_sha256": self.digest, "executable": "croc-direct.exe",
+            "recipe": "packaging/croc-direct",
+        })
+
+
+class LinkSidecarBundleTests(unittest.TestCase):
+    """The installer ships the ratatoss-link sidecar of #98 as ratatoss-link.exe."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.distribution = self.root / "Ratatoss"
+        self.distribution.mkdir()
+        self.source = self.root / "ratatoss-link.exe"
+        self.source.write_bytes(b"synthetic ratatoss-link")
+        self.digest = hashlib.sha256(self.source.read_bytes()).hexdigest()
+
+    def test_rejects_a_binary_other_than_the_pinned_build(self):
+        self.assertNotEqual(self.digest, LINK_WINDOWS_X64_SHA256)
+        with self.assertRaisesRegex(ValueError, "differs from the Node's pin"):
+            build.bundle_link(self.source, self.distribution)
+        self.assertFalse((self.distribution / "ratatoss-link.exe").exists())
+
+    def test_rejects_a_pinned_binary_reporting_another_version(self):
+        with (
+            patch.object(build, "LINK_WINDOWS_X64_SHA256", self.digest),
+            patch.object(build.subprocess, "check_output", return_value="ratatoss-link version 0.0.0\n"),
+        ):
+            with self.assertRaisesRegex(ValueError, "unexpected version"):
+                build.bundle_link(self.source, self.distribution)
+
+    def test_copies_the_pinned_sidecar_and_records_it(self):
+        output = f"ratatoss-link version {LINK_VERSION}\n"
+        with (
+            patch.object(build, "LINK_WINDOWS_X64_SHA256", self.digest),
+            patch.object(build.subprocess, "check_output", return_value=output) as version,
+        ):
+            record = build.bundle_link(self.source, self.distribution)
+        target = self.distribution / "ratatoss-link.exe"
+        self.assertEqual(target.read_bytes(), self.source.read_bytes())
+        self.assertEqual(version.call_args.args[0], [target, "--version"])
+        self.assertEqual(record, {
+            "version": LINK_VERSION, "version_output": output.strip(),
+            "executable_sha256": self.digest, "executable": "ratatoss-link.exe",
             "recipe": "packaging/croc-direct",
         })
 

@@ -4,6 +4,11 @@ Steps: clone Croc at the pinned commit, apply the Croc patch, vendor the Go
 modules, apply the magicsock patch to the vendored Tailscale tree, vet and test
 the patched packages, then build reproducible Windows and Linux binaries.
 
+The same tree then builds the ratatoss-link control-channel sidecar (#98,
+ADR 0004 §2): its sources are copied to cmd/ratatoss-link and its Tailcat
+additions to internal/tailcat only after Croc is built, so the pinned Croc
+digests stay the same.
+
     python packaging/croc-direct/build.py --work <empty dir> --out <dist dir> [--check-pins]
     python packaging/croc-direct/build.py --check-manifest <dist dir>/manifest.json
 
@@ -15,6 +20,7 @@ import argparse
 import hashlib
 import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -36,6 +42,19 @@ TARGETS = {
 PINNED_SHA256 = {
     "windows-amd64": "cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944",
     "linux-amd64": "be440f6d2fbd25003b1f0260ebc00a010fd6387e3bb80f36ea9b7681d1977060",
+}
+LINK_SOURCE = HERE / "ratatoss-link"
+LINK_VERSION = "1.0.0-ratatoss.1"
+LINK_TARGETS = {
+    "windows-amd64": ("windows", "amd64", "ratatoss-link.exe"),
+    "linux-amd64": ("linux", "amd64", "ratatoss-link"),
+    "darwin-arm64": ("darwin", "arm64", "ratatoss-link"),
+}
+# Reproducible ratatoss-link digests, first produced for #98 PR 2.
+PINNED_LINK_SHA256 = {
+    "windows-amd64": "52467015b9da8ca49fd6939af95afa517cde438c5705148bfd1a4b018540cb58",
+    "linux-amd64": "4d918b15a46aa5c6e114216e38ba5a21fc68c04de3d8187ecb4d1359042d904f",
+    "darwin-arm64": "21346a3034665a2305cc60228e2cee76ad08e463f7ae166d6f56996e7a8a3174",
 }
 # Packages the patches touch. vet compiles their tests too.
 PATCHED_PACKAGES = ("./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")
@@ -96,6 +115,41 @@ def build(source: Path, out: Path) -> dict[str, dict]:
     return results
 
 
+def link_sources() -> dict[str, str]:
+    return {path.relative_to(LINK_SOURCE).as_posix(): sha256(path)
+            for path in sorted(LINK_SOURCE.rglob("*.go"))}
+
+
+def add_link(source: Path) -> None:
+    """Copy the sidecar into the tree that has already built the pinned Croc."""
+    command = source / "cmd" / "ratatoss-link"
+    command.mkdir(parents=True)
+    for path in sorted(LINK_SOURCE.glob("*.go")):
+        shutil.copyfile(path, command / path.name)
+    shutil.copyfile(LINK_SOURCE / "tailcat" / "ratatoss_link.go", source / "internal" / "tailcat" / "ratatoss_link.go")
+    run("go", "vet", "./cmd/ratatoss-link", "./internal/tailcat", cwd=source, env=go_env())
+    run("go", "test", "-count=1", "./cmd/ratatoss-link", cwd=source, env=go_env())
+
+
+def build_link(source: Path, out: Path) -> dict[str, dict]:
+    results = {}
+    for name, (goos, goarch, filename) in LINK_TARGETS.items():
+        directory = out / "ratatoss-link" / name
+        directory.mkdir(parents=True, exist_ok=True)
+        binary = directory / filename
+        run("go", "build", *BUILD_FLAGS, "-o", str(binary), "./cmd/ratatoss-link", cwd=source,
+            env=go_env(CGO_ENABLED="0", GOOS=goos, GOARCH=goarch))
+        results[name] = {"file": f"ratatoss-link/{name}/{filename}", "sha256": sha256(binary),
+                         "size": binary.stat().st_size}
+    native = {("Linux", "x86_64"): "linux-amd64", ("Linux", "amd64"): "linux-amd64",
+              ("Darwin", "arm64"): "darwin-arm64"}.get((platform.system(), platform.machine()))
+    if native is not None:
+        observed = run(str(out / results[native]["file"]), "--version", cwd=out, capture=True)
+        if observed != f"ratatoss-link version {LINK_VERSION}":
+            raise SystemExit(f"ratatoss-link reported {observed!r}, expected version {LINK_VERSION}")
+    return results
+
+
 def compare_pins(manifest: dict) -> int:
     """Compare a build manifest with this checkout's patches and pinned digests."""
     problems = []
@@ -112,6 +166,17 @@ def compare_pins(manifest: dict) -> int:
             problems.append(f"{name} has no pinned digest yet (built {built})")
         elif built != pinned:
             problems.append(f"{name} built {built}, pinned {pinned}")
+    link = manifest.get("ratatoss_link", {})
+    if link.get("version") != LINK_VERSION:
+        problems.append(f"ratatoss-link version is {link.get('version')!r}, expected {LINK_VERSION!r}")
+    if link.get("sources") != link_sources():
+        problems.append("the manifest was built from other ratatoss-link sources")
+    for name, pinned in PINNED_LINK_SHA256.items():
+        built = link.get("binaries", {}).get(name, {}).get("sha256")
+        if not pinned:
+            problems.append(f"ratatoss-link {name} has no pinned digest yet (built {built})")
+        elif built != pinned:
+            problems.append(f"ratatoss-link {name} built {built}, pinned {pinned}")
     for problem in problems:
         print(problem, file=sys.stderr)
     if not problems:
@@ -142,10 +207,13 @@ def main() -> int:
     prepare(source)
     check(source)
     results = build(source, args.out.resolve())
+    add_link(source)
+    link = build_link(source, args.out.resolve())
     manifest = {
         "croc_tag": CROC_TAG, "croc_commit": CROC_COMMIT, "go": GO_VERSION, "version": VERSION,
         "patches": {path.name: sha256(path) for path in sorted(PATCHES.glob("*.patch"))},
         "binaries": results,
+        "ratatoss_link": {"version": LINK_VERSION, "sources": link_sources(), "binaries": link},
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(manifest, indent=2))

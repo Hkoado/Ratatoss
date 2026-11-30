@@ -19,6 +19,7 @@ WINDOWS = Path(__file__).resolve().parent
 ROOT = WINDOWS.parent.parent
 sys.path.insert(0, str(ROOT))
 
+from ratatoss.link import LINK_VERSION, LINK_WINDOWS_X64_SHA256
 from ratatoss.transport import (
     CROC_VERSION, DIRECT_ONLY_VERSION, DIRECT_ONLY_WINDOWS_X64_SHA256, WINDOWS_X64_SHA256,
 )
@@ -114,12 +115,30 @@ def bundle_direct_croc(executable, distribution):
             "executable": target.name, "recipe": "packaging/croc-direct"}
 
 
-def build(iscc, croc_archive, croc_direct):
+def bundle_link(executable, distribution):
+    """Copy the ratatoss-link control-channel sidecar built by packaging/croc-direct (#98)."""
+    digest = sha256(executable)
+    if digest != LINK_WINDOWS_X64_SHA256:
+        raise ValueError("ratatoss-link SHA-256 differs from the Node's pin.")
+    target = distribution / "ratatoss-link.exe"
+    shutil.copyfile(executable, target)
+    if sha256(target) != digest:
+        raise ValueError("ratatoss-link changed while it was copied.")
+    observed = subprocess.check_output([target, "--version"], cwd=distribution, text=True, timeout=10).strip()
+    if observed != f"ratatoss-link version {LINK_VERSION}":
+        raise ValueError("ratatoss-link reported an unexpected version.")
+    return {"version": LINK_VERSION, "version_output": observed, "executable_sha256": digest,
+            "executable": target.name, "recipe": "packaging/croc-direct"}
+
+
+def build(iscc, croc_archive, croc_direct, ratatoss_link):
     versions = check_tools()
     if sha256(croc_archive) != CROC_ARCHIVE_SHA256:
         raise ValueError("Croc archive SHA-256 differs from the pinned upstream digest.")
     if sha256(croc_direct) != DIRECT_ONLY_WINDOWS_X64_SHA256:
         raise ValueError("Direct-only Croc SHA-256 differs from the adapter's pin.")
+    if sha256(ratatoss_link) != LINK_WINDOWS_X64_SHA256:
+        raise ValueError("ratatoss-link SHA-256 differs from the Node's pin.")
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     version = project["version"]
     work = ROOT / "build" / "windows"
@@ -135,6 +154,7 @@ def build(iscc, croc_archive, croc_direct):
     copy_python_notices(licenses, versions, iscc)
     croc = bundle_croc(croc_archive, distribution, licenses)
     croc_direct = bundle_direct_croc(croc_direct, distribution)
+    link = bundle_link(ratatoss_link, distribution)
 
     with tempfile.TemporaryDirectory(dir=work) as stage:
         subprocess.run(
@@ -153,6 +173,7 @@ def build(iscc, croc_archive, croc_direct):
             "python_packages": versions,
             "croc": croc,
             "croc_direct_only": croc_direct,
+            "ratatoss_link": link,
             "installer": {
                 "file": installer.name,
                 "sha256": sha256(installer),
@@ -176,9 +197,11 @@ def main():
     parser.add_argument("--croc-archive", type=Path, required=True, help="Pinned upstream Windows x64 Croc zip")
     parser.add_argument("--croc-direct", type=Path, required=True,
                         help="windows-amd64/croc.exe from the pinned packaging/croc-direct build")
+    parser.add_argument("--ratatoss-link", type=Path, required=True,
+                        help="ratatoss-link/windows-amd64/ratatoss-link.exe from the same packaging/croc-direct build")
     args = parser.parse_args()
     build(args.iscc.resolve(strict=True), args.croc_archive.resolve(strict=True),
-          args.croc_direct.resolve(strict=True))
+          args.croc_direct.resolve(strict=True), args.ratatoss_link.resolve(strict=True))
 
 
 if __name__ == "__main__":
