@@ -1,4 +1,4 @@
-"""Compare one batch per Croc session with a grouped session on Windows loopback."""
+"""Compare one batch per Croc session with a grouped session on one Windows host."""
 
 import argparse
 from contextlib import ExitStack
@@ -16,7 +16,10 @@ import threading
 import time
 
 from ratatoss._croc_process import WindowsChild
-from ratatoss.transport import COMMON_FLAGS, child_environment, sha256_file
+from ratatoss.transport import (
+    COMMON_FLAGS, DIRECT_ONLY_VERSION, DIRECT_ONLY_WINDOWS_X64_SHA256, RelayProfile,
+    _PayloadProgress, child_environment, sha256_file,
+)
 from scripts.croc_smoke import HOST, PORTS, new_code, wait_for_relay
 
 
@@ -34,12 +37,16 @@ def offset_ms(start, event):
     return round((event - start) * 1000, 1)
 
 
-def start_receiver(argv, area, env, events):
+def start_observed_peer(argv, area, env, events=None, *, tailcat=False):
+    output = _PayloadProgress(observe_progress=False, observe_tailcat=tailcat)
+
     def observe(pipe):
         with pipe:
             for line in iter(lambda: pipe.readline(32768), b""):
-                if match := FILE_CLOSED.search(line):
-                    events.setdefault(match[1].decode("ascii"), time.monotonic())
+                observed = time.monotonic()
+                output.feed(line, observed)
+                if events is not None and (match := FILE_CLOSED.search(line)):
+                    events.setdefault(match[1].decode("ascii"), observed)
 
     read_fd, write_fd = os.pipe()
     reader = os.fdopen(read_fd, "rb")
@@ -51,10 +58,10 @@ def start_receiver(argv, area, env, events):
         raise
     thread = threading.Thread(target=observe, args=(reader,), daemon=True)
     thread.start()
-    return child, thread
+    return child, thread, output
 
 
-def run_session(binary, area, expected, code, password, experiment_start, *, interrupt_after=None):
+def run_session(binary, area, expected, code, profile, experiment_start, *, interrupt_after=None):
     """Hash at Croc's close marker for measurement and again after process exit."""
     send_dir, receive_dir = area / "send", area / "receive"
     send_dir.mkdir(parents=True)
@@ -62,23 +69,29 @@ def run_session(binary, area, expected, code, password, experiment_start, *, int
     for name, data in expected.items():
         (send_dir / name).write_bytes(data[0])
 
-    env = {"CROC_SECRET": code, "CROC_PASS": password}
-    common = [str(binary), *COMMON_FLAGS, "--no-compress", "--relay", f"{HOST}:{PORTS[0]}"]
+    env = {"CROC_SECRET": code}
+    if profile.password is not None:
+        env["CROC_PASS"] = profile.password
+    common = [str(binary), *COMMON_FLAGS, "--no-compress", "--relay", profile.endpoint]
+    if profile.direct_only:
+        common.extend(("--direct-only", "--debug"))
+    receive_debug = () if profile.direct_only else ("--debug",)
     close_events, verified, process_cleanup = {}, {}, {}
     interrupted_ms = None
     started = time.monotonic()
     deadline = started + TIMEOUT_S
     with ExitStack() as cleanup:
-        tx = WindowsChild(
+        tx, tx_reader, tx_output = start_observed_peer(
             [*common, "--throttleUpload", UPLOAD_LIMIT, "send", "--no-local",
-             "--transport", "relay", *expected],
-            cwd=send_dir, env=child_environment(send_dir) | env,
+             "--transport", profile.transport, *expected],
+            send_dir, child_environment(send_dir) | env, tailcat=profile.direct_only,
         )
+        cleanup.callback(tx_reader.join, 2)
         cleanup.callback(lambda: process_cleanup.update(tx=asdict(tx.stop())))
         time.sleep(START_GAP_S)
-        rx, reader = start_receiver(
-            [*common, "--debug", "--yes", "--out", str(receive_dir)],
-            receive_dir, child_environment(receive_dir) | env, close_events,
+        rx, reader, rx_output = start_observed_peer(
+            [*common, *receive_debug, "--yes", "--out", str(receive_dir)],
+            receive_dir, child_environment(receive_dir) | env, close_events, tailcat=profile.direct_only,
         )
         cleanup.callback(reader.join, 2)
         cleanup.callback(lambda: process_cleanup.update(rx=asdict(rx.stop())))
@@ -110,6 +123,18 @@ def run_session(binary, area, expected, code, password, experiment_start, *, int
         tx_exit, rx_exit = tx.poll(), rx.poll()
 
     ended = time.monotonic()
+    direct_evidence = None
+    if profile.direct_only:
+        direct_evidence = {
+            name: {"summary": asdict(output.tailcat) if output.tailcat else None,
+                   "relay_payload_detected": output.relay_payload_detected, "reason": output.reason}
+            for name, output in (("tx", tx_output), ("rx", rx_output))
+        }
+    direct_verified = not profile.direct_only or all(
+        output.tailcat is not None and output.tailcat.direct_only is True
+        and output.tailcat.derp_data_bytes == 0 and not output.relay_payload_detected
+        for output in (tx_output, rx_output)
+    )
 
     for name, (_, expected_digest) in expected.items():
         path = receive_dir / name
@@ -121,7 +146,8 @@ def run_session(binary, area, expected, code, password, experiment_start, *, int
         })
     if interrupted_ms is not None:
         status = "interrupted"
-    elif tx_exit == rx_exit == 0 and all(batch["hash_matches_after_exit"] for batch in verified.values()):
+    elif tx_exit == rx_exit == 0 and direct_verified and all(
+            batch["hash_matches_after_exit"] for batch in verified.values()):
         status = "pass"
     elif tx_exit is None or rx_exit is None:
         status = "timeout"
@@ -135,11 +161,12 @@ def run_session(binary, area, expected, code, password, experiment_start, *, int
         "status": status,
         "interrupted_ms": interrupted_ms,
         "process_cleanup": process_cleanup,
+        "direct_evidence": direct_evidence,
         "batches": verified,
     }
 
 
-def run_comparison(binary, area, repeats, interrupt):
+def run_comparison(binary, area, repeats, interrupt, *, rendezvous=None):
     generator = random.Random(89)
     fixtures = {}
     for name in FILENAMES:
@@ -148,17 +175,22 @@ def run_comparison(binary, area, repeats, interrupt):
         fixture.write_bytes(payload)
         fixtures[name] = (payload, sha256_file(fixture))
 
-    relay_area = area / "relay"
-    relay_area.mkdir()
-    password = secrets.token_hex(16)
-    relay = WindowsChild(
-        [str(binary), *COMMON_FLAGS, "relay", "--host", HOST, "--ports", ",".join(map(str, PORTS))],
-        cwd=relay_area, env=child_environment(relay_area) | {"CROC_PASS": password},
+    profile = RelayProfile(
+        rendezvous or f"{HOST}:{PORTS[0]}", None if rendezvous else secrets.token_hex(16),
+        1, 0, 0, 0, transport="derp" if rendezvous else "relay", direct_only=bool(rendezvous),
     )
     runs, rooms = [], set()
     recovery = None
-    try:
-        wait_for_relay(relay)
+    with ExitStack() as cleanup:
+        if rendezvous is None:
+            relay_area = area / "relay"
+            relay_area.mkdir()
+            relay = WindowsChild(
+                [str(binary), *COMMON_FLAGS, "relay", "--host", HOST, "--ports", ",".join(map(str, PORTS))],
+                cwd=relay_area, env=child_environment(relay_area) | {"CROC_PASS": profile.password},
+            )
+            cleanup.callback(relay.stop)
+            wait_for_relay(relay)
         for repeat in range(repeats):
             modes = ("separate", "grouped") if repeat % 2 == 0 else ("grouped", "separate")
             for mode in modes:
@@ -167,32 +199,31 @@ def run_comparison(binary, area, repeats, interrupt):
                 sessions = []
                 for index, group in enumerate(groups):
                     session_area = area / f"run-{repeat + 1}-{mode}" / f"session-{index + 1}"
-                    sessions.append(run_session(binary, session_area, group, new_code(rooms), password, experiment_start))
+                    sessions.append(run_session(binary, session_area, group, new_code(rooms), profile, experiment_start))
                 runs.append({"repeat": repeat + 1, "mode": mode, "sessions": sessions})
         if interrupt:
             recovery_start = time.monotonic()
             fault_area = area / "grouped-interrupted"
             first, second = FILENAMES
-            stopped = run_session(binary, fault_area, fixtures, new_code(rooms), password, recovery_start,
+            stopped = run_session(binary, fault_area, fixtures, new_code(rooms), profile, recovery_start,
                                   interrupt_after=first)
             recovery = {"first_session": stopped, "retry_session": None, "status": "fail"}
             if (stopped["status"] == "interrupted" and stopped["batches"][first]["hash_matches_after_exit"]
                     and not stopped["batches"][second]["hash_matches_after_exit"]):
                 retry = run_session(binary, area / "retry-missing", {second: fixtures[second]}, new_code(rooms),
-                                    password, recovery_start)
+                                    profile, recovery_start)
                 recovery["retry_session"] = retry
                 recovery["first_hash_matches_after_retry"] = sha256_file(fault_area / "receive" / first) == fixtures[first][1]
                 if retry["status"] == "pass" and recovery["first_hash_matches_after_retry"]:
                     recovery["status"] = "pass"
-    finally:
-        relay.stop()
     return {
         "recorded_at_utc": datetime.now(timezone.utc).isoformat(),
         "os": platform.platform(),
-        "croc_version": VERSION,
-        "croc_sha256": WINDOWS_X64_SHA256,
-        "profile": {"topology": "one Windows host, loopback", "transport": "relay", "compression": False,
-                    "upload_limit": UPLOAD_LIMIT, "start_gap_s": START_GAP_S, "timeout_s": TIMEOUT_S},
+        "croc_version": DIRECT_ONLY_VERSION if rendezvous else VERSION,
+        "croc_sha256": DIRECT_ONLY_WINDOWS_X64_SHA256 if rendezvous else WINDOWS_X64_SHA256,
+        "profile": {"topology": "one Windows host", "endpoint": profile.endpoint, "transport": profile.transport,
+                    "direct_only": profile.direct_only, "compression": False, "upload_limit": UPLOAD_LIMIT,
+                    "start_gap_s": START_GAP_S, "timeout_s": TIMEOUT_S},
         "fixture": {name: {"bytes": BATCH_BYTES, "sha256": value[1]} for name, value in fixtures.items()},
         "runs": runs,
         "interruption_and_retry": recovery,
@@ -206,20 +237,26 @@ def main():
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--interrupt", action="store_true", help="Stop a grouped session after the first verified file")
+    parser.add_argument("--direct-only", action="store_true", help="require a pinned direct-only Croc build")
+    parser.add_argument("--rendezvous", help="approved host:port for the direct-only case")
     args = parser.parse_args()
     if not 1 <= args.repeats <= 10:
         parser.error("--repeats must be between 1 and 10")
+    if args.direct_only != bool(args.rendezvous):
+        parser.error("--direct-only and --rendezvous must be used together")
     binary, area = args.croc.resolve(strict=True), args.work.resolve()
-    if sha256_file(binary) != WINDOWS_X64_SHA256:
+    expected_hash = DIRECT_ONLY_WINDOWS_X64_SHA256 if args.direct_only else WINDOWS_X64_SHA256
+    expected_version = DIRECT_ONLY_VERSION if args.direct_only else VERSION
+    if sha256_file(binary) != expected_hash:
         parser.error("unexpected Croc binary SHA-256")
-    version = subprocess.run([str(binary), "--version"], capture_output=True, check=True, timeout=5)
-    if version.stdout.decode("utf-8").strip().split()[-1] != VERSION:
+    version = subprocess.run([str(binary), "--version"], capture_output=True, check=True, timeout=15)
+    if version.stdout.decode("utf-8").strip().split()[-1] != expected_version:
         parser.error("unexpected Croc version")
     area.mkdir(parents=True, exist_ok=True)
     if any(area.iterdir()):
         parser.error("--work must be an empty directory")
     with args.report.open("x", encoding="utf-8") as report_file:
-        report = run_comparison(binary, area, args.repeats, args.interrupt)
+        report = run_comparison(binary, area, args.repeats, args.interrupt, rendezvous=args.rendezvous)
         json.dump(report, report_file, indent=2)
         report_file.write("\n")
     failed = any(session["status"] != "pass" for run in report["runs"] for session in run["sessions"])

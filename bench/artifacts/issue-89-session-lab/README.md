@@ -21,6 +21,20 @@ Cả ba lượt mỗi chế độ đều nhận đủ hai batch đúng SHA-256. 
 
 Ca ngắt phiên gom đã dừng cả hai cây tiến trình. Batch đầu giữ nguyên hash, batch sau chưa khớp. Phiên mới chỉ gửi batch sau và kết thúc với cả hai batch đúng SHA-256. [Báo cáo thô](loopback.json)
 
+Smoke 32 MiB qua adapter dùng `11.6.5-ratatoss.direct.1` với profile `derp` và `direct_only=true` trên cùng máy Windows. Hai đầu thoát thành công, báo `path=direct`, `derp_data_bytes=0`, và tệp nhận khớp SHA-256 của fixture #3. Điểm ghép là `1.getcroc.com:9009`. [Báo cáo smoke Windows](windows-direct-adapter.json)
+
+```powershell
+python -m scripts.croc_smoke --croc $directCroc --fixture $fixture32MiB --work-parent $lab --report $report --tailcat --direct-only --start-first tx --rendezvous 1.getcroc.com:9009
+```
+
+## Chạy lại ngày 01/12/2026 với runner hiện tại
+
+Chạy lại đối chứng loopback bằng đúng runner đã thêm chế độ direct-only, sau khi bộ điều phối VM nhả cặp cổng `19009/19010`. Croc upstream `11.6.7`, SHA-256 `03f6ea33…5284`, ba lượt mỗi chế độ, kèm ca ngắt phiên và lượt thử lại batch thiếu. 9/9 phiên đạt và mọi hash sau khi tiến trình thoát đều khớp SHA-256 fixture. [Báo cáo chạy lại](windows-loopback-rerun.json)
+
+- Ở cả ba lượt gom, batch đầu khớp hash khi RX còn sống, mốc đóng file 4,25–4,71 giây.
+- Makespan từ lúc chuẩn bị lượt đến khi xác minh xong batch cuối: 8,64 giây (trung vị) với hai phiên và 8,67 giây với một phiên gom. Trên loopback một máy, lượt này **không đo được lợi ích** từ gom phiên; chênh lệch nằm trong nhiễu. Số này khác lượt 30/11 (8,16 so với 8,15 giây) nên chưa dùng để chốt.
+- Không tiến trình nào còn sống sau khi dừng ở cả 9 phiên. Ca ngắt phiên đạt: batch đầu giữ hash sau khi dừng cả hai cây tiến trình, phiên mới chỉ gửi batch thiếu và hash cuối của cả hai batch khớp.
+
 ## Phạm vi nghiệm thu
 
 - Báo cáo loopback đo khả năng gom tập batch đã biết lúc gọi Croc và quan sát từng file đóng. Chưa kiểm thêm batch vào phiên đang chạy, commit bền vững, ACK qua controller, thu hồi lease và tiếp tục job Ratatoss sau restart.
