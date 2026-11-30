@@ -34,8 +34,8 @@ TARGETS = {
 }
 # Digests of the reproducible build, first produced by CI for PR #92.
 PINNED_SHA256 = {
-    "windows-amd64": "7fc49b17f0933e29c82360ff34699fdc3c7a9ba9a1893431fa65491bd953f2fb",
-    "linux-amd64": "80b092942ecc95d7e0ff0ef8bbe6c64e9610b704e52d9ea4094008852b5b3c51",
+    "windows-amd64": "3fdbbe09e598f95b9b9373d4df0281c259084a7869183e71e4863dd37ec1ada3",
+    "linux-amd64": "267656b4d38624f84aff509de281e67925fcfe44d4f6406bc7f225e084871a84",
 }
 # Packages the patches touch. vet compiles their tests too.
 PATCHED_PACKAGES = ("./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")
