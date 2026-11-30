@@ -72,6 +72,26 @@ try {
         $id1 = Get-Identity $n.port
     } finally { $busy.Stop() }
 
+    # 2b. Terminal menu starts the Node by itself: 2 = status, 1 = open web, 3 = close menu
+    Stop-TestNode
+    $keys = Join-Path $Work 'terminal-keys.txt'
+    $out = Join-Path $Work 'terminal-out.txt'
+    [IO.File]::WriteAllText($keys, "2`r`n1`r`n3`r`n")
+    # Wait on the Terminal process only: -Wait would also wait for the Node it starts.
+    $t = Start-Process (Join-Path $inst 'Ratatoss-Terminal.exe') -WorkingDirectory $env:LOCALAPPDATA -RedirectStandardInput $keys -RedirectStandardOutput $out -NoNewWindow -PassThru
+    $null = $t.Handle  # keep the handle so ExitCode is readable after exit
+    if (-not $t.WaitForExit(60000)) { $t.Kill(); throw 'Terminal menu did not close within 60 s' }
+    $text = [IO.File]::ReadAllText($out, [Text.Encoding]::UTF8)
+    $n = Get-NodePort
+    $res.terminal_menu = [ordered]@{
+        exit = $t.ExitCode
+        started_node = ($n.listeners -eq 1)
+        status_shows_node_url = $text.Contains("http://127.0.0.1:$($n.port)/")
+        node_still_running_after_close = (@(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($inst, 'OrdinalIgnoreCase') }).Count -gt 0)
+        health = Get-Code $n.port @{ Origin = "http://127.0.0.1:$($n.port)" }
+        keeps_identity = ((Get-Identity $n.port) -eq $id1)
+    }
+
     # 3. Install over the running copy's data (stop Node first, as the installer requires)
     Stop-TestNode
     $res.upgrade_exit = Install-Candidate 'setup-2'
@@ -94,7 +114,7 @@ try {
     Start-Process (Join-Path $menu 'Ratatoss.lnk')
     $n = Get-NodePort
     $res.reinstall_keeps_identity = ((Get-Identity $n.port) -eq $id1)
-    $res.offline = 'not_run: the host network stayed connected'
+    $res.offline = 'skipped by owner decision 2026-12-01'
 } catch {
     $res.error = $_.Exception.Message
 } finally {

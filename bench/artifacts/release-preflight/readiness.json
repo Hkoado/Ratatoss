@@ -4,15 +4,15 @@
       "status": "pass",
       "evidence": {
         "environment-2026-12-01.json": "3e7e531275abc6f0a14f6d4bdcf302f697f280eb82d9ecbcaee594286bc7076a",
-        "host-cases.ps1": "c5bd086f5575ed8f23fbd6f4e19c810ee052167efc9737ba85c86c3e5ea957f9"
+        "host-cases.ps1": "f28cf299bc52aee97ee0bbce57d4617ac137011197ea0f61cdf42d12f3e49d72"
       }
     },
     "installer-candidate": {
       "status": "pass",
       "evidence": {
-        "candidate-150af5e.manifest.json": "0b588375bf1f85ad7a7b4390acccd2bbcbe1d5ececc880b81d3ba8188921fb4d",
-        "host-cases-150af5e.json": "7e654cd0e2f18c3e2010e858ff8c0ac2bf21a2c370e5030a35ff79e742c7e919",
-        "host-cases.ps1": "c5bd086f5575ed8f23fbd6f4e19c810ee052167efc9737ba85c86c3e5ea957f9"
+        "candidate-5b7f0a7.manifest.json": "3cee386eca836aeaee200da0d87504c4c3b1d6c67079358b4fa91c282a467291",
+        "host-cases-5b7f0a7.json": "1ae7f4d7d99a623c0fe3ec3102959640dc597c03547fcdbdf6e7ac4fb458d211",
+        "host-cases.ps1": "f28cf299bc52aee97ee0bbce57d4617ac137011197ea0f61cdf42d12f3e49d72"
       }
     }
   }
