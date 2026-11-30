@@ -25,7 +25,7 @@
 
 Số liệu sinh bằng [runner/summarize.py](runner/summarize.py) từ log thô. Goodput lấy theo mốc phía A (TX), setup lấy theo phía nhận (RX). Chỉ tính các lượt chạy một mình qua relay, TX và RX đều `ok`, có payload SHA-256 khớp giữa hai đầu.
 
-`received/` gồm mọi log RX đã gửi trên #102. Mỗi tệp được đối chiếu với SHA-256 người gửi công bố trước khi lưu. Log của D được gửi theo CRLF và lưu LF theo `.gitattributes`. SHA-256 CRLF của bản 17, 27 và 30 dòng đều khớp giá trị Bảo công bố. A→D giảm từ 12,8 xuống 6,45 Mbit/s khi có đủ log: ba lượt tuần tự đầu ca nhanh hơn các lượt `--repeat` sau đó, và số mới khớp các số đo riêng của D trên #102.
+`received/` gồm mọi log RX đã gửi trên #102. Mỗi tệp được đối chiếu với SHA-256 người gửi công bố trước khi lưu. Log của D được gửi theo CRLF và lưu LF theo `.gitattributes`. SHA-256 CRLF của bản 17, 27 và 30 dòng đều khớp giá trị Bảo công bố. A→D giảm từ 12,8 xuống 6,45 Mbit/s khi có đủ log: ba lượt tuần tự đầu ca nhanh hơn các lượt `--repeat` sau đó, và số mới khớp các số đo riêng của D trên #102. [B sequential](https://github.com/Hkoado/Ratatoss/issues/102#issuecomment-7287708670) · [B repeat 2](https://github.com/Hkoado/Ratatoss/issues/102#issuecomment-7288699516) · [B repeat 3](https://github.com/Hkoado/Ratatoss/issues/102#issuecomment-7288895170) · [B direct-only](https://github.com/Hkoado/Ratatoss/issues/102#issuecomment-7289539174) · [D 17](https://github.com/Hkoado/Ratatoss/issues/102#issuecomment-7288661154) · [D 27](https://github.com/Hkoado/Ratatoss/issues/102#issuecomment-7288827729) · [D 30](https://github.com/Hkoado/Ratatoss/issues/102#issuecomment-7289228621)
 
 | Tuyến | Mẫu dùng | Setup RX trung vị | Goodput TX trung vị | Khoảng goodput |
 | --- | ---: | ---: | ---: | --- |
