@@ -83,4 +83,19 @@ CREATE INDEX outbox_job_order ON outbox(job_id, event_id);
 CREATE UNIQUE INDEX outbox_one_receipt ON outbox(job_id) WHERE event_kind = 'RECEIPT';
 CREATE UNIQUE INDEX outbox_one_ack ON outbox(assignment_id) WHERE event_kind = 'ACK';
 
+CREATE TABLE pairs (
+    device_id TEXT PRIMARY KEY CHECK (length(device_id) = 36),
+    display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 64),
+    listen_public_key TEXT NOT NULL UNIQUE
+        CHECK (length(listen_public_key) = 72 AND substr(listen_public_key, 1, 8) = 'nodekey:'),
+    dial_public_key TEXT NOT NULL UNIQUE
+        CHECK (length(dial_public_key) = 72 AND substr(dial_public_key, 1, 8) = 'nodekey:'),
+    derp_home_region INTEGER NOT NULL CHECK (derp_home_region > 0),
+    state TEXT NOT NULL CHECK (state IN ('ACTIVE','REVOKED')),
+    paired_at_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER CHECK (revoked_at_ms >= paired_at_ms),
+    CHECK (listen_public_key <> dial_public_key),
+    CHECK ((state = 'REVOKED') = (revoked_at_ms IS NOT NULL))
+) STRICT;
+
 COMMIT;

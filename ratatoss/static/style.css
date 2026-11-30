@@ -81,6 +81,13 @@
   overflow-wrap: anywhere;
 }
 
+.topbar-identity {
+  color: var(--muted);
+  font-family: var(--rt-font-family-mono);
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
 .content {
   max-width: var(--rt-content-max);
   margin-inline: auto;

@@ -75,6 +75,7 @@ Khi snapshot nguồn tạm thời không đọc được, kho loại các batch 
 | `local_attempts` | PK `assignment_id`, FK batch, boot ID, vai trò `TX`/`RX`, đường dẫn staging, vòng đời và các mốc tạo/đóng. Hàng batch `MISSING` có thể tồn tại trước khi tạo RX. |
 | `delivery` | PK và FK `job_id`. Đường dẫn đích dự kiến, trạng thái publish và mốc công bố bền vững. |
 | `outbox` | PK `event_id` tăng dần, `request_key` duy nhất. FK job, FK bộ `(assignment_id, job_id, batch_id)` cho ACK, boot ID trong payload reconcile, JSON request, `first_sent_at_ms`, boot gửi gần nhất `sent_boot_id` và dữ liệu retry. Có tối đa một receipt đang chờ mỗi job và một ACK đang chờ mỗi assignment. |
+| `pairs` | Kho cặp cục bộ theo [ADR 0004](../governance/adr/0004-device-identity-discovery.md). PK `device_id` của máy kia, suy ra từ khóa nghe. Tên hiển thị, khóa nghe và khóa quay số đã ghim (`nodekey:` + 64 hex, duy nhất), vùng DERP ghim của máy kia, trạng thái `ACTIVE`/`REVOKED` và các mốc ghép/hủy. Mỗi máy kia có một hàng nên có tối đa một cặp `ACTIVE`; cặp đã hủy được ghép lại trên cùng hàng. Node từ chối tự ghép. Token theo cặp thêm ở PR cấp token của #98. |
 
 ```mermaid
 erDiagram
@@ -85,6 +86,8 @@ erDiagram
     local_attempts o|--o| outbox : acknowledges
 ```
 
+`pairs` đứng riêng, không có khóa ngoại tới job. Khóa riêng của chính Node không nằm trong SQLite mà trong `device-identity.json` của thư mục dữ liệu, cùng cách bảo vệ với token: quyền `0600`, trên Windows theo ACL của thư mục dữ liệu. Node chỉ tạo tệp này khi chưa có; tệp có mà đọc lỗi thì Node dừng và báo lỗi, không tạo khóa mới.
+
 ### Giao dịch và phục hồi Node
 
 1. Node tạo `boot_id` mỗi lần chạy. Token đi vào kho bí mật hệ điều hành hoặc tệp ACL riêng. Đích commit `local_jobs.consent='ACCEPT'`, `allow_forward` và `delivery` ở `PLANNED` trong một giao dịch trước khi gọi API accept. Giữ khóa yêu cầu khi gửi lại. Chặn RX/TX cho tới khi nhận được phân công hợp lệ và hoàn tất đối chiếu. Vị trí thư mục riêng, snapshot và staging lấy từ định danh đã kiểm tra. Tên hiển thị chỉ dùng cho UI hoặc đề xuất tên file đích.
@@ -94,4 +97,4 @@ erDiagram
 5. Mỗi job dùng một luồng phát outbox với tối đa một mutation đang chờ kết quả. Ghi `first_sent_at_ms` trước lần gọi mạng đầu tiên. Trong cùng epoch, xử lý yêu cầu đang dở bằng cùng request key trước khi gửi snapshot thay thế, để request cũ đã commit chỉ được replay kết quả. Qua boot mới, bỏ snapshot cũ, controller từ chối snapshot có boot khác. Khi reconnect cùng boot, nếu còn reconcile chưa rõ kết quả, xác nhận kết quả theo khóa cũ trước rồi gửi snapshot mới. Sau kiểm đĩa, hoàn tất snapshot đầy đủ trước khi phát lại ACK/receipt còn hợp lệ. Phát ACK theo `event_id` và chỉ phát receipt khi inventory đủ. Đợi hết backoff của ACK đầu hàng. Retry giữ nguyên key và JSON, cập nhật `attempt_count`/`next_attempt_at_ms`. Sau phản hồi thành công, xóa hàng tương ứng trong giao dịch ngắn. Loại ACK chưa gửi của batch bị hạ, hoàn tất xử lý ACK đã gửi với cùng key trước khi gửi snapshot sửa mới trong cùng epoch, và giữ TX bị chặn trong lúc chờ.
 6. Giữ snapshot nguồn và batch còn đủ điều kiện chuyển tiếp cho đến khi job đóng hoặc người dùng chủ động bỏ dữ liệu. Dọn sau khi xử lý xong outbox và hết worker reference. Tất cả giao dịch DB giữ ngắn. Croc, mạng, hash, ghi và flush file diễn ra ngoài transaction SQLite.
 
-Agent gọi `NodeStore.mark_event_sent(job_id, request_key)` trước khi gửi sự kiện đầu hàng. Kho ghi `sent_boot_id` theo phiên gửi hiện tại và giữ `first_sent_at_ms` của lần gửi đầu tiên. Nếu kho trả `OUTBOX_HEAD_CHANGED`, agent đọc lại hàng đợi trước khi gửi. Cột `sent_boot_id` được thêm khi mở cơ sở dữ liệu Node phiên bản 1 và giữ nguyên dữ liệu request cũ.
+Agent gọi `NodeStore.mark_event_sent(job_id, request_key)` trước khi gửi sự kiện đầu hàng. Kho ghi `sent_boot_id` theo phiên gửi hiện tại và giữ `first_sent_at_ms` của lần gửi đầu tiên. Nếu kho trả `OUTBOX_HEAD_CHANGED`, agent đọc lại hàng đợi trước khi gửi. Cột `sent_boot_id` được thêm khi mở cơ sở dữ liệu Node phiên bản 1 và giữ nguyên dữ liệu request cũ. Bảng `pairs` được thêm khi mở cơ sở dữ liệu Node phiên bản 1 hoặc 2; phiên bản hiện hành là 3.

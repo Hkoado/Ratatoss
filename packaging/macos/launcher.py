@@ -17,6 +17,7 @@ import uvicorn
 
 from ratatoss.app import create_app
 from ratatoss.database import NODE_DATABASE_NAME, initialize_database
+from ratatoss.identity import load_or_create_identity
 from ratatoss.settings import LOOPBACK, NodeSettings
 
 
@@ -96,9 +97,10 @@ def node_port():
 
 def serve(fd):
     settings = NodeSettings.load()
+    identity = load_or_create_identity(settings.data_dir)
     initialize_database(settings.data_dir / NODE_DATABASE_NAME, "node")
     with socket.socket(fileno=fd) as listener:
-        app = create_app(listener.getsockname()[1])
+        app = create_app(listener.getsockname()[1], identity=identity)
         server = uvicorn.Server(uvicorn.Config(
             app, loop="asyncio", http="h11", ws="none", proxy_headers=False,
             log_config=None, access_log=False,
