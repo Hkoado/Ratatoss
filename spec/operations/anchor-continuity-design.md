@@ -64,7 +64,7 @@ remaining       = PEER_RETURN_TIMEOUT_S − offline_elapsed   (đề xuất 600 
 | Khi hết hạn | Hành vi |
 | --- | --- |
 | Thành viên vắng là đích | Offer của nó sang `CANCELED`, lý do `PEER_TIMEOUT`; đích khác chạy tiếp |
-| Một batch còn thiếu và tập ứng viên gửi theo §7 rỗng | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`. Khi còn ứng viên chưa reconcile và chưa hết hạn, giữ `WAITING_SOURCE` |
+| Một batch còn thiếu và tập ứng viên gửi theo §7 rỗng | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`. Khi tập ứng viên còn thành viên vắng trong hạn hoặc chưa reconcile, giữ `WAITING_SOURCE` theo §7 |
 | Mọi offer đã kết thúc | Job đóng, kết quả theo quy tắc hiện hành; batch đã xác minh giữ cho lần gửi lại |
 | Thiết bị quay lại sau khi job đóng | Lỗi job đã đóng, UI hiện "đã hết hạn", không cấp lease |
 
@@ -99,10 +99,21 @@ có_thể_gửi(m) = m là nguồn
              hoặc m.reconcile.allow_forward = true
 ứng_viên(b)   = { m | có_thể_gửi(m), chưa rời job, chưa hết hạn chờ riêng,
                       và (m chưa reconcile hoặc b ∈ m.reconcile.verified_batch_ids) }
-có ứng viên online giữ b          → cấp lease
-không, nhưng còn ứng viên chưa reconcile trong hạn → WAITING_SOURCE
-ứng_viên(b) rỗng                  → SOURCE_TIMEOUT
+sẵn_sàng(b)   = { m ∈ ứng_viên(b) | m online, m đã reconcile theo cặp hiện hành, b ∈ m.reconcile.verified_batch_ids }
+sẵn_sàng(b) khác rỗng                     → cấp lease
+ứng_viên(b) khác rỗng, sẵn_sàng(b) rỗng   → WAITING_SOURCE   (mọi ứng viên còn lại đang vắng trong hạn hoặc chưa reconcile)
+ứng_viên(b) rỗng                          → SOURCE_TIMEOUT
 ```
+
+Ứng viên đã reconcile rồi bị đánh dấu `OFFLINE` trong cùng epoch:
+
+| Dữ liệu reconcile | Khi đánh dấu `OFFLINE` |
+| --- | --- |
+| `verified_batch_ids`, `allow_forward` | Giữ làm giá trị cuối cùng để xét `ứng_viên(b)`; batch đã lưu bền không mất và chỉ chính đích rút được đồng ý chuyển tiếp |
+| `running_leases` | Hết hiệu lực; lease của nó xử lý như lease cũ ở §5 |
+| Trạng thái sẵn sàng nhận lease | Hết hiệu lực; chỉ có lại sau khi nó reconcile lại theo cặp hiện hành |
+
+Nó vẫn thuộc `ứng_viên(b)` tới hết hạn chờ riêng tính từ mốc `OFFLINE` theo §6. Quay lại trước hạn: reconcile lại; còn batch và `allow_forward=true` thì nhận lease cho phần thiếu, báo không còn batch hoặc `allow_forward=false` thì bị loại ngay. Hết hạn thì bị loại; tập ứng viên rỗng thì `SOURCE_TIMEOUT`. Bàn giao trong lúc nó vắng thì với anchor mới nó là thành viên chưa reconcile theo cặp hiện hành.
 
 Phân biệt thành viên chưa reconcile với thành viên đã reconcile đầy đủ theo cặp anchor hiện hành và báo không có batch hoặc `allow_forward=false`; hai loại sau bị loại ngay, không chờ hết hạn của chúng. Ảnh chụp từ anchor trước có thể giúp nhận diện nguồn nhưng không chứng minh batch vắng mặt, vì Node có thể đã lưu bền batch trước bàn giao mà ACK chưa tới. Thành viên chưa reconcile vẫn là ứng viên trong hạn chờ riêng theo §6. Chỉ dùng inventory đã xác nhận qua reconcile hoặc ACK hợp lệ và kiểm quyền chuyển tiếp trước khi cấp lease. Khi một ứng viên quay lại trong hạn, reconcile rồi giao phần còn thiếu nếu có batch hợp lệ.
 
