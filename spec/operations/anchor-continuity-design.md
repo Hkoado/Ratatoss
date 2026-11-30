@@ -49,25 +49,33 @@ Chỉ xét thành viên online, có danh sách thành viên của job (ADR 0004)
 - Lease cũ chạy tới hết `lease_remaining_ms`; không gia hạn, không mở phiên mới.
 - Giữ bất biến một lần giao còn hiệu lực cho mỗi `(job, đích, batch)` ([Lưu trữ và phục hồi](../../docs/storage-and-recovery.md#sqlite-và-thứ-tự-commit)). Anchor mới chỉ cấp lease thay thế khi:
   - cả đầu gửi và đầu nhận của lease cũ đã báo dừng qua reconcile (`fail`, hủy, hoặc không còn trong lease đang chạy), hoặc
-  - lease cũ hết hạn: hạn = lúc anchor mới nhận báo cáo + `lease_remaining_ms`, tính bằng đồng hồ đơn điệu của anchor mới. Không có báo cáo nào về lease cũ thì chờ `lease_ms` dài nhất của profile, tính từ lúc `ACTIVE`.
+  - lease cũ hết hạn: hạn = lúc anchor mới nhận báo cáo + `lease_remaining_ms`, tính bằng đồng hồ đơn điệu của anchor mới. Không có báo cáo nào về lease cũ thì chờ `PREPARE_LEASE_MS` cộng `lease_ms` dài nhất của profile, tính từ lúc `ACTIVE`, để phủ cả lần giao còn `OFFERED`.
+- Lần giao `OFFERED` của anchor cũ: đích chỉ gọi `ready` cho assignment mang cặp `(anchor_epoch, rank_key)` cao nhất đã thấy và bỏ assignment của anchor thấp hơn. Anchor thấy cặp cao hơn thì từ chối `ready` và mọi chuyển trạng thái lease, kể cả khi scheduler của nó bị stall nhưng API còn chạy. Đích đã reconcile với anchor mới mà không báo lần giao `RUNNING` cho batch đó thì batch được cấp lại ngay.
 - Ngoại lệ duy nhất là phân vùng mạng (§8), cần duyệt.
 - ACK muộn giữ quy tắc hiện hành ([giao thức](../../docs/control-protocol.md#thử-lại-và-lỗi-api)); batch chỉ vào inventory khi hash khớp.
 
 ## 6. Thời hạn chờ máy vắng
 
 ```text
-offline_since = mốc đánh dấu OFFLINE đã lưu, theo đồng hồ đơn điệu của máy lưu
-              thành viên thường: mốc anchor hiện hành đánh dấu OFFLINE
-              anchor cũ: lần advertise cuối + OFFLINE_AFTER_S, do ứng viên thắng lưu trong claim
-deadline      = offline_since + PEER_RETURN_TIMEOUT_S   (đề xuất 600 giây)
+offline_elapsed = thời gian đã vắng tính từ mốc đánh dấu OFFLINE
+                  thành viên thường: từ mốc anchor đánh dấu OFFLINE
+                  anchor cũ: từ lần advertise cuối + OFFLINE_AFTER_S
+remaining       = PEER_RETURN_TIMEOUT_S − offline_elapsed   (đề xuất 600 giây)
 ```
 
 | Khi hết hạn | Hành vi |
 | --- | --- |
 | Thành viên vắng là đích | Offer của nó sang `CANCELED`, lý do `PEER_TIMEOUT`; đích khác chạy tiếp |
-| Thành viên vắng giữ batch mà không máy online nào có | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`; không treo ở `WAITING_SOURCE` |
+| Batch còn thiếu, không máy online nào giữ, và mọi máy giữ batch đều đã quá hạn của riêng nó hoặc rời job | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`. Còn một máy giữ batch trong hạn thì tiếp tục chờ |
 | Mọi offer đã kết thúc | Job đóng, kết quả theo quy tắc hiện hành; batch đã xác minh giữ cho lần gửi lại |
 | Thiết bị quay lại sau khi job đóng | Lỗi job đã đóng, UI hiện "đã hết hạn", không cấp lease |
+
+Chuyển mốc qua bàn giao và khởi động lại:
+
+- Anchor phát `offline_elapsed_ms` của từng thành viên vắng trong mỗi advertise. Mọi thành viên giữ bản sao mới nhất kèm mốc nhận theo đồng hồ đơn điệu của mình.
+- Anchor mới: `offline_elapsed = giá trị trong advertise gần nhất + thời gian đã trôi từ lúc nhận`. Qua nhiều lần bàn giao, mỗi anchor tiếp tục phát giá trị đã cộng dồn.
+- Node lưu bản sao vào DB cùng giờ hệ thống lúc lưu. Sau khởi động lại, cộng thêm khoảng giờ hệ thống đã trôi; khoảng âm tính là 0.
+- Thiếu mọi bằng chứng: `offline_elapsed = OFFLINE_AFTER_S` tại lúc `ACTIVE`. Hạn có thể dài hơn chính sách, không bao giờ ngắn hơn; ghi lý do vào log và telemetry.
 
 Quay lại trước hạn thì xóa mốc offline và giao tiếp phần thiếu. Khi mọi máy cùng offline, không có anchor để tính hạn; job dừng, người dùng có thể hủy, hạn tính lại khi có anchor `ACTIVE`.
 
@@ -97,8 +105,8 @@ Theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#thiết-k�
 
 ## 10. Hợp đồng đề xuất
 
-- API: `POST /v1/anchor/advertise`, `POST /v1/anchor/claim`, `GET /v1/jobs/{job_id}/anchor`; thêm `anchor_epoch` vào assignment và reconcile; reconcile mang `running_leases` kèm `lease_remaining_ms`, consent và `relay_confirmations`; mã lỗi `STALE_EPOCH`, `NOT_ANCHOR`; lý do kết thúc offer `PEER_TIMEOUT`, `SOURCE_TIMEOUT`.
-- Controller DB: `jobs.anchor_epoch`, `jobs.designated_anchor_id`, `anchor_claims(job_id, epoch, device_id, boot_id, rank_key, claimed_at_ms, prev_anchor_offline_since_ms, evidence_sha256)`, mốc `offline_since_ms` theo thành viên của job.
+- API: `POST /v1/anchor/advertise` (mang `offline_elapsed_ms` của thành viên vắng), `POST /v1/anchor/claim`, `GET /v1/jobs/{job_id}/anchor`; thêm `anchor_epoch` vào assignment và reconcile; reconcile mang `running_leases` kèm `lease_remaining_ms`, consent và `relay_confirmations`; mã lỗi `STALE_EPOCH`, `NOT_ANCHOR`; lý do kết thúc offer `PEER_TIMEOUT`, `SOURCE_TIMEOUT`.
+- Controller DB: `jobs.anchor_epoch`, `jobs.designated_anchor_id`, `anchor_claims(job_id, epoch, device_id, boot_id, rank_key, claimed_at_ms, evidence_sha256)`, bản sao `offline_elapsed_ms` theo thành viên kèm giờ lưu, mốc `offline_since_ms` theo thành viên của job.
 - Node DB: `local_jobs.anchor_role`, `anchor_epoch_seen`, `anchor_claim_intent`.
 - Cấu hình: `RATATOSS_CLAIM_GRACE_S`, `RATATOSS_ANCHOR_COOLDOWN_S`, `RATATOSS_ANCHOR_STALL_S`, `RATATOSS_PEER_RETURN_TIMEOUT_S`.
 - Tăng phiên bản schema và có đường nâng cấp, theo cách đã làm với `relay_consents` ([DB README](../db/README.md#controller)).
