@@ -19,9 +19,9 @@ jobs:
           python-version: '3.14.2'
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          run-id: 46373368916
+          run-id: 46375285923
           github-token: ${{ github.token }}
-          name: Ratatoss-R1.3-b33697f-win-x64
+          name: Ratatoss-R1.3-c8db201-win-x64
           path: ${{ runner.temp }}/r13
       - name: Cài ứng viên đã kiểm SHA-256
         shell: pwsh
@@ -29,7 +29,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $candidate = Join-Path $env:RUNNER_TEMP r13
           $setup = (Get-ChildItem "$candidate/Ratatoss-Setup-*.exe").FullName
-          if ((Get-FileHash $setup).Hash -ne '3d39020d2ba1ab09d737396f62d738dd57e8ba07eee01ad925cb69262e3d0bc8') { throw 'Installer digest mismatch' }
+          if ((Get-FileHash $setup).Hash -ne 'a7e5d9035f39af6f2c7873dd45d9c8441553d2e68101fdd85abff0d9645e9314') { throw 'Installer digest mismatch' }
           $install = Join-Path $env:LOCALAPPDATA Programs/Ratatoss
           $process = Start-Process $setup -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$install`""
           if ($process.ExitCode -ne 0) { throw "Ratatoss Setup exit $($process.ExitCode)" }
