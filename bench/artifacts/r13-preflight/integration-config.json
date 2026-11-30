@@ -2,7 +2,7 @@
   "issue": 69,
   "parent_issue": 60,
   "recipient_issue": 9,
-  "status": "blocked",
+  "status": "pass",
   "prepared_at": "2026-11-28T23:08:00+07:00",
   "source_commit": "09c1056020a1b60774b1d8c7f8cddb85fa6af206",
   "sources": [
@@ -113,8 +113,8 @@
         }
       }
     },
-    "confirmation_status": "pending",
-    "confirmation_ref": null
+    "confirmation_status": "confirmed",
+    "confirmation_ref": "https://github.com/Hkoado/Ratatoss/issues/69#issuecomment-7273616997"
   },
   "croc": {
     "version": "11.6.5",
@@ -200,8 +200,8 @@
   },
   "network_and_relay": {
     "selected_profile": "windows-ipv4-loopback",
-    "confirmation_status": "pending",
-    "confirmation_ref": null,
+    "confirmation_status": "confirmed",
+    "confirmation_ref": "https://github.com/Hkoado/Ratatoss/issues/69#issuecomment-7273616997",
     "locked_relay_config": {
       "host": "127.0.0.1",
       "ports": [
@@ -212,7 +212,7 @@
       "authentication": "random per run (truyền qua môi trường/cờ cục bộ, lược khỏi mọi log và hiện vật)",
       "reference": "bench/artifacts/r14-preflight/windows-loopback/relay.json"
     },
-    "adapter_compatibility_note": "Tương thích trực tiếp với ratatoss/transport.py trên main (RelayProfile IPv4 và WINDOWS_X64_SHA256); không phụ thuộc PR #80 (Tailcat) hay máy D.",
+    "adapter_compatibility_note": "Ca R1.3 dùng Croc v11.6.5 Windows x64 đã ghim với relay loopback. Đích B và C xác nhận relay riêng trước khi controller cấp lượt.",
     "available_profiles_from_r14_preflight": {
       "windows-ipv4-loopback": {
         "topology": "A->relay->B; B->relay->C (127.0.0.1:19009-19010)",
@@ -245,8 +245,8 @@
       "path": "../r02/batch-profiles.json",
       "profile": "64"
     },
-    "confirmation_status": "pending",
-    "confirmation_ref": null,
+    "confirmation_status": "confirmed",
+    "confirmation_ref": "https://github.com/Hkoado/Ratatoss/issues/69#issuecomment-7273616997",
     "r02_reference_budget": {
       "selected_batch_mib": 64,
       "min_goodput_bps": 100000000,
@@ -261,8 +261,12 @@
       "margin_ms": 200
     }
   },
-  "missing_confirmations": [
-    "Chờ @Hkoado xác nhận trên #69 phương án controller/lịch FixedSchedule (routes A->B, A->C, B->C; lan_peers = [B, C]; fallbacks = {}), profile windows-ipv4-loopback, fixture a-128mib.bin/a-64mib.bin và giới hạn 1 RX / 1 TX.",
-    "Gắn link comment xác nhận của @Hkoado trên #69 vào confirmation_ref của ba khối controller, network_and_relay và rx_tx_limits_and_budget trước khi chuyển readiness sang pass."
-  ]
+  "missing_confirmations": [],
+  "observed_smoke": {
+    "report": "2026-11-30-r13-loopback.json",
+    "commit": "5c0d31ea13122b25ca5f0ec17c7e557a0ec7eabc",
+    "installed_node": "B",
+    "fixture_sha256": "cdf2287f633d6558a33bcdbbfd6428708c8f869b3fc4ffb3cca88366703a353c",
+    "croc_sha256": "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
+  }
 }

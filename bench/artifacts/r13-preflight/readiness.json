@@ -1,18 +1,18 @@
 {
   "checks": {
     "test-nodes": {
-      "status": "blocked",
+      "status": "pass",
       "evidence": {
-        "test-nodes.json": "ac3af378cea0da59c0cdeb43961bf40e3207d8520161a8ae5fd1d78bb45b848f"
-      },
-      "reason": "Đã soạn phương án đề xuất cho ca smoke R1.3 (máy A Windows 11 Pro 23H2 x64 chạy controller và 3 Node loopback tách biệt). Còn chờ @Hkoado xác nhận trực tiếp trên #69 về máy, quyền cài/chạy 4 tiến trình và khung giờ UTC+07:00 để gắn vào evidence_ref trước khi chuyển sang pass."
+        "test-nodes.json": "7a6e477dd71b8e5c0a5798641ff7dc892e564692fb19061c386c3565ba1f13be",
+        "2026-11-30-r13-loopback.json": "967ba1a31b63fb4bf6257077b372e82e707570c2ab8819412df65ecd2e643e5c"
+      }
     },
     "integration-config": {
-      "status": "blocked",
+      "status": "pass",
       "evidence": {
-        "integration-config.json": "6ec913e37ac4296dd0324f638ab56856a28b762267b937815cad4483f127a674"
-      },
-      "reason": "Đã bổ sung đặc tả ControllerConfig/FixedSchedule (routes A->B, A->C, B->C; lan_peers = [B, C]; fallbacks = {}; link loopback; thứ tự B ACCEPT allow_forward + reconcile trước C để kiểm chặng B->C), Croc v11.6.5 Windows x64, relay 127.0.0.1:19009-19010, fixture a-128mib.bin/a-64mib.bin, giới hạn 1 RX / 1 TX và ngân sách R0.2 64 MiB. Còn chờ @Hkoado xác nhận trên #69 và gắn confirmation_ref trước khi chuyển sang pass."
+        "integration-config.json": "1691cd5f0a68496404395ee0c01b3239d929cfa44f02522750a9c9913c9691f9",
+        "2026-11-30-r13-loopback.json": "967ba1a31b63fb4bf6257077b372e82e707570c2ab8819412df65ecd2e643e5c"
+      }
     }
   }
 }
