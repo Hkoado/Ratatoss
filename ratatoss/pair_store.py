@@ -112,6 +112,15 @@ def activate_pair(connection: sqlite3.Connection, own: DeviceIdentity, card: Pee
             existing = get_pair(connection, device_id)
             if existing is not None and existing.state == "ACTIVE":
                 raise PairStoreError("ALREADY_PAIRED", "This device already has an active pair")
+            # The UNIQUE constraints only cover one column each; a key pinned for another
+            # device in either role must not be pinned again in the other role.
+            keys = (card.listen_public_key, card.dial_public_key)
+            if connection.execute(
+                """SELECT 1 FROM pairs WHERE device_id <> ?
+                   AND (listen_public_key IN (?, ?) OR dial_public_key IN (?, ?)) LIMIT 1""",
+                (device_id, *keys, *keys),
+            ).fetchone():
+                raise PairStoreError("KEY_CONFLICT", "A peer key is already stored for another device")
             connection.execute(
                 f"""INSERT INTO pairs ({_COLUMNS}) VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, NULL)
                     ON CONFLICT (device_id) DO UPDATE SET

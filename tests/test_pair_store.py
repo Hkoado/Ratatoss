@@ -71,6 +71,23 @@ class PairStoreTests(unittest.TestCase):
         self.assertCode("KEY_CONFLICT", lambda: activate_pair(self.db, self.own, reused, 2))
         self.assertIsNone(get_pair(self.db, self.other.device_id))
 
+    def test_key_pinned_in_the_other_role_for_another_device_is_rejected(self):
+        activate_pair(self.db, self.own, card_for(self.peer), 1)
+        # C's dialing key equals B's listening key.
+        dial_reuses_listen = PeerCard("Máy C", self.other.listen_public, self.peer.listen_public, 7)
+        self.assertCode("KEY_CONFLICT", lambda: activate_pair(self.db, self.own, dial_reuses_listen, 2))
+        # D's listening key equals B's dialing key.
+        listen_reuses_dial = PeerCard("Máy D", self.peer.dial_public, self.other.dial_public, 7)
+        self.assertCode("KEY_CONFLICT", lambda: activate_pair(self.db, self.own, listen_reuses_dial, 2))
+        self.assertEqual([pair.device_id for pair in list_pairs(self.db)], [self.peer.device_id])
+        self.assertEqual(active_public_keys(self.db), {self.peer.listen_public, self.peer.dial_public})
+
+    def test_revoked_pair_still_reserves_its_keys(self):
+        activate_pair(self.db, self.own, card_for(self.peer), 1)
+        revoke_pair(self.db, self.peer.device_id, 2)
+        reused = PeerCard("Máy C", self.other.listen_public, self.peer.listen_public, 7)
+        self.assertCode("KEY_CONFLICT", lambda: activate_pair(self.db, self.own, reused, 3))
+
     def test_invalid_cards_are_rejected_before_writing(self):
         valid = card_for(self.peer)
         for card in (

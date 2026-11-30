@@ -75,7 +75,7 @@ Khi snapshot nguồn tạm thời không đọc được, kho loại các batch 
 | `local_attempts` | PK `assignment_id`, FK batch, boot ID, vai trò `TX`/`RX`, đường dẫn staging, vòng đời và các mốc tạo/đóng. Hàng batch `MISSING` có thể tồn tại trước khi tạo RX. |
 | `delivery` | PK và FK `job_id`. Đường dẫn đích dự kiến, trạng thái publish và mốc công bố bền vững. |
 | `outbox` | PK `event_id` tăng dần, `request_key` duy nhất. FK job, FK bộ `(assignment_id, job_id, batch_id)` cho ACK, boot ID trong payload reconcile, JSON request, `first_sent_at_ms`, boot gửi gần nhất `sent_boot_id` và dữ liệu retry. Có tối đa một receipt đang chờ mỗi job và một ACK đang chờ mỗi assignment. |
-| `pairs` | Kho cặp cục bộ theo [ADR 0004](../governance/adr/0004-device-identity-discovery.md). PK `device_id` của máy kia, suy ra từ khóa nghe. Tên hiển thị, khóa nghe và khóa quay số đã ghim (`nodekey:` + 64 hex, duy nhất), vùng DERP ghim của máy kia, trạng thái `ACTIVE`/`REVOKED` và các mốc ghép/hủy. Mỗi máy kia có một hàng nên có tối đa một cặp `ACTIVE`; cặp đã hủy được ghép lại trên cùng hàng. Node từ chối tự ghép. Token theo cặp thêm ở PR cấp token của #98. |
+| `pairs` | Kho cặp cục bộ theo [ADR 0004](../governance/adr/0004-device-identity-discovery.md). PK `device_id` của máy kia, suy ra từ khóa nghe. Tên hiển thị, khóa nghe và khóa quay số đã ghim (`nodekey:` + 64 hex; `UNIQUE` theo từng cột, còn kho cặp từ chối `KEY_CONFLICT` khi khóa đã ghim cho máy khác ở bất kỳ vai trò nào, kể cả cặp đã hủy), vùng DERP ghim của máy kia, trạng thái `ACTIVE`/`REVOKED` và các mốc ghép/hủy. Mỗi máy kia có một hàng nên có tối đa một cặp `ACTIVE`; cặp đã hủy được ghép lại trên cùng hàng. Node từ chối tự ghép. Token theo cặp thêm ở PR cấp token của #98. |
 
 ```mermaid
 erDiagram
