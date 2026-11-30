@@ -18,7 +18,9 @@ Runner R0.2 tại `417891d` chạy A/B/C trên một máy Windows qua relay IPv4
 | Tuần tự | 1776 | 1344 |
 | Đồng thời | 2104 | 1359 |
 
-Mỗi trung vị dùng ba lượt. Kết quả áp dụng cho transport loopback của cấu hình đã chạy. [Ma trận cũ](../r02/runs.csv) · [Lượt chạy mới](loopback-32mib/runs.csv) · [Các lần truyền mới](loopback-32mib/transfers.csv) · [Readiness phép thử](loopback-32mib/readiness.json)
+Mỗi trung vị dùng ba lượt. Hai ma trận chạy trên hai máy Windows khác nhau. Ma trận cũ dùng build `10.0.22631` và hồ sơ không ghi phiên bản Python. Lần này dùng build `10.0.26200` và Python `3.11.9`. Trên máy chạy lần này, `time.monotonic_ns()` dùng `GetTickCount64()` với độ phân giải khoảng 15,6 ms theo `time.get_clock_info("monotonic")`. Mốc trong ma trận cũ được ghi tới phần nghìn ms. Ở lượt mới, một tick tương đương khoảng 5% của khoảng truyền 313–328 ms, nên goodput theo từng lượt có độ phân giải hạn chế.
+
+Các trung vị là số liệu tham chiếu từ hai môi trường. Để đánh giá chênh lệch hiệu năng, cần đo lại trên cùng máy, cùng phiên bản Python và cùng đồng hồ độ phân giải cao. [Ma trận cũ](../r02/runs.csv) · [Lượt chạy mới](loopback-32mib/runs.csv) · [Các lần truyền mới](loopback-32mib/transfers.csv) · [Readiness phép thử](loopback-32mib/readiness.json)
 
 Validator CSV chấp nhận 9 lượt và 12 bản ghi truyền. Tại cùng commit, 26 test planner và summarizer R2.2 đạt khi chạy `python -m unittest discover -s tests -p 'test_*r22*.py'`.
 
