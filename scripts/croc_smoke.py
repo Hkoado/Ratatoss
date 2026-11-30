@@ -126,7 +126,7 @@ async def run_case(label, adapter, fixture, destination, cases, rooms, *, first=
     return case, batch
 
 
-def check_success(case, destination, first):
+def check_success(case, destination, first, *, tailcat=False):
     roles = case["roles"]
     for outcome in roles.values():
         require(outcome["status"] == "ok" and outcome["process"]["exit_code"] == 0, "LAB_CHILD_FAILED")
@@ -140,6 +140,13 @@ def check_success(case, destination, first):
     case["received_sha256"] = sha256_file(destination)
     case["received_bytes"] = destination.stat().st_size
     require(case["received_sha256"] == FIXTURE_SHA256, "LAB_HASH_MISMATCH")
+    if tailcat:
+        tx = roles["tx"]["process"]["tailcat_summary"]
+        rx = roles["rx"]["process"]["tailcat_summary"]
+        require(tx and rx and tx["streams"] > 0 and tx["streams"] == rx["streams"],
+                "LAB_TAILCAT_SUMMARY_MISSING")
+        require(tx["sent"] == rx["received"] and tx["sent"] >= FIXTURE_SIZE,
+                "LAB_TAILCAT_BYTES_MISMATCH")
     case["status"] = "pass"
 
 
@@ -193,14 +200,7 @@ async def simulate(executable, fixture, area, report, *, tailcat=False, start_fi
                 f"{first}-first", adapter, fixture, dest, cases, rooms, first=first,
                 timeout=TAILCAT_TIMEOUT_S if tailcat else TIMEOUT_S,
             )
-            check_success(case, dest, first)
-            if tailcat:
-                tx = case["roles"]["tx"]["process"]["tailcat_summary"]
-                rx = case["roles"]["rx"]["process"]["tailcat_summary"]
-                require(tx and rx and tx["streams"] > 0 and tx["streams"] == rx["streams"],
-                        "LAB_TAILCAT_SUMMARY_MISSING")
-                require(tx["sent"] == rx["received"] and tx["sent"] >= FIXTURE_SIZE,
-                        "LAB_TAILCAT_BYTES_MISMATCH")
+            check_success(case, dest, first, tailcat=tailcat)
         if tailcat:
             return
 
