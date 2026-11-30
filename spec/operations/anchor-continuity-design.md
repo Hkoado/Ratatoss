@@ -49,8 +49,8 @@ Chỉ xét thành viên online, có danh sách thành viên của job (ADR 0004)
 - Lease cũ chạy tới hết `lease_remaining_ms`; không gia hạn, không mở phiên mới.
 - Giữ bất biến một lần giao còn hiệu lực cho mỗi `(job, đích, batch)` ([Lưu trữ và phục hồi](../../docs/storage-and-recovery.md#sqlite-và-thứ-tự-commit)). Anchor mới chỉ cấp lease thay thế khi:
   - cả đầu gửi và đầu nhận của lần giao cũ đã reconcile theo cặp `(anchor_epoch, rank_key)` mới và không báo lần giao nào còn chạy cho batch đó. Thành viên thấy cặp cao hơn thì dừng mọi lần giao của anchor thấp hơn, xóa mã Croc chưa dùng và bỏ staging trước khi reconcile; hoặc
-  - lease cũ hết hạn: hạn = lúc anchor mới nhận báo cáo + `lease_remaining_ms`, tính bằng đồng hồ đơn điệu của anchor mới. Không có báo cáo nào về lease cũ thì chờ `PREPARE_LEASE_MS` cộng `lease_ms` dài nhất của profile, tính từ lúc `ACTIVE`, để phủ cả lần giao còn `OFFERED`.
-- Lần giao `OFFERED` của anchor cũ: đích chỉ gọi `ready` cho assignment mang cặp `(anchor_epoch, rank_key)` cao nhất đã thấy và bỏ assignment của anchor thấp hơn. Anchor thấy cặp cao hơn thì từ chối `ready` và mọi chuyển trạng thái lease, kể cả khi scheduler của nó bị stall nhưng API còn chạy. Báo cáo của riêng đích không đủ: `ready` có thể đã commit ở anchor cũ, đầu gửi đã nhận mã, còn response tới đích bị mất. Mọi nhánh cấp lại đều dùng cùng điều kiện ở trên.
+  - hết hạn bảo thủ. Thiếu reconcile theo cặp mới của một trong hai đầu, kể cả khi đầu kia đã báo: nếu có đầu báo lần giao cũ ở `RUNNING` kèm `lease_remaining_ms` thì chờ hết hạn đó, vì hạn chạy do anchor cũ đặt và không gia hạn; mọi trường hợp còn lại (không có báo cáo, chỉ có báo cáo rỗng hoặc `OFFERED`, như khi `ready` đã commit ở anchor cũ mà đích mất response) thì chờ `PREPARE_LEASE_MS` cộng `lease_ms` dài nhất của profile, tính từ lúc `ACTIVE`. Cận này đúng với mọi lần giao tạo trước `ACTIVE`: `ready` chỉ được nhận trước hạn chuẩn bị, rồi lần chạy kéo dài tối đa `lease_ms`. Hạn tính bằng đồng hồ đơn điệu của anchor mới, từ lúc nhận báo cáo hoặc lúc `ACTIVE`.
+- Lần giao `OFFERED` của anchor cũ: đích chỉ gọi `ready` cho assignment mang cặp `(anchor_epoch, rank_key)` cao nhất đã thấy và bỏ assignment của anchor thấp hơn. Anchor thấy cặp cao hơn thì từ chối `ready` và mọi chuyển trạng thái lease, kể cả khi scheduler của nó bị stall nhưng API còn chạy. Báo cáo của riêng một đầu không đủ để cấp lại ngay; mọi nhánh cấp lại dùng cùng điều kiện ở trên, giống ADR 0005 mục 5.
 - Ngoại lệ duy nhất là phân vùng mạng (§8), cần duyệt.
 - ACK muộn giữ quy tắc hiện hành ([giao thức](../../docs/control-protocol.md#thử-lại-và-lỗi-api)); batch chỉ vào inventory khi hash khớp.
 
@@ -133,7 +133,7 @@ Chưa sửa `openapi.json`, `controller.sql` hay `node.sql` trong PR này.
 ## 13. Cần chủ dự án quyết
 
 1. Giữ xác nhận relay theo `(offer, profile)` như ADR 0003. Đề xuất: giữ nguyên; anchor mới không mang xác nhận sang nếu đích không gửi lại.
-2. Anchor chỉ định có trong MVP không? Đề xuất: có, chỉ chọn từ danh sách đã ghép.
+2. Anchor chỉ định có trong MVP không? Đề xuất: có, chỉ chọn trong các đích của job; có hiệu lực khi đích đó đã chấp nhận và có trong danh sách thành viên đã phát, trước đó nguồn điều phối.
 3. Anchor cũ quay lại có lấy lại vai trò trong job đang chạy không? Đề xuất: không; job mới vẫn mặc định ở máy nguồn.
 4. Giá trị mặc định của `PEER_RETURN_TIMEOUT_S`. Đề xuất: 600 giây, hiệu chỉnh theo lab.
 5. Đưa bàn giao anchor vào R1.2 và đổi phạm vi R3.2, hay để giai đoạn sau?
