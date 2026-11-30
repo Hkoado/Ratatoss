@@ -259,8 +259,52 @@ class LauncherTests(unittest.TestCase):
                 stop.set()
                 worker.join()
 
+    def test_console_menu_moves_with_arrow_keys_and_numbers(self):
+        with (
+            patch("launcher.console_attached", return_value=True),
+            patch("launcher.get_node_port", return_value=45678),
+            patch("launcher.read_key", side_effect=["down", "up", "enter", "2", "x", "down", "enter"]),
+            patch("launcher.open_web", return_value=True) as browser,
+            patch("launcher.os.system"),
+            patch("builtins.print") as display,
+        ):
+            self.assertEqual(terminal_menu(NodeIPC()), 0)
+        browser.assert_called_once_with(45678, terminal=True)
+        screens = [call.args[0] for call in display.call_args_list if call.args]
+        self.assertIn(f"http://{LOOPBACK}:45678/", screens[0])
+        self.assertIn("\x1b[7m> 1. Mở giao diện web", screens[0])
+        self.assertIn("\x1b[7m> 2. Kiểm tra trạng thái", screens[1])
+        self.assertTrue(any("Đã mở giao diện web." in screen for screen in screens))
+        self.assertTrue(any("Đã cập nhật trạng thái." in screen for screen in screens))
+
+    def test_console_menu_closes_on_escape_without_stopping_the_node(self):
+        with (
+            patch("launcher.console_attached", return_value=True),
+            patch("launcher.get_node_port", return_value=45678),
+            patch("launcher.read_key", side_effect=["close"]),
+            patch("launcher.open_web") as browser,
+            patch("launcher.os.system"),
+            patch("builtins.print"),
+        ):
+            self.assertEqual(terminal_menu(NodeIPC()), 0)
+        browser.assert_not_called()
+
+    def test_terminal_opens_the_web_ui_when_it_starts(self):
+        with (
+            patch("launcher.sys.executable", "Ratatoss-Terminal.exe"),
+            patch("launcher.sys.argv", ["Ratatoss-Terminal.exe"]),
+            patch("launcher.NodeIPC"),
+            patch("launcher.get_node_port", return_value=45678),
+            patch("launcher.open_web", return_value=True) as browser,
+            patch("launcher.terminal_menu", return_value=0) as menu,
+        ):
+            self.assertEqual(main(), 0)
+        browser.assert_called_once_with(45678, terminal=True)
+        menu.assert_called_once()
+
     def test_menu_and_web_use_the_resolved_port(self):
         with (
+            patch("launcher.console_attached", return_value=False),
             patch("launcher.get_node_port", return_value=45678),
             patch("builtins.input", side_effect=["2", "1", "3"]),
             patch("launcher.open_web", return_value=True) as browser,

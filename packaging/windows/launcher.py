@@ -176,7 +176,80 @@ def open_web(port, *, terminal):
                 return False
 
 
+MENU_ITEMS = ("Mở giao diện web", "Kiểm tra trạng thái", "Đóng menu (Node vẫn chạy)")
+MENU_RULE = "=" * 46
+
+
+def console_attached():
+    """True in a real console window; piped input keeps the numbered menu."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def read_key():
+    """Read one key press: "up", "down", "enter", "close" or the typed character."""
+    import msvcrt
+
+    key = msvcrt.getwch()
+    if key in ("\x00", "\xe0"):
+        return {"H": "up", "P": "down"}.get(msvcrt.getwch())
+    return {"\r": "enter", "\x1b": "close", "\x03": "close"}.get(key, key)
+
+
+def node_status(ipc):
+    """Return (port, status line); port is None when the Node is unavailable."""
+    try:
+        port = get_node_port(ipc)
+    except (OSError, pywintypes.error) as exc:
+        return None, startup_error(exc)
+    return port, f"Node đang chạy · http://{LOOPBACK}:{port}/"
+
+
+def render_menu(status, selected, notice):
+    lines = ["\x1b[2J\x1b[H" + MENU_RULE, "  Ratatoss Terminal", f"  {status}",
+             "  Starter · Chưa kết nối điều phối", MENU_RULE, ""]
+    for index, label in enumerate(MENU_ITEMS):
+        if index == selected:
+            lines.append(f" \x1b[7m> {index + 1}. {label}\x1b[0m")
+        else:
+            lines.append(f"   {index + 1}. {label}")
+    lines += ["", "  ↑↓ chọn · Enter xác nhận · 1-3 chọn nhanh · Esc đóng"]
+    if notice:
+        lines += ["", f"  {notice}"]
+    print("\n".join(lines), flush=True)
+
+
+def interactive_menu(ipc, status):
+    """Arrow-key menu under a status header, in the style of a console dashboard."""
+    os.system("")  # Turn on ANSI escape handling in the classic Windows console.
+    selected, notice = 0, ""
+    while True:
+        render_menu(status, selected, notice)
+        key = read_key()
+        if key in ("up", "down"):
+            selected = (selected + (1 if key == "down" else -1)) % len(MENU_ITEMS)
+            continue
+        if key in ("1", "2", "3"):
+            selected = int(key) - 1
+        elif key == "close":
+            return 0
+        elif key != "enter":
+            continue
+        if selected == 2:
+            print("\x1b[2J\x1b[H", end="", flush=True)
+            return 0
+        port, status = node_status(ipc)
+        if port is None:
+            notice = ""
+        elif selected == 0:
+            opened = open_web(port, terminal=True)
+            notice = "Đã mở giao diện web." if opened else f"Hãy mở thủ công: http://{LOOPBACK}:{port}/"
+        else:
+            notice = "Đã cập nhật trạng thái."
+
+
 def terminal_menu(ipc):
+    if console_attached():
+        return interactive_menu(ipc, node_status(ipc)[1])
     while True:
         print("\n1. Mở giao diện web\n2. Kiểm tra trạng thái\n3. Đóng menu", flush=True)
         try:
@@ -215,9 +288,11 @@ def main():
         if not sys.stdout.isatty():
             sys.stdout.reconfigure(encoding="utf-8")
         try:
-            get_node_port(ipc)
+            port = get_node_port(ipc)
         except (OSError, pywintypes.error) as exc:
             print(startup_error(exc), flush=True)
+        else:
+            open_web(port, terminal=True)  # Start straight into the web UI.
         return terminal_menu(ipc)
 
     timeout = SETUP_START_TIMEOUT if sys.argv[1:] == ["--from-setup"] else START_TIMEOUT

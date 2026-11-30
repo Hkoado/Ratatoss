@@ -8,7 +8,7 @@ Nguồn triển khai gồm [Brief §6.1](../../docs/source/Ratatoss_Project_Brie
 
 1. Chạy `Ratatoss-Setup-<version>-win-x64.exe` trong tài khoản Windows đang dùng. Bộ cài mặc định ghi vào `%LOCALAPPDATA%\Programs\Ratatoss`.
 2. Chọn **Mở Ratatoss** khi cài xong hoặc mở **Ratatoss** từ Start Menu. Trình duyệt hiển thị giao diện trên địa chỉ `127.0.0.1`.
-3. Mở **Ratatoss Terminal**, dùng phím **1** để mở web, **2** để xem địa chỉ và trạng thái, **3** để đóng menu. Node tiếp tục chạy khi đóng tab hoặc menu.
+3. Mở **Ratatoss Terminal**. Terminal bật Node nếu cần và tự mở web. Chọn mục bằng phím mũi tên và Enter, hoặc phím số: **1** mở web, **2** xem địa chỉ và trạng thái, **3** hoặc Esc đóng menu. Node tiếp tục chạy khi đóng tab hoặc menu.
 
 Gỡ bộ cài qua **Settings → Apps → Installed apps**. Dữ liệu mặc định trong `%LOCALAPPDATA%\Ratatoss` được giữ lại.
 
