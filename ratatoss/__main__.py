@@ -31,7 +31,7 @@ def node_config_path(settings: NodeSettings, override: Path | None = None) -> Pa
 
 
 def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, *,
-                 bundled_croc: Path | None = None):
+                 bundled_croc: Path | None = None, bundled_direct_croc: Path | None = None):
     from .app import create_app
     from .database import NODE_DATABASE_NAME, initialize_database
 
@@ -45,7 +45,8 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
     from .node_config import NodeConfig
     from .store import NodeStore
 
-    node_config = NodeConfig.load(config, bundled_croc=bundled_croc)
+    node_config = NodeConfig.load(config, bundled_croc=bundled_croc,
+                                  bundled_direct_croc=bundled_direct_croc)
     store = NodeStore(settings.data_dir)
     agent = NodeAgent(
         store, ControllerClient(node_config.controller_url, ca_file=node_config.ca_file),

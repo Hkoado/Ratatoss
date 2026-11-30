@@ -70,7 +70,8 @@ class NodeConfig:
     direct_only_executable: Path | None = None
 
     @classmethod
-    def load(cls, path: Path, *, bundled_croc: Path | None = None) -> "NodeConfig":
+    def load(cls, path: Path, *, bundled_croc: Path | None = None,
+             bundled_direct_croc: Path | None = None) -> "NodeConfig":
         path = Path(path).resolve()
         with path.open("rb") as stream:
             raw = tomllib.load(stream)
@@ -143,6 +144,10 @@ class NodeConfig:
             )
         has_direct = any(link.direct_only for link in links.values())
         has_relay = any(not link.direct_only for link in links.values())
+        # The installer ships the direct-only Croc (#89) beside upstream Croc,
+        # so direct_only links work without naming it in the config (#9).
+        if has_direct and direct_executable is None and bundled_direct_croc is not None:
+            direct_executable = local_absolute_path(bundled_direct_croc, "bundled direct-only Croc executable")
         if executable is None and (has_relay or (has_direct and direct_executable is None)):
             if bundled_croc is None:
                 raise ValueError("Configured links require croc.executable")

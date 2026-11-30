@@ -19,7 +19,9 @@ WINDOWS = Path(__file__).resolve().parent
 ROOT = WINDOWS.parent.parent
 sys.path.insert(0, str(ROOT))
 
-from ratatoss.transport import CROC_VERSION, WINDOWS_X64_SHA256
+from ratatoss.transport import (
+    CROC_VERSION, DIRECT_ONLY_VERSION, DIRECT_ONLY_WINDOWS_X64_SHA256, WINDOWS_X64_SHA256,
+)
 
 PYTHON_VERSION = "3.14.2"
 INNO_VERSION = "6.7.4"
@@ -96,10 +98,28 @@ def bundle_croc(archive, distribution, licenses):
             "executable_sha256": digest, "executable": executable.name}
 
 
-def build(iscc, croc_archive):
+def bundle_direct_croc(executable, distribution):
+    """Copy the direct-only Croc built by packaging/croc-direct (#89) beside upstream Croc."""
+    digest = sha256(executable)
+    if digest != DIRECT_ONLY_WINDOWS_X64_SHA256:
+        raise ValueError("Direct-only Croc SHA-256 differs from the adapter's pin.")
+    target = distribution / "croc-direct.exe"
+    shutil.copyfile(executable, target)
+    if sha256(target) != digest:
+        raise ValueError("Direct-only Croc changed while it was copied.")
+    observed = subprocess.check_output([target, "--version"], cwd=distribution, text=True, timeout=10).strip()
+    if observed != f"croc version {DIRECT_ONLY_VERSION}":
+        raise ValueError("Direct-only Croc reported an unexpected version.")
+    return {"version": DIRECT_ONLY_VERSION, "version_output": observed, "executable_sha256": digest,
+            "executable": target.name, "recipe": "packaging/croc-direct"}
+
+
+def build(iscc, croc_archive, croc_direct):
     versions = check_tools()
     if sha256(croc_archive) != CROC_ARCHIVE_SHA256:
         raise ValueError("Croc archive SHA-256 differs from the pinned upstream digest.")
+    if sha256(croc_direct) != DIRECT_ONLY_WINDOWS_X64_SHA256:
+        raise ValueError("Direct-only Croc SHA-256 differs from the adapter's pin.")
     project = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
     version = project["version"]
     work = ROOT / "build" / "windows"
@@ -114,6 +134,7 @@ def build(iscc, croc_archive):
     licenses.mkdir()
     copy_python_notices(licenses, versions, iscc)
     croc = bundle_croc(croc_archive, distribution, licenses)
+    croc_direct = bundle_direct_croc(croc_direct, distribution)
 
     with tempfile.TemporaryDirectory(dir=work) as stage:
         subprocess.run(
@@ -131,6 +152,7 @@ def build(iscc, croc_archive):
             "inno_setup": INNO_VERSION,
             "python_packages": versions,
             "croc": croc,
+            "croc_direct_only": croc_direct,
             "installer": {
                 "file": installer.name,
                 "sha256": sha256(installer),
@@ -152,8 +174,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--iscc", type=Path, required=True, help="Path to the pinned Inno Setup compiler")
     parser.add_argument("--croc-archive", type=Path, required=True, help="Pinned upstream Windows x64 Croc zip")
+    parser.add_argument("--croc-direct", type=Path, required=True,
+                        help="windows-amd64/croc.exe from the pinned packaging/croc-direct build")
     args = parser.parse_args()
-    build(args.iscc.resolve(strict=True), args.croc_archive.resolve(strict=True))
+    build(args.iscc.resolve(strict=True), args.croc_archive.resolve(strict=True),
+          args.croc_direct.resolve(strict=True))
 
 
 if __name__ == "__main__":

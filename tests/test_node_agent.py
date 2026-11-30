@@ -1112,6 +1112,28 @@ class HelperTests(unittest.TestCase):
                 calls = [(call.args[0], call.args[2].direct_only) for call in build.call_args_list]
                 self.assertEqual(calls, [(patched, True), (regular, False)])
 
+            # The installer ships croc-direct.exe beside croc.exe (#9), so the
+            # same mixed config needs no path when both bundled files are known.
+            path.write_text(header + links, encoding="utf-8")
+            bundled = NodeConfig.load(path, bundled_croc=regular, bundled_direct_croc=patched)
+            self.assertEqual((bundled.croc_executable, bundled.direct_only_executable), (regular, patched))
+            with patch("ratatoss.transport.CrocAdapter") as build:
+                adapter = bundled.croc_adapters(root / "work")
+                adapter("direct")
+                adapter("relay")
+                calls = [(call.args[0], call.args[2].direct_only) for call in build.call_args_list]
+                self.assertEqual(calls, [(patched, True), (regular, False)])
+            # A path named in the config still wins over the bundled file.
+            own = root / "own" / "croc-direct.exe"
+            path.write_text(header + f"direct_only_executable = '{own}'\n" + links, encoding="utf-8")
+            self.assertEqual(NodeConfig.load(path, bundled_croc=regular,
+                                             bundled_direct_croc=patched).direct_only_executable, own)
+            # A Node with only direct links runs without upstream Croc.
+            path.write_text(header + f"[links.direct]\n{budget}direct_only = true\n", encoding="utf-8")
+            direct_only = NodeConfig.load(path, bundled_croc=regular, bundled_direct_croc=patched)
+            self.assertEqual((direct_only.croc_executable, direct_only.direct_only_executable), (None, patched))
+            self.assertEqual(direct_only.relay_links(), frozenset())
+
     def test_node_config_rejects_insecure_controllers_and_resolves_relative_files(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve()
