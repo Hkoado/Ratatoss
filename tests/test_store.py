@@ -599,10 +599,12 @@ class NodeStoreTests(unittest.TestCase):
             store.mark_event_sent(self.job_id, ack["request_key"])
         with closing(sqlite3.connect(self.data / NODE_DATABASE_NAME)) as db, db:
             db.execute("ALTER TABLE outbox DROP COLUMN sent_boot_id")
+            db.execute("DROP TABLE pairs")
             db.execute("PRAGMA user_version = 1")
 
         with NodeStore(self.data) as store:
-            self.assertEqual(self.rows("PRAGMA user_version"), [(2,)])
+            self.assertEqual(self.rows("PRAGMA user_version"), [(3,)])
+            self.assertEqual(self.rows("SELECT name FROM sqlite_schema WHERE name = 'pairs'"), [("pairs",)])
             snapshot, retained = store.pending_events(self.job_id)
             self.assertEqual(snapshot["event_kind"], "RECONCILE")
             self.assertEqual(retained["request_key"], ack["request_key"])

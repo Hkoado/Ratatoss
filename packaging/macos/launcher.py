@@ -17,6 +17,7 @@ import uvicorn
 
 from ratatoss.app import create_app
 from ratatoss.database import NODE_DATABASE_NAME, initialize_database
+from ratatoss.identity import EXIT_IDENTITY, IDENTITY_ERROR_MESSAGE, IdentityError, load_or_create_identity
 from ratatoss.settings import LOOPBACK, NodeSettings
 
 
@@ -47,7 +48,9 @@ def healthy(port):
 def wait_ready(port, process=None):
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
-        if process is not None and process.poll() is not None:
+        if process is not None and (code := process.poll()) is not None:
+            if code == EXIT_IDENTITY:
+                raise RuntimeError(IDENTITY_ERROR_MESSAGE)
             raise RuntimeError("Node dừng khi khởi động. Hãy kiểm tra thư mục dữ liệu và SQLite.")
         if healthy(port):
             return port
@@ -96,9 +99,13 @@ def node_port():
 
 def serve(fd):
     settings = NodeSettings.load()
+    try:
+        identity = load_or_create_identity(settings.data_dir)
+    except IdentityError:
+        return EXIT_IDENTITY
     initialize_database(settings.data_dir / NODE_DATABASE_NAME, "node")
     with socket.socket(fileno=fd) as listener:
-        app = create_app(listener.getsockname()[1])
+        app = create_app(listener.getsockname()[1], identity=identity)
         server = uvicorn.Server(uvicorn.Config(
             app, loop="asyncio", http="h11", ws="none", proxy_headers=False,
             log_config=None, access_log=False,

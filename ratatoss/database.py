@@ -11,7 +11,7 @@ from .settings import local_absolute_path
 
 Role = Literal["node", "controller"]
 NODE_DATABASE_NAME = "node.sqlite3"
-SCHEMA_VERSIONS = {"node": 2, "controller": 2}
+SCHEMA_VERSIONS = {"node": 3, "controller": 2}
 BUSY_TIMEOUT_MS = 5000
 # Controller schema 2 adds the table below. Keep it identical to spec/db/controller.sql.
 RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
@@ -19,6 +19,21 @@ RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
     relay_profile TEXT NOT NULL CHECK (length(relay_profile) > 0),
     confirmed_at_ms INTEGER NOT NULL,
     PRIMARY KEY (offer_id, relay_profile)
+) STRICT"""
+# Node schema 3 adds the local pair store (ADR 0004). Keep it identical to spec/db/node.sql.
+NODE_PAIRS_DDL = """CREATE TABLE pairs (
+    device_id TEXT PRIMARY KEY CHECK (length(device_id) = 36),
+    display_name TEXT NOT NULL CHECK (length(display_name) BETWEEN 1 AND 64),
+    listen_public_key TEXT NOT NULL UNIQUE
+        CHECK (length(listen_public_key) = 72 AND substr(listen_public_key, 1, 8) = 'nodekey:'),
+    dial_public_key TEXT NOT NULL UNIQUE
+        CHECK (length(dial_public_key) = 72 AND substr(dial_public_key, 1, 8) = 'nodekey:'),
+    derp_home_region INTEGER NOT NULL CHECK (derp_home_region > 0),
+    state TEXT NOT NULL CHECK (state IN ('ACTIVE','REVOKED')),
+    paired_at_ms INTEGER NOT NULL,
+    revoked_at_ms INTEGER CHECK (revoked_at_ms >= paired_at_ms),
+    CHECK (listen_public_key <> dial_public_key),
+    CHECK ((state = 'REVOKED') = (revoked_at_ms IS NOT NULL))
 ) STRICT"""
 APPLICATION_IDS = {
     "node": 0x5241544E,        # RATN
@@ -117,11 +132,14 @@ def open_database(path: Path, role: Role) -> sqlite3.Connection:
                 connection.execute(f"PRAGMA application_id = {application_id}")
             elif role == "controller" and version == 1:
                 connection.execute(RELAY_CONSENTS_DDL)
-            elif role == "node" and version == 1:
-                connection.execute(
-                    """ALTER TABLE outbox ADD COLUMN sent_boot_id TEXT
-                       CHECK (sent_boot_id IS NULL OR first_sent_at_ms IS NOT NULL)"""
-                )
+            elif role == "node" and version < target_version:
+                if version < 2:
+                    connection.execute(
+                        """ALTER TABLE outbox ADD COLUMN sent_boot_id TEXT
+                           CHECK (sent_boot_id IS NULL OR first_sent_at_ms IS NOT NULL)"""
+                    )
+                if version < 3:
+                    connection.execute(NODE_PAIRS_DDL)
             if version < target_version:
                 connection.execute(f"PRAGMA user_version = {target_version}")
     except BaseException:

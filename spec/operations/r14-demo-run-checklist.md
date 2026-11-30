@@ -15,7 +15,7 @@ Checklist chuẩn bị cho [#74](https://github.com/Hkoado/Ratatoss/issues/74). 
 | Fixture nhiều batch và fixture lượt B→A | | Ghi byte, SHA-256 toàn tệp nguồn, cỡ batch đã chọn ở cổng 0 và manifest của từng job. |
 | Giới hạn RX/TX, ngân sách đường chung và cấu hình PLARS | | Ghi cấu hình có hiệu lực, thời hạn lease, điều kiện kích hoạt lỗi và cách quan sát payload tại B. |
 
-Nguồn đầu vào và hồ sơ chuẩn bị nằm ở [hồ sơ #60](../../bench/artifacts/r14-preflight/README.md) và [cấu hình Issue readiness](../../.github/issue-readiness.json). Kiểm quyền thử cắt mạng riêng C và gây lỗi trên bản sao fixture trước khi bắt đầu. Ghi mốc tương quan theo job, đích, batch và lần giao bằng định danh đã lược thông tin người dùng. Mỗi phép tính thời lượng dùng các mốc từ cùng đồng hồ monotonic.
+Nguồn đầu vào và hồ sơ chuẩn bị nằm ở [hồ sơ #60](../../bench/artifacts/r14-preflight/README.md) và [cấu hình Issue readiness](../../.github/issue-readiness.json). Hai phép kiểm preflight của ca này là `same-installer-abcd` và `measured-lan-bc`; trạng thái thật nằm trong [readiness preflight](../../bench/artifacts/r14-preflight/readiness.json). Kiểm quyền thử cắt mạng riêng C và gây lỗi trên bản sao fixture trước khi bắt đầu. Ghi mốc tương quan theo job, đích, batch và lần giao bằng định danh đã lược thông tin người dùng. Mỗi phép tính thời lượng dùng các mốc từ cùng đồng hồ monotonic.
 
 ## Ca nghiệm thu chính
 

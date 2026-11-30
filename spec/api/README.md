@@ -103,6 +103,7 @@ DB chỉ giữ SHA-256 của mã ghi danh, token và mã ghép. Mã đối chi�
 | --- | --- |
 | `GET /`, `/style.css`, `/app.js`, `/transfer-ui.css`, `/transfer-ui.js` | Trang và tài nguyên cùng origin. CSP gồm `script-src 'self'` và `connect-src 'self'`, không có script inline. |
 | `GET /api/health` | Trạng thái tiến trình và chế độ chạy. |
+| `GET /api/identity` | `{"device_id","identity_code"}` của danh tính cục bộ theo [ADR 0004 mục 1](../governance/adr/0004-device-identity-discovery.md#quyết-định), có cả ở chế độ starter. Mã nhận diện dạng `RTS-XXXX-XXXX-XXXX` chỉ để nhận ra thiết bị, không cấp quyền. Không trả khóa riêng. |
 | `GET /api/session` | Cấp cookie phiên `HttpOnly; SameSite=Strict` và `csrf_token` gắn với phiên đó. |
 | `GET /api/state` | Ảnh chụp cho UI: thiết bị, slot RX/TX, cặp, `OfferView` và `ProgressView` theo [hướng dẫn tích hợp UI](../ui-integration.md#view-model-cho-9). Không chứa token thiết bị hay mã Croc. Mã ghép chỉ hiện cho máy mở phiên khi phiên còn `OPEN`. |
 | `POST /api/enroll` | `{"enrollment_code","display_name"}`. Node ghi token vào `controller-credentials.json` quyền `0600` trong thư mục dữ liệu. |

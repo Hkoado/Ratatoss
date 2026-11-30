@@ -9,6 +9,7 @@
   let csrf = null;
   let peersKey = "";
   let lastState = null;
+  let identity = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -37,6 +38,20 @@
     if (moveFocus) {
       $(current.hash.slice(1)).querySelector("h1").focus({ preventScroll: true });
       window.scrollTo(0, 0);
+    }
+  }
+
+  async function loadIdentity() {
+    try {
+      const response = await fetch("/api/identity", { credentials: "same-origin" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      identity = await response.json();
+      const code = $("ma-nhan-dien");
+      code.textContent = `Mã ${identity.identity_code}`;
+      code.hidden = false;
+      if (lastState) renderDevice(lastState.device);
+    } catch {
+      setTimeout(loadIdentity, 2000);
     }
   }
 
@@ -83,6 +98,7 @@
       list.append(element("dt", null, label), element("dd", null, value));
     };
     add("Tên", device.display_name || "Chưa đặt");
+    add("Mã nhận diện", identity ? identity.identity_code : "Đang tải");
     add("Điều phối", device.controller === "online" ? "Đã kết nối" : "Mất kết nối điều phối");
     add("Slot nhận", `${device.rx_active}/${device.rx_slots} đang dùng`);
     add("Slot gửi", `${device.tx_active}/${device.tx_slots} đang dùng`);
@@ -453,6 +469,7 @@
     window.addEventListener("hashchange", () => showView(true));
     bind();
     session().catch(() => {});
+    loadIdentity();
     refresh();
   });
 })();

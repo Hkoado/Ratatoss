@@ -38,6 +38,7 @@ class NodeIPC:
         # Global scopes the mutex to the account across Windows logon sessions.
         self.mutex_name = rf"Global\Ratatoss.Node.{self.sid_string}"
         self.pipe_name = rf"\\.\pipe\Ratatoss.Node.v1.{self.sid_string}"
+        self.stop_name = rf"Global\Ratatoss.Node.Stop.{self.sid_string}"
 
     def security(self, *, inherit_acl=False):
         attributes = pywintypes.SECURITY_ATTRIBUTES()
@@ -60,6 +61,46 @@ class NodeIPC:
                     win32event.ReleaseMutex(mutex)
         finally:
             mutex.Close()
+
+    def check_owner(self, handle, what):
+        security = win32security.GetSecurityInfo(
+            handle, win32security.SE_KERNEL_OBJECT, win32security.OWNER_SECURITY_INFORMATION
+        )
+        if security.GetSecurityDescriptorOwner() != self.sid:
+            raise PermissionError(f"Unexpected Node {what} owner")
+
+    @contextmanager
+    def create_stop_event(self):
+        """Event the running Node waits on; only this account can open or signal it."""
+        event = win32event.CreateEvent(self.security(), True, False, self.stop_name)
+        try:
+            # Refuse an object squatted under our name by another account.
+            self.check_owner(event, "stop event")
+            win32event.ResetEvent(event)
+            yield event
+        finally:
+            event.Close()
+
+    def request_stop(self):
+        """Ask this account's Node to shut down. Return False when no Node is listening."""
+        try:
+            event = win32event.OpenEvent(win32event.EVENT_MODIFY_STATE | win32con.READ_CONTROL, False,
+                                         self.stop_name)
+        except pywintypes.error as exc:
+            if exc.winerror == winerror.ERROR_FILE_NOT_FOUND:
+                return False
+            raise
+        try:
+            self.check_owner(event, "stop event")
+            win32event.SetEvent(event)
+            return True
+        finally:
+            event.Close()
+
+    def node_stopped(self):
+        """True once no Node holds the account mutex."""
+        with self.claim_node() as claimed:
+            return claimed
 
     def create_data_dir(self, path, database_name):
         path.parent.mkdir(parents=True, exist_ok=True)
