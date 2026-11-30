@@ -12,7 +12,7 @@ from ..plars_selection import (
 from .config import ControllerConfig
 from .leases import maintain_dispatchable_leases
 from .plars_eta import Hold, target_etas
-from .plars_policy import MAX_FORECAST_WORK, Mode, prefer_direct_paths, projected_makespan
+from .plars_policy import MAX_FORECAST_WORK, Mode, paths_for_mode, projected_makespan
 from .registry import Registry, online
 from .schedule import PREPARE_LEASE_MS, _RouteChooser, relay_confirmed, reserve_assignment
 
@@ -93,7 +93,10 @@ class PlarsScheduler:
             )
             if job["state"] == "OPEN":
                 modes[job_id] = mode, adopted
-            snapshot, overrides = prefer_direct_paths(snapshot, mode, self.config.schedule.relay_links)
+            relay_links = self.config.schedule.relay_links
+            snapshot, overrides = paths_for_mode(
+                snapshot, mode, relay_links, allow_relay_fallback=self.policy.mode == "auto",
+            )
             devices, unknown_eta = target_etas(snapshot, holds, deadlines)
             snapshot = replace(snapshot, devices=devices)
             result = select_assignments(snapshot)
@@ -131,11 +134,15 @@ class PlarsScheduler:
                 "min_gain_permille": self.policy.cooldown.min_gain_permille,
             }
             record["mode_decision"] = mode_decision
-            mode_decision["direct_path_overrides"] = [
-                {"source_id": item.source_id, "target_id": item.target_id, "link": item.link,
-                 "batch_id": item.batch_id}
-                for item in result.selections if (item.source_id, item.target_id, item.link) in overrides
-            ]
+            mode_decision["direct_path_overrides"] = []
+            mode_decision["relay_path_fallbacks"] = []
+            for item in result.selections:
+                if (item.source_id, item.target_id, item.link) in overrides:
+                    field = "relay_path_fallbacks" if item.link in relay_links else "direct_path_overrides"
+                    mode_decision[field].append({
+                        "source_id": item.source_id, "target_id": item.target_id, "link": item.link,
+                        "batch_id": item.batch_id,
+                    })
             record["inputs"]["route_samples"] = samples
             record["inputs"]["sample_digest"] = self.policy.sample_digest
             record["inputs"]["bottlenecks_bps"] = dict(capacity)

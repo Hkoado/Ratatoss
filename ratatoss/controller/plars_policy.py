@@ -24,9 +24,9 @@ class Mode:
                        seed_first=self.gateway is not None)
 
 
-def prefer_direct_paths(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str]
-                        ) -> tuple[Snapshot, set[tuple[str, str, str]]]:
-    """Apply the mode after checking direct coverage across every authorized path."""
+def paths_for_mode(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str], *,
+                   allow_relay_fallback: bool) -> tuple[Snapshot, set[tuple[str, str, str]]]:
+    """Keep authorized direct paths and let Auto use a confirmed last-resort relay."""
     allowed = mode.snapshot(snapshot)
     covered, dispatchable = defaultdict(set), defaultdict(set)
     devices = {device.device_id: device for device in snapshot.devices}
@@ -48,19 +48,31 @@ def prefer_direct_paths(snapshot: Snapshot, mode: Mode, relay_links: frozenset[s
                     if route_fits(route, sizes[batch], rate)
                 )
 
+    mode_relays = defaultdict(set)
+    if allow_relay_fallback:
+        for route in allowed.routes:
+            if route.link in relay_links:
+                mode_relays[route.target_id].update(
+                    route.eligible_batches & devices[route.source_id].verified_batches,
+                )
+
     allowed_keys = {(route.source_id, route.target_id, route.link) for route in allowed.routes}
     routes, overrides = [], set()
     for route in snapshot.routes:
         key = route.source_id, route.target_id, route.link
         batches = route.eligible_batches
+        if route.link in relay_links:
+            batches = batches - covered[route.target_id]
         if key not in allowed_keys:
+            batches = batches & devices[route.source_id].verified_batches
             if route.link in relay_links:
-                continue
-            batches = (batches & devices[route.source_id].verified_batches) - dispatchable[route.target_id]
+                if not allow_relay_fallback:
+                    continue
+                batches = batches - mode_relays[route.target_id]
+            else:
+                batches = batches - dispatchable[route.target_id]
             if batches:
                 overrides.add(key)
-        elif route.link in relay_links:
-            batches = batches - covered[route.target_id]
         if batches:
             routes.append(replace(route, eligible_batches=batches))
     return replace(allowed, routes=tuple(routes)), overrides
@@ -107,7 +119,7 @@ def projected_makespan(snapshot: Snapshot, mode: Mode, relay_links: frozenset[st
                             for item in snapshot.resources),
             link_slots=tuple((link, count - links[link]) for link, count in snapshot.link_slots),
         )
-        selection_snapshot, _ = prefer_direct_paths(current, mode, relay_links)
+        selection_snapshot, _ = paths_for_mode(current, mode, relay_links, allow_relay_fallback=True)
         result = select_assignments(selection_snapshot)
         running.extend((now + selection.finish_in_ms, selection) for selection in result.selections)
         if not running:

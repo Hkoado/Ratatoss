@@ -380,6 +380,70 @@ budget = {{ min_goodput_bps = 4000000, setup_budget_ms = 50, verify_commit_ms = 
         self.assertEqual(self.trace()[-1]["mode_decision"]["direct_path_overrides"], [
             {"source_id": self.peer, "target_id": self.target, "link": "lan", "batch_id": 0},
         ])
+        self.assertEqual(self.trace()[-1]["mode_decision"]["relay_path_fallbacks"], [])
+
+    def only_peer_can_relay(self, *, measured_relay):
+        paths = [(self.source, self.target, "lan", []), (self.peer, self.target, "relay", ["uplink"])]
+        samples = [
+            {"source_id": source, "target_id": target, "path_kind": kind,
+             "verified": True, "payload_bytes": 1000,
+             "start_ms": 0, "first_byte_ms": 10, "last_byte_ms": 11}
+            for source, target, kind in (
+                (self.source, self.target, "direct"),
+                (self.peer, self.target, "relay"),
+            ) if kind == "direct" or measured_relay
+        ]
+        runtime = self.runtime_with_routes(paths, mode="auto", samples=samples)
+        with runtime.transaction() as registry:
+            job = self.create(registry, self.target, self.peer)
+            self.approve(registry, job)
+            for device in (self.source, self.target, self.peer):
+                self.connect(registry, device)
+            self.reconcile(registry, self.source, job, [0])
+            self.reconcile(registry, self.target, job, [])
+        first, = runtime.tick()
+        self.assertEqual(self.trace()[-1]["policy"]["mode"], "direct")
+        with runtime.transaction() as registry:
+            leases.ready(registry, self.target, first, runtime.codes, runtime.config.lease_profiles)
+            leases.fail(registry, self.source, first, "DIRECT_PATH_UNAVAILABLE")
+            self.reconcile(registry, self.source, job, [])
+            self.approve(registry, job, 1, forward=True)
+            self.reconcile(registry, self.peer, job, [0])
+        self.assertEqual(runtime.tick(), [])
+        with runtime.transaction() as registry:
+            args = registry, runtime.config.schedule, runtime.config.lease_profiles
+            self.assertEqual(schedule.relay_proposal(*args, job["job_id"], self.target), {
+                "relay_profile": "relay", "reason": "NO_DIRECT_ROUTE", "confirmed": False,
+            })
+            offer_id = job["offers"][0]["offer_id"]
+            self.assert_status(404, schedule.confirm_relay, *args, self.peer, offer_id, "relay")
+            schedule.confirm_relay(*args, self.target, offer_id, "relay")
+        return runtime
+
+    def test_auto_direct_uses_only_peer_relay_after_confirmation_without_changing_mode(self):
+        runtime = self.only_peer_can_relay(measured_relay=False)
+        second, = runtime.tick()
+        with runtime.transaction() as registry:
+            row = registry.row("SELECT * FROM assignments WHERE assignment_id = ?", (second,))
+            self.assertEqual(row["source_device_id"], self.peer)
+            self.assertEqual(row["relay_profile"], "relay")
+            self.assertTrue(runtime.relay_authorized(registry, row))
+        record = self.trace()[-1]
+        self.assertEqual(record["policy"]["mode"], "direct")
+        self.assertEqual(record["mode_decision"]["reason"], "INSUFFICIENT_SAMPLES")
+        self.assertEqual(record["mode_decision"]["relay_path_fallbacks"], [
+            {"source_id": self.peer, "target_id": self.target, "link": "relay", "batch_id": 0},
+        ])
+
+    def test_auto_forecast_includes_permitted_relay_fallback_in_current_mode(self):
+        runtime = self.only_peer_can_relay(measured_relay=True)
+        self.assertEqual(len(runtime.tick()), 1)
+        record = self.trace()[-1]
+        self.assertEqual(record["policy"]["mode"], "direct")
+        decision = record["mode_decision"]
+        self.assertEqual(decision["reason"], "SAME_PLAN")
+        self.assertIsNotNone(decision["makespan_ms"]["direct"])
+        self.assertEqual(decision["makespan_ms"]["direct"], decision["makespan_ms"]["swarm"])
 
     def test_auto_compares_an_independent_job_while_another_job_is_running(self):
         paths = [
