@@ -1,0 +1,12 @@
+{
+  "checks": {
+    "clean-windows-11-x64": {
+      "status": "blocked",
+      "reason": "Chưa có môi trường Windows 11 x64 sạch có snapshot khôi phục được. Máy build của phiên chuẩn bị không có VM hay Windows Sandbox. VM VirtualBox dùng cho #59 không có mô tả cách khôi phục snapshot nên không dùng thay được."
+    },
+    "installer-candidate": {
+      "status": "blocked",
+      "reason": "Đã build ứng viên từ main, xem README. Chưa chạy các ca cài, shortcut Web/CLI, cổng bận, offline, nâng cấp giữ dữ liệu, gỡ và cài lại trên máy sạch, vì clean-windows-11-x64 còn blocked."
+    }
+  }
+}
