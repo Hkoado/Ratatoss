@@ -295,6 +295,39 @@ class AgentFlowTests(Lab):
 
         asyncio.run(scenario())
 
+    def test_sender_does_not_restart_a_running_assignment_while_receiver_verifies(self):
+        async def scenario():
+            a, b = await self.enrolled("a", "b")
+            self.connect(a, b)
+            self.routes[a.credentials.device_id, b.credentials.device_id] = LINK
+            entered = threading.Event()
+            release = threading.Event()
+            commit = b.store.commit_receive
+
+            def hold_commit(*args):
+                entered.set()
+                if not release.wait(timeout=15):
+                    raise RuntimeError("Receiver verification was not released")
+                return commit(*args)
+
+            b.store.commit_receive = hold_commit
+            created = await a.create_job(self.source_file(BATCH), [b.credentials.device_id])
+            await drive([a, b], lambda: any(o["state"] == "PENDING" for o in b.offers))
+            await b.decide_offer(b.offers[0]["offer_id"], "ACCEPT", False)
+            try:
+                await drive([a, b], entered.is_set)
+                await asyncio.gather(*(w.task for w in a.workers.values() if w.task is not None))
+                self.assertEqual(self.row("SELECT state FROM assignments")[0], "RUNNING")
+                await a.tick()
+                await asyncio.gather(*(w.task for w in a.workers.values() if w.task is not None))
+                self.assertEqual(self.croc.spawns["a", "TX"], 1)
+            finally:
+                release.set()
+            await drive([a, b], lambda: self.row("SELECT state FROM jobs WHERE job_id=?",
+                                                (created["job_id"],))[0] == "COMPLETE")
+
+        asyncio.run(scenario())
+
     def test_tampered_offer_manifest_blocks_consent(self):
         async def scenario():
             a, b = await self.enrolled("a", "b")

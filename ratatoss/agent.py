@@ -356,25 +356,25 @@ class NodeAgent:
             snapshot = await self._call("GET", "/v1/devices/me/assignments")
         except (ControllerUnavailable, ControllerError):
             return
-        seen = set()
-        for assignment in snapshot.get("assignments", []):
-            assignment_id = assignment.get("assignment_id")
-            if not is_uuid4(assignment_id):
-                continue
-            seen.add(assignment_id)
-            worker = self.workers.get(assignment_id)
-            if worker is not None:
-                self._update_worker(worker, assignment, sent_at)
-                continue
-            await self._accept_assignment(assignment, sent_at)
+        assignments = {
+            assignment["assignment_id"]: assignment
+            for assignment in snapshot.get("assignments", [])
+            if is_uuid4(assignment.get("assignment_id"))
+        }
         for assignment_id, worker in list(self.workers.items()):
-            if assignment_id not in seen and worker.task is not None and worker.phase in (
-                "reserved", "preparing", "downloading", "sending",
-            ):
+            if assignment_id in assignments:
+                continue
+            if worker.task is None or worker.task.done():
+                del self.workers[assignment_id]
+            elif worker.phase in ("reserved", "preparing", "downloading", "sending"):
                 # The lease left the full snapshot: stop the transfer and discard staging.
                 worker.task.cancel()
-            elif assignment_id not in seen and worker.task is None:
-                del self.workers[assignment_id]
+        for assignment_id, assignment in assignments.items():
+            worker = self.workers.get(assignment_id)
+            if worker is None:
+                await self._accept_assignment(assignment, sent_at)
+            else:
+                self._update_worker(worker, assignment, sent_at)
 
     async def _accept_assignment(self, assignment: dict, sent_at: float) -> None:
         role = assignment.get("role")
@@ -532,7 +532,10 @@ class NodeAgent:
         except OSError:
             report = "TRANSPORT_TIMEOUT"
         finally:
-            self.workers.pop(worker.assignment_id, None)
+            # Hold this assignment through the receiver's hash check and ACK.
+            # The controller can still list it as RUNNING after this send exits.
+            worker.phase = "awaiting_ack"
+            worker.croc_code = None
             if entered:
                 with suppress(Exception):
                     await asyncio.to_thread(context.__exit__, None, None, None)
