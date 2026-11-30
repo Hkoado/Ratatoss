@@ -2,6 +2,41 @@
 
 Sao chép mẫu CSV cho mỗi bộ ca chạy theo [runbook](../docs/experiments.md). Các mẫu chỉ chứa hàng tiêu đề. Dùng `run_id` nối dữ liệu cấp run và từng lần truyền.
 
+## R2.2 · Hiện vật receipt và số đo ADR 0003
+
+Giữ nguyên hai mẫu CSV. Ghi byte máy nguồn trong `source_payload_bytes` và `source_wire_bytes`, byte WAN trong `wan_wire_bytes` kèm `wan_measurement_scope`, thời gian thiết lập trong `setup_p50_ms` và `setup_p95_ms`, và byte gửi lại trong `retry_payload_bytes`. Dùng `evidence_ref` để dẫn tới hiện vật thô đã lược bí mật.
+
+Khi ghi kết quả mới, cung cấp thêm JSON hiện vật theo `run_id` cho trình tổng hợp. Ví dụ dưới đây dùng **dữ liệu tổng hợp**, chỉ minh họa cấu trúc:
+
+```json
+{
+  "synthetic-run": {
+    "started_monotonic_ms": 1000,
+    "expected_targets": ["B", "C"],
+    "receipts": {
+      "B": {
+        "received_monotonic_ms": 1200,
+        "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "relay_payload_bytes": 0,
+    "retry_count": 1
+  }
+}
+```
+
+- Lấy mốc bắt đầu khi phát lệnh chạy sau consent. Ghi thời điểm Controller nhận receipt đã xác minh SHA-256 toàn tệp của từng đích sau lưu bền. Hai mốc phải dùng cùng đồng hồ monotonic của Controller, theo mili giây nguyên.
+- Khai đủ các đích dự kiến từ đầu. Bỏ đích chưa có receipt hợp lệ khỏi `receipts` và ghi lý do trong `notes` của CSV. Nếu thiếu mốc bắt đầu, dùng `started_monotonic_ms: null`. Nếu thiếu mốc bắt đầu hoặc receipt của bất kỳ đích nào, để trống `makespan_ms` trong CSV. Báo cáo xuất `null` cho makespan và giữ các receipt đã quan sát. Khi đủ mốc, báo cáo tính makespan từ receipt cuối cùng và kiểm tra giá trị CSV nếu đã điền.
+- `relay_payload_bytes` là byte payload thực sự gửi qua relay, tính một lần ở đầu gửi cho mỗi lần truyền. `retry_count` là số lần thử lại đã thực hiện. Chỉ dùng `0` khi đã xác minh không có payload relay hoặc retry. Bỏ trường hoặc dùng `null` khi chưa đo và ghi lý do trong `notes`. Không suy ra byte payload relay từ byte trên dây WAN.
+- Ghi một mục hiện vật cho mỗi lượt đo đã thực hiện, kể cả `fail` và `timeout`. Có thể ghi lượt warmup. Giữ `blocked` và `not_run` trong CSV, với lý do và các số đo còn trống.
+
+```powershell
+python scripts/validate_bench_csv.py runs.csv transfers.csv
+python scripts/summarize_r22.py runs.csv transfers.csv configurations.json --run-evidence run-evidence.json
+```
+
+Lệnh tổng hợp không có `--run-evidence` vẫn đọc các cặp CSV đã ghi trước đây. Cấu hình thật và SHA-256 của hiện vật lab tiếp tục theo dõi ở [readiness](artifacts/r22-preflight/readiness.json).
+
 ## R0.2 · Kết quả Windows loopback
 
 Ma trận chạy trên một máy Windows với ba đầu mút A/B/C, Croc v11.6.5 đúng SHA-256 đã ghim, relay IPv4 loopback và sáu fixture SHA-256 cố định. Các phiên ma trận dùng `--no-compress`, cờ upload `24M`, một kết nối dữ liệu mỗi phiên và khoảng chờ mở phiên 750 ms. A→B và B→C dùng fixture độc lập. Phạm vi kết luận là cấu hình loopback này. LAN/WAN nhiều máy chưa chạy. [Lab #40](artifacts/r02-preflight/README.md) · [Runbook Cổng 0](../docs/experiments.md#cổng-0--transport)

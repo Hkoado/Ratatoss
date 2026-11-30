@@ -67,19 +67,23 @@ class TestSummarizeR22(unittest.TestCase):
             **overrides,
         }
 
-    def invoke(self, rows, configurations):
+    def invoke(self, rows, configurations, *, run_evidence=None):
         self.write_csv(self.runs, self.headers["runs"], rows)
         self.configurations.write_text(json.dumps(configurations), encoding="utf-8")
         paths = [self.runs, self.transfers, self.configurations]
+        command = [sys.executable, str(self.script), *map(str, paths)]
+        if run_evidence is not None:
+            evidence = self.runs.with_name("run-evidence.json")
+            evidence.write_text(json.dumps(run_evidence), encoding="utf-8")
+            paths.append(evidence)
+            command.extend(("--run-evidence", str(evidence)))
         before = [path.read_bytes() for path in paths]
-        result = subprocess.run(
-            [sys.executable, str(self.script), *map(str, paths)], capture_output=True, text=True,
-        )
+        result = subprocess.run(command, capture_output=True, text=True)
         self.assertEqual([path.read_bytes() for path in paths], before)
         return result
 
-    def summarize(self, rows, configurations):
-        result = self.invoke(rows, configurations)
+    def summarize(self, rows, configurations, *, run_evidence=None):
+        result = self.invoke(rows, configurations, run_evidence=run_evidence)
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
@@ -87,6 +91,75 @@ class TestSummarizeR22(unittest.TestCase):
         report = self.summarize([], {})
         self.assertEqual(report["groups"], [])
         self.assertEqual(report["comparisons"], [])
+
+    def test_synthetic_evidence_reports_verified_receipts_and_preserves_incomplete_runs(self):
+        rows = [
+            self.run_row("synthetic-complete", makespan="", wan_wire_bytes="130", wan_measurement_scope="source uplink",
+                         setup_p50_ms="4", setup_p95_ms="7", retry_payload_bytes="16"),
+            self.run_row("synthetic-partial", status="timeout", makespan=""),
+            self.run_row("synthetic-no-start", status="fail", makespan=""),
+            self.run_row("synthetic-blocked", status="blocked", makespan=""),
+        ]
+        b = {"received_monotonic_ms": 1050, "sha256": "b" * 64}
+        c = {"received_monotonic_ms": 1080, "sha256": "B" * 64}
+        evidence = {
+            "synthetic-complete": {
+                "started_monotonic_ms": 1000, "expected_targets": ["B", "C"], "receipts": {"C": c, "B": b},
+                "relay_payload_bytes": 0, "retry_count": 1,
+            },
+            "synthetic-partial": {
+                "started_monotonic_ms": 1000, "expected_targets": ["B", "C"], "receipts": {"B": b},
+                "relay_payload_bytes": None,
+            },
+            "synthetic-no-start": {
+                "started_monotonic_ms": None, "expected_targets": ["B"], "receipts": {"B": b},
+            },
+        }
+        group, = self.summarize(
+            rows, {"synthetic": {"run_ids": [row["run_id"] for row in rows]}}, run_evidence=evidence,
+        )["groups"]
+        complete, partial, no_start, blocked = group["runs"]
+        self.assertEqual(complete["started_monotonic_ms"], 1000)
+        self.assertEqual(complete["destination_receipts"], {
+            "B": {**b, "elapsed_ms": 50}, "C": {**c, "sha256": "b" * 64, "elapsed_ms": 80},
+        })
+        expected_metrics = {
+            "makespan_ms": 80, "source_payload_bytes": 100, "wan_wire_bytes": 130, "relay_payload_bytes": 0,
+            "retry_count": 1, "retry_payload_bytes": 16, "setup_p50_ms": 4, "setup_p95_ms": 7,
+        }
+        self.assertEqual({field: complete["measurements"][field] for field in expected_metrics}, expected_metrics)
+        self.assertEqual(group["passing_measurement_stats"]["relay_payload_bytes"]["median"], 0)
+        self.assertEqual(group["passing_measurement_stats"]["retry_count"]["count"], 1)
+        self.assertEqual(partial["destination_receipts"], {"B": {**b, "elapsed_ms": 50}, "C": None})
+        self.assertIsNone(partial["measurements"]["makespan_ms"])
+        self.assertIsNone(partial["measurements"]["relay_payload_bytes"])
+        self.assertIsNone(partial["measurements"]["retry_count"])
+        self.assertIsNone(no_start["destination_receipts"]["B"]["elapsed_ms"])
+        self.assertIsNone(no_start["measurements"]["makespan_ms"])
+        self.assertNotIn("destination_receipts", blocked)
+
+    def test_synthetic_invalid_run_evidence_is_rejected(self):
+        rows = [self.run_row("synthetic", makespan="20")]
+        configurations = {"synthetic": {"run_ids": ["synthetic"]}}
+        b = {"received_monotonic_ms": 120, "sha256": "b" * 64}
+        record = {"started_monotonic_ms": 100, "expected_targets": ["B"], "receipts": {"B": b}}
+        for invalid, message in (
+            ({}, "Missing run evidence"),
+            ({"synthetic": record, "typo": record}, "Unknown runs"),
+            ({"synthetic": {**record, "expected_targets": ["B", "B"]}}, "distinct target IDs"),
+            ({"synthetic": {**record, "receipts": {"C": b}}}, "expected target ID"),
+            ({"synthetic": {**record, "receipts": {"B": {**b, "received_monotonic_ms": 90}}}}, "at or after"),
+            ({"synthetic": {**record, "receipts": {"B": {**b, "sha256": "a" * 64}}}}, "does not match the fixture"),
+            ({"synthetic": {**record, "receipts": {}}}, "CSV makespan does not match"),
+            ({"synthetic": {**record, "relay_payload_bytes": -1}}, "relay_payload_bytes must be"),
+            ({"synthetic": {**record, "retry_count": True}}, "retry_count must be"),
+        ):
+            with self.subTest(message=message):
+                result = self.invoke(rows, configurations, run_evidence=invalid)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+        run, = self.summarize(rows, configurations, run_evidence={"synthetic": record})["groups"][0]["runs"]
+        self.assertEqual(run["measurements"]["makespan_ms"], 20)
 
     def test_status_counts_raw_references_and_stats_from_passing_runs(self):
         rows = [
