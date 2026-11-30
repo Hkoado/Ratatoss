@@ -6,8 +6,8 @@
 
 | Vai trò | Quyền | Dữ liệu giữ |
 | --- | --- | --- |
-| Nguồn | Tạo job, phát offer, cấp batch | Manifest, bản nguồn, `local_batches` |
-| Đích | Nhận, xác minh, chuyển tiếp nếu được phép | Consent, vị trí lưu, `local_batches`, `outbox` |
+| Nguồn | Tạo job, phát offer, cấp batch, phát danh sách thành viên | Manifest, bản nguồn, `local_batches` |
+| Đích | Nhận, xác minh, chuyển tiếp nếu được phép | Consent, xác nhận relay, vị trí lưu, `local_batches`, `outbox`, token theo job |
 | Anchor | Cấp lease, mã phiên, quyết định lịch | Ảnh chụp tổng hợp theo epoch |
 | Deputy | Không cấp lease, sẵn sàng claim | Như vai trò gốc |
 
@@ -16,9 +16,10 @@ Anchor không sở hữu consent, batch hay receipt.
 ## 2. Trạng thái
 
 ```text
-MEMBER ──► CLAIMING ──► ACTIVE
+MEMBER ──(anchor vắng quá OFFLINE_AFTER_S, hạng cao nhất)──► CLAIMING ──(hết CLAIM_GRACE_S, không claim cao hơn)──► ACTIVE
+CLAIMING ──(thấy claim cao hơn hoặc anchor cũ quay lại)──► MEMBER
 ACTIVE ──(thấy epoch cao hơn)──► DEPUTY
-DEPUTY ──(hết cooldown, anchor vắng)──► CLAIMING
+DEPUTY ──(hết ANCHOR_COOLDOWN_S và anchor vắng)──► CLAIMING
 ```
 
 ## 3. Xếp hạng
@@ -28,78 +29,105 @@ rank(member) = (designated && online, source && online,
                 full_verified, verified_count, device_id)
 ```
 
-Chỉ xét thành viên online và đã reconcile trong epoch hiện hành. Không dùng IP, SSID hay độ trễ.
+Chỉ xét thành viên online, có danh sách thành viên của job (ADR 0004) và đã reconcile trong epoch hiện hành. Không dùng IP, SSID hay độ trễ.
 
 ## 4. Trình tự bàn giao
 
-1. Thiếu advertise quá 20 giây và hai kỳ heartbeat → chuyển `CLAIMING`.
+1. Không nhận advertise quá `OFFLINE_AFTER_S` (20 giây) → chuyển `CLAIMING`. Anchor nối lại sớm hơn, kể cả sau khi đổi mạng, thì giữ nguyên.
 2. Ứng viên hạng cao nhất phát claim `epoch + 1` kèm `rank_key` và danh sách batch.
 3. Chờ `CLAIM_GRACE_S` (đề xuất 5 giây, chưa hiệu chỉnh); không có claim cao hơn thì `ACTIVE` và phát advertise.
-4. Thu `reconcile` và attestation consent, kiểm `manifest_sha256`, dựng inventory.
-5. Cấp assignment và mã Croc mới cho batch còn thiếu.
-6. Anchor cũ quay lại → `DEPUTY`, reconcile, không cấp lease.
+4. Thu `reconcile` của từng thành viên (batch đã xác minh, lease đang chạy kèm `lease_remaining_ms`, consent và xác nhận relay của chính đích), kiểm `manifest_sha256`, dựng inventory.
+5. Cấp assignment và mã Croc mới cho batch còn thiếu theo §5: batch không có lease cũ cấp ngay, batch có lease cũ chờ lease đó dừng hoặc hết hạn.
+6. Anchor cũ quay lại trong `PEER_RETURN_TIMEOUT_S` → `DEPUTY`, reconcile theo epoch mới, rồi chỉ nhận hoặc cấp tiếp phần còn thiếu. Không lấy lại vai trò điều phối trong job đang chạy.
 7. Anchor cũ quay lại khi chưa ai `ACTIVE` → ứng viên hủy claim, tránh đổi epoch vô ích.
+8. Thành viên vắng quá `PEER_RETURN_TIMEOUT_S` → xử lý theo §6.
 
-## 5. Fencing
+## 5. Fencing và lease thay thế
 
 - Lease mang `anchor_epoch` và `anchor_device_id`; lệch epoch → `STALE_EPOCH`, sai thiết bị → `NOT_ANCHOR`.
 - Lease cũ chạy tới hết `lease_remaining_ms`; không gia hạn, không mở phiên mới.
+- Giữ bất biến một lần giao còn hiệu lực cho mỗi `(job, đích, batch)` ([Lưu trữ và phục hồi](../../docs/storage-and-recovery.md#sqlite-và-thứ-tự-commit)). Anchor mới chỉ cấp lease thay thế khi:
+  - cả đầu gửi và đầu nhận của lease cũ đã báo dừng qua reconcile (`fail`, hủy, hoặc không còn trong lease đang chạy), hoặc
+  - lease cũ hết hạn: hạn = lúc anchor mới nhận báo cáo + `lease_remaining_ms`, tính bằng đồng hồ đơn điệu của anchor mới. Không có báo cáo nào về lease cũ thì chờ `lease_ms` dài nhất của profile, tính từ lúc `ACTIVE`.
+- Ngoại lệ duy nhất là phân vùng mạng (§8), cần duyệt.
 - ACK muộn giữ quy tắc hiện hành ([giao thức](../../docs/control-protocol.md#thử-lại-và-lỗi-api)); batch chỉ vào inventory khi hash khớp.
 
-## 6. Dựng lại trạng thái job
+## 6. Thời hạn chờ máy vắng
+
+```text
+offline_since = lúc anchor hiện hành đánh dấu thiết bị OFFLINE
+              (thiết bị vắng là anchor cũ: lúc ACTIVE − OFFLINE_AFTER_S)
+deadline      = offline_since + PEER_RETURN_TIMEOUT_S   (đề xuất 600 giây)
+```
+
+| Khi hết hạn | Hành vi |
+| --- | --- |
+| Thành viên vắng là đích | Offer của nó sang `CANCELED`, lý do `PEER_TIMEOUT`; đích khác chạy tiếp |
+| Thành viên vắng giữ batch mà không máy online nào có | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`; không treo ở `WAITING_SOURCE` |
+| Mọi offer đã kết thúc | Job đóng, kết quả theo quy tắc hiện hành; batch đã xác minh giữ cho lần gửi lại |
+| Thiết bị quay lại sau khi job đóng | Lỗi job đã đóng, UI hiện "đã hết hạn", không cấp lease |
+
+Quay lại trước hạn thì xóa mốc offline và giao tiếp phần thiếu. Khi mọi máy cùng offline, không có anchor để tính hạn; job dừng, người dùng có thể hủy, hạn tính lại khi có anchor `ACTIVE`.
+
+## 7. Dựng lại trạng thái job
 
 ```text
 manifest  = job_invitation.manifest
 inventory = { member: member.reconcile.verified_batch_ids }
-consent   = member.attestation (ký bằng khóa thiết bị, ADR 0004)
+consent   = member.reconcile.consent          (chỉ từ chính đích, qua kênh xác thực của ADR 0004)
+relay_ok  = member.reconcile.relay_confirmations khớp (offer, profile) hiện hành
+leases    = member.reconcile.running_leases   (kèm lease_remaining_ms)
 ```
 
-Batch không máy nào giữ → `WAITING_SOURCE`, không phát receipt sớm.
+Không dùng attestation có chữ ký. Thiếu xác nhận relay hoặc profile đã đổi thì không cấp lease relay cho đích đó tới khi chính đích xác nhận lại. Batch không máy online nào giữ → `WAITING_SOURCE` trong thời hạn §6, không phát receipt sớm.
 
-## 7. Split-brain
+## 8. Split-brain
 
 | Tình huống | Hành vi | Hậu quả chấp nhận |
 | --- | --- | --- |
-| Phân vùng, hai anchor cùng epoch | Mỗi nửa cấp lease cho đích của mình | Truyền trùng; hash và receipt vẫn đúng |
+| Phân vùng, hai anchor khác epoch | Mỗi nửa cấp lease cho đích của mình; đây là ngoại lệ của bất biến lease, cần duyệt | Truyền trùng; hash và receipt vẫn đúng |
 | Mạng liền lại | Bên thắng theo epoch rồi `rank_key`; bên kia hủy lease chưa chạy | Byte trùng ghi vào telemetry |
 | Hai claim cùng epoch | Claim có `rank_key` cao nhất thắng | Không có hai anchor `ACTIVE` trong một phân vùng |
 
-## 8. Tuyến và relay
+## 9. Tuyến và relay
 
-LAN → IPv6 → xuyên NAT. Không có đường trực tiếp thì chỉ đích bị ảnh hưởng thấy đề nghị relay và xác nhận `(offer, profile)`. DERP chỉ mang khám phá và điều khiển; payload qua DERP bị chặn theo [#89](https://github.com/Hkoado/Ratatoss/issues/89).
+Theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#thiết-kế-phiên-croc-và-chọn-ipv4ipv6): anchor xếp hạng cặp truyền, ưu tiên cặp có đường trực tiếp hợp lệ và mở luồng ngay khi có. Chọn địa chỉ UDP (LAN, IPv4, IPv6) trong cùng phiên do Magicsock quyết; anchor không đặt thứ tự theo họ địa chỉ. Không có đường trực tiếp thì chỉ đích bị ảnh hưởng thấy đề nghị relay và xác nhận `(offer, profile)`. DERP chỉ mang khám phá và điều khiển; payload qua DERP bị chặn theo [#89](https://github.com/Hkoado/Ratatoss/issues/89).
 
-## 9. Hợp đồng đề xuất
+## 10. Hợp đồng đề xuất
 
-- API: `POST /v1/anchor/advertise`, `POST /v1/anchor/claim`, `GET /v1/jobs/{job_id}/anchor`; thêm `anchor_epoch` vào assignment và reconcile; mã lỗi `STALE_EPOCH`, `NOT_ANCHOR`.
-- Controller DB: `jobs.anchor_epoch`, `jobs.designated_anchor_id`, `anchor_claims(job_id, epoch, device_id, boot_id, rank_key, claimed_at_ms, evidence_sha256)`.
+- API: `POST /v1/anchor/advertise`, `POST /v1/anchor/claim`, `GET /v1/jobs/{job_id}/anchor`; thêm `anchor_epoch` vào assignment và reconcile; reconcile mang `running_leases` kèm `lease_remaining_ms`, consent và `relay_confirmations`; mã lỗi `STALE_EPOCH`, `NOT_ANCHOR`; lý do kết thúc offer `PEER_TIMEOUT`, `SOURCE_TIMEOUT`.
+- Controller DB: `jobs.anchor_epoch`, `jobs.designated_anchor_id`, `anchor_claims(job_id, epoch, device_id, boot_id, rank_key, claimed_at_ms, evidence_sha256)`, mốc `offline_since_ms` theo thành viên của job.
 - Node DB: `local_jobs.anchor_role`, `anchor_epoch_seen`, `anchor_claim_intent`.
+- Cấu hình: `RATATOSS_CLAIM_GRACE_S`, `RATATOSS_ANCHOR_COOLDOWN_S`, `RATATOSS_ANCHOR_STALL_S`, `RATATOSS_PEER_RETURN_TIMEOUT_S`.
 - Tăng phiên bản schema và có đường nâng cấp, theo cách đã làm với `relay_consents` ([DB README](../db/README.md#controller)).
 
 Chưa sửa `openapi.json`, `controller.sql` hay `node.sql` trong PR này.
 
-## 10. Ma trận lỗi
+## 11. Ma trận lỗi
 
 | Sự kiện | Hành vi |
 | --- | --- |
-| Anchor tắt máy | Claim theo hạng, fence epoch |
+| Anchor tắt máy | Claim theo hạng, fence epoch, lease thay thế theo §5 |
 | Anchor sống nhưng không cấp việc | `scheduler_ok=false` hoặc quá `ANCHOR_STALL_S` (đề xuất 60 giây, chưa hiệu chỉnh) → deputy claim |
 | Anchor mất DB | Không tự tạo DB mới; báo lỗi, deputy claim |
-| Đích chết giữa lease | Lease hết hạn, trả batch về hàng chờ |
+| Đích chết giữa lease | Lease hết hạn, trả batch về hàng chờ; quá `PEER_RETURN_TIMEOUT_S` thì theo §6 |
 | Relay chết | Kết thúc lease, thử trực tiếp trước, sau đó mới đề nghị lại |
-| Đổi mạng ở anchor | Như anchor tắt máy; khi trở lại làm `DEPUTY` |
-| Mọi máy offline | Giữ batch đã xác minh, hiện trạng thái chờ |
+| Đổi mạng ở anchor | Nối lại trước `OFFLINE_AFTER_S`: giữ anchor và lease. Lâu hơn: như anchor tắt máy; khi trở lại làm `DEPUTY` |
+| Mọi máy offline | Giữ batch đã xác minh, hiện trạng thái chờ, cho phép hủy |
 | Firewall Windows chặn | Hiện lỗi và hướng dẫn mở cổng; không tự tắt firewall |
 
-## 11. Khoảng trống so với mã hiện có
+## 12. Khoảng trống so với mã hiện có
 
-`ratatoss/controller/` đã có API, lease, pairing, registry, schedule và service; controller chạy qua `ratatoss controller serve` với DB, TOML và TLS. Chưa có `anchor_epoch`, claim, advertise hay đường tự chạy controller trong Node. Mục 3–8 là thiết kế mới, không phải hành vi hiện tại.
+`ratatoss/controller/` đã có API, lease, pairing, registry, schedule và service; controller chạy qua `ratatoss controller serve` với DB, TOML và TLS. Hạn lease hiện có: `PREPARE_LEASE_MS` 30 giây cho lần giao chờ chuẩn bị và `lease_ms` theo profile khi chạy. Chưa có `anchor_epoch`, claim, advertise, thời hạn chờ máy vắng hay đường tự chạy controller trong Node. Mục 2–9 là thiết kế mới, không phải hành vi hiện tại.
 
-## 12. Cần chủ dự án quyết
+## 13. Cần chủ dự án quyết
 
-1. Giữ xác nhận relay theo `(offer, profile)` như ADR 0003, hay cho pre-consent khi chấp nhận offer? Đề xuất: giữ nguyên.
+1. Giữ xác nhận relay theo `(offer, profile)` như ADR 0003. Đề xuất: giữ nguyên; anchor mới không mang xác nhận sang nếu đích không gửi lại.
 2. Anchor chỉ định có trong MVP không? Đề xuất: có, chỉ chọn từ danh sách đã ghép.
-3. Đưa bàn giao anchor vào R1.2 và đổi phạm vi R3.2, hay để giai đoạn sau?
+3. Anchor cũ quay lại có lấy lại vai trò trong job đang chạy không? Đề xuất: không; job mới vẫn mặc định ở máy nguồn.
+4. Giá trị mặc định của `PEER_RETURN_TIMEOUT_S`. Đề xuất: 600 giây, hiệu chỉnh theo lab.
+5. Đưa bàn giao anchor vào R1.2 và đổi phạm vi R3.2, hay để giai đoạn sau?
 
-## 13. Trạng thái bằng chứng
+## 14. Trạng thái bằng chứng
 
 Toàn bộ là **đề xuất chưa chạy**. Chưa có số đo thời gian bàn giao, byte truyền trùng hay tỷ lệ claim thành công. Khi triển khai phải ghi hiện vật theo [runbook](../../docs/experiments.md#thu-thập-và-lưu-bằng-chứng).
