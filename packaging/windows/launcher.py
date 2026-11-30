@@ -92,7 +92,7 @@ def run_node(ipc):
         ipc.create_data_dir(settings.data_dir, NODE_DATABASE_NAME)
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ipc.create_pipe() as pipe:
             port = bind_loopback(listener, settings.port)
-            app = prepare_node(settings, port)
+            app = prepare_node(settings, port, bundled_croc=Path(sys.executable).with_name("croc.exe"))
             server = uvicorn.Server(uvicorn.Config(
                 app, loop="asyncio", http="h11", proxy_headers=False, log_config=None, access_log=False,
             ))

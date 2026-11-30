@@ -307,7 +307,7 @@ class ControlStateTests(ControllerFixture):
     def test_runtime_resets_and_commits_scheduler_work(self):
         runtime = ControllerRuntime(
             self.path, ControllerConfig(self.schedule, {"relay": self.profile}),
-            clock=lambda: self.now,
+            clock=lambda: self.now, enable_synthetic_links=True,
         )
         runtime.startup()
         with runtime.transaction() as registry:
@@ -337,7 +337,7 @@ class ControlStateTests(ControllerFixture):
     def test_app_lifespan_runs_scheduler_without_polling_devices(self):
         runtime = ControllerRuntime(
             self.path, ControllerConfig(self.schedule, {"relay": self.profile}),
-            clock=lambda: self.now,
+            clock=lambda: self.now, enable_synthetic_links=True,
         )
         app = create_control_app(runtime, identify=identify_fixture, active_pair_id=active_pair_id,
                                  tick_seconds=0.01)
@@ -421,6 +421,7 @@ class ControlHttpTests(ControllerFixture):
         super().setUp()
         self.runtime = ControllerRuntime(
             self.path, ControllerConfig(self.schedule, {"relay": self.profile}), clock=lambda: self.now,
+            enable_synthetic_links=True,
         )
         app = create_control_app(self.runtime, identify=identify_fixture, active_pair_id=active_pair_id,
                                  tick_seconds=60)

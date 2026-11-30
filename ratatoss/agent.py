@@ -1,0 +1,904 @@
+"""Node agent: connect the local store, the controller and the transport adapter.
+
+The agent runs on the Node's event loop, independent of any browser tab. Blocking
+store and HTTPS calls run in worker threads. In-memory state is only changed on
+the loop thread, so the local API reads a consistent snapshot.
+
+Order of work for each job follows the control protocol:
+
+1. Heartbeat. A new connection epoch requires a reconcile snapshot per job.
+2. Flush the outbox (reconcile, ACK, receipt) in the store's replay order.
+3. Poll assignments only after the job has reconciled in this epoch. RX and TX
+   run in bounded slots, check the remaining lease before spawning Croc and stop
+   when the lease disappears from the controller's full snapshot.
+"""
+
+import asyncio
+import json
+import logging
+import math
+import os
+import re
+import threading
+import time
+from collections.abc import Callable, Mapping
+from contextlib import suppress
+from dataclasses import dataclass, field
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from .controller_client import ControllerClient, ControllerError, ControllerUnavailable
+from .manifest import DEFAULT_BATCH_SIZE, DEFAULT_PIECE_SIZE
+from .node_config import Credentials, LinkBudget, load_credentials, save_credentials
+from .node_offer_manifest import OfferManifestError, verify_offer_manifest
+from .store import NodeStore, StoreError
+from .transport import Batch, CrocError
+
+LOGGER = logging.getLogger(__name__)
+FAIL_CODES = ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT")
+WAITING_SOURCE_AFTER_S = 10.0
+_UNSAFE_NAME = re.compile(r'[<>:"|?*\x00-\x1f]')
+_UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+
+
+class AgentError(RuntimeError):
+    """A local API action failed with a code the UI can show."""
+
+    def __init__(self, code: str, message: str = "", status: int = 409):
+        super().__init__(code)
+        self.code = code
+        self.message = message
+        self.status = status
+
+
+class _LocalFailure(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+@dataclass
+class Worker:
+    assignment_id: str
+    role: str
+    job_id: str
+    batch_id: int
+    link: str
+    phase: str = "reserved"
+    task: asyncio.Task | None = None
+    croc_code: str | None = field(default=None, repr=False)
+    lease_deadline: float | None = None
+    ready_key: str = field(default_factory=lambda: str(uuid4()))
+    cancel_event: threading.Event = field(default_factory=threading.Event)
+
+
+def is_uuid4(value: object) -> bool:
+    return isinstance(value, str) and _UUID4.fullmatch(value) is not None
+
+
+def safe_file_name(name: str) -> str:
+    """Return a file name that is valid on Windows and POSIX volumes."""
+    cleaned = _UNSAFE_NAME.sub("_", name).rstrip(" .") or "ratatoss-file"
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)),
+                *(f"LPT{i}" for i in range(1, 10))}:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def free_destination(directory: Path, name: str) -> Path:
+    candidate = directory / safe_file_name(name)
+    stem, suffix = candidate.stem, candidate.suffix
+    index = 1
+    while os.path.lexists(candidate):
+        candidate = directory / f"{stem} ({index}){suffix}"
+        index += 1
+    return candidate
+
+
+def failure_code(exc: BaseException) -> str:
+    code = getattr(exc, "code", None)
+    if code in FAIL_CODES:
+        return code
+    if code in ("INSUFFICIENT_LEASE_BUDGET",):
+        return "TRANSPORT_TIMEOUT"
+    if code in ("BATCH_NOT_AVAILABLE", "FORWARDING_NOT_ALLOWED", "TARGET_NOT_ACCEPTED",
+                "JOB_NOT_OPEN", "ASSIGNMENT_CONFLICT", "DESTINATION_EXISTS"):
+        return "NO_SLOT"
+    return "TRANSPORT_TIMEOUT"
+
+
+class NodeAgent:
+    def __init__(
+        self, store: NodeStore, client: ControllerClient, *,
+        adapters: Callable[[str], object | None], budgets: Mapping[str, LinkBudget],
+        rx_slots: int = 1, tx_slots: int = 1, download_dir: Path | None = None,
+        max_source_bytes: int, display_name: str | None = None,
+        piece_size: int = DEFAULT_PIECE_SIZE, batch_size: int = DEFAULT_BATCH_SIZE,
+        heartbeat_s: float = 5.0, poll_s: float = 1.0, status_s: float = 2.0,
+        clock: Callable[[], float] = time.monotonic,
+        enable_synthetic_links: bool = False,
+    ):
+        self.store = store
+        self._anonymous = client
+        self.adapters = adapters
+        # Configured Croc links can relay file data. Keep them unavailable until
+        # the Node can check the destination's authorization under ADR 0003.
+        self.budgets = dict(budgets) if enable_synthetic_links else {}
+        self.rx_slots = rx_slots
+        self.tx_slots = tx_slots
+        self.download_dir = download_dir
+        self.max_source_bytes = max_source_bytes
+        self.default_display_name = display_name
+        self.piece_size = piece_size
+        self.batch_size = batch_size
+        self.heartbeat_s = heartbeat_s
+        self.poll_s = poll_s
+        self.status_s = status_s
+        self.clock = clock
+
+        self.credentials: Credentials | None = load_credentials(store.root)
+        self.client = client.with_token(self.credentials.device_token) if self.credentials else None
+        self.online = False
+        self.last_error: str | None = None
+        self.workers: dict[str, Worker] = {}
+        self.reconciled: set[str] = set()
+        self.rechecking: set[str] = set()
+        self.unpublished: dict[str, dict] = {}
+        self._publication_lock = asyncio.Lock()
+        self.offers: list[dict] = []
+        self.pairs: list[dict] = []
+        self.statuses: dict[str, dict] = {}
+        self.job_errors: dict[str, str] = {}
+        self.open_pair_codes: dict[str, dict] = {}
+        self._waiting_since: dict[str, float] = {}
+        self._backoff: dict[str, float] = {}
+        self._next_heartbeat = 0.0
+        self._next_status = 0.0
+        self._run_task: asyncio.Task | None = None
+        self._wake = asyncio.Event()
+        self._closing = False
+
+    # ---- lifecycle -------------------------------------------------------
+
+    async def start(self) -> None:
+        self._run_task = asyncio.create_task(self._run())
+
+    async def stop(self) -> None:
+        self._closing = True
+        if self._run_task is not None:
+            self._run_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._run_task
+        tasks = [worker.task for worker in self.workers.values() if worker.task is not None]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(BaseException):
+                await task
+        self.workers.clear()
+
+    async def _run(self) -> None:
+        while True:
+            try:
+                await self.tick()
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # Keep the agent alive; the next tick retries.
+                LOGGER.exception("Node agent tick failed")
+            self._wake.clear()
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), timeout=self.poll_s)
+
+    def wake(self) -> None:
+        self._wake.set()
+
+    async def tick(self) -> None:
+        """Run one heartbeat/outbox/assignment/status round."""
+        if self.client is None:
+            return
+        now = self.clock()
+        if now >= self._next_heartbeat:
+            self._next_heartbeat = now + self.heartbeat_s
+            await self._heartbeat()
+        if not self.online:
+            return
+        await self._publish_pending()
+        await self._flush_outbox()
+        await self._poll_assignments()
+        if self.clock() >= self._next_status:
+            self._next_status = self.clock() + self.status_s
+            await self._refresh_status()
+
+    # ---- helpers ---------------------------------------------------------
+
+    async def _call(self, method: str, path: str, *, body: object = None, key: str | None = None,
+                    raw: bool = False):
+        if self.client is None:
+            raise AgentError("NOT_ENROLLED", "Ghi danh thiết bị trước.", 409)
+        try:
+            response = await asyncio.to_thread(self.client.request, method, path, body=body, key=key)
+        except ControllerUnavailable:
+            self.online = False
+            self.last_error = "CONTROLLER_UNAVAILABLE"
+            raise
+        except ControllerError as exc:
+            if exc.status == 401:
+                self.online = False
+                self.last_error = "UNAUTHENTICATED"
+            raise
+        return response if raw else response.body
+
+    def _free(self, role: str) -> int:
+        limit = self.rx_slots if role == "RX" else self.tx_slots
+        return limit - sum(worker.role == role for worker in self.workers.values())
+
+    def _open_jobs(self) -> list[dict]:
+        return [job for job in self.store.list_jobs(limit=200) if not job["closed"]]
+
+    @staticmethod
+    def _active(job: dict) -> bool:
+        return not job["closed"] and (job["role"] == "SOURCE" or job["consent"] == "ACCEPT")
+
+    # ---- heartbeat and reconcile ----------------------------------------
+
+    async def _heartbeat(self) -> None:
+        body = {
+            "boot_id": self.store.boot_id,
+            "free_rx_slots": max(0, self._free("RX")),
+            "free_tx_slots": max(0, self._free("TX")),
+            "active_assignment_ids": list(self.workers),
+        }
+        was_online = self.online
+        try:
+            result = await self._call("POST", "/v1/devices/me/heartbeat", body=body)
+        except (ControllerUnavailable, ControllerError):
+            self.online = False
+            return
+        self.online = True
+        self.last_error = None
+        if result.get("reconcile_required") or not was_online:
+            await self._reconcile_all()
+
+    async def _reconcile_all(self) -> None:
+        """Queue a full snapshot per job for the new connection epoch.
+
+        A snapshot this boot has not sent yet already reflects the last disk
+        scan. Otherwise rescan the disk so the controller sees only batches
+        that are still valid after the disconnect.
+        """
+        self.reconciled.clear()
+        for job in await asyncio.to_thread(self._open_jobs):
+            if not self._active(job):
+                continue
+            job_id = job["job_id"]
+            events = await asyncio.to_thread(self.store.pending_events, job_id)
+            fresh = any(event["event_kind"] == "RECONCILE" and event["boot_id"] == self.store.boot_id
+                        and event["sent_boot_id"] is None for event in events)
+            if fresh:
+                continue
+            self.rechecking.add(job_id)
+            try:
+                await asyncio.to_thread(self.store.reconcile, job_id)
+            except StoreError as exc:
+                self.job_errors[job_id] = exc.args[0]
+            finally:
+                self.rechecking.discard(job_id)
+
+    # ---- outbox ----------------------------------------------------------
+
+    async def _flush_outbox(self) -> None:
+        for job in await asyncio.to_thread(self._open_jobs):
+            if job["job_id"] in self.unpublished:
+                continue
+            if self._backoff.get(job["job_id"], 0) > self.clock():
+                continue
+            if not await self._flush_job(job["job_id"]):
+                return
+
+    async def _flush_job(self, job_id: str) -> bool:
+        """Send head events for one job. Return False when the controller is offline."""
+        for _ in range(256):
+            events = await asyncio.to_thread(self.store.pending_events, job_id)
+            if not events:
+                return True
+            head = events[0]
+            key = head["request_key"]
+            try:
+                await asyncio.to_thread(self.store.mark_event_sent, job_id, key)
+            except StoreError:
+                continue
+            kind = head["event_kind"]
+            body = json.loads(head["payload_json"])
+            path = {
+                "ACK": f"/v1/assignments/{head['assignment_id']}/ack",
+                "RECONCILE": f"/v1/jobs/{job_id}/reconcile",
+                "RECEIPT": f"/v1/jobs/{job_id}/receipt",
+            }[kind]
+            try:
+                await self._call("POST", path, body=body, key=key)
+            except ControllerUnavailable:
+                return False
+            except ControllerError as exc:
+                if exc.retryable or exc.status == 401:
+                    self._backoff[job_id] = self.clock() + min(30, exc.retry_after or 2)
+                    return True
+                if kind == "RECONCILE" and exc.status == 409:
+                    # The controller has not seen this boot online yet. Retry after heartbeat.
+                    self._backoff[job_id] = self.clock() + 1
+                    self._next_heartbeat = 0
+                    return True
+                if kind == "RECEIPT" and exc.status == 409:
+                    self._backoff[job_id] = self.clock() + 2
+                    return True
+                # A stale ACK or a job the controller no longer accepts.
+                await asyncio.to_thread(self.store.complete_event, job_id, key)
+                if kind == "ACK" and exc.status == 409 and job_id in self.reconciled:
+                    # Re-announce the verified batches so availability stays in step.
+                    self.reconciled.discard(job_id)
+                    with suppress(StoreError):
+                        await asyncio.to_thread(self.store.announce, job_id)
+                if exc.status == 404 and kind != "ACK":
+                    await asyncio.to_thread(self.store.close_job, job_id)
+                    return True
+                continue
+            await asyncio.to_thread(self.store.complete_event, job_id, key)
+            if kind == "RECONCILE":
+                self.reconciled.add(job_id)
+            if kind == "RECEIPT":
+                self._next_status = 0
+        return True
+
+    # ---- assignments -----------------------------------------------------
+
+    async def _poll_assignments(self) -> None:
+        # Poll while a slot is free or a transfer runs, as the protocol requires.
+        if self._free("RX") <= 0 and self._free("TX") <= 0 and not self.workers:
+            return
+        sent_at = self.clock()
+        try:
+            snapshot = await self._call("GET", "/v1/devices/me/assignments")
+        except (ControllerUnavailable, ControllerError):
+            return
+        assignments = {
+            assignment["assignment_id"]: assignment
+            for assignment in snapshot.get("assignments", [])
+            if is_uuid4(assignment.get("assignment_id"))
+        }
+        for assignment_id, worker in list(self.workers.items()):
+            if assignment_id in assignments:
+                continue
+            if worker.task is None or worker.task.done():
+                del self.workers[assignment_id]
+            elif worker.phase in ("reserved", "preparing", "downloading", "sending"):
+                # The lease left the full snapshot: stop the transfer and discard staging.
+                worker.task.cancel()
+        for assignment_id, assignment in assignments.items():
+            worker = self.workers.get(assignment_id)
+            if worker is None:
+                await self._accept_assignment(assignment, sent_at)
+            else:
+                self._update_worker(worker, assignment, sent_at)
+
+    async def _accept_assignment(self, assignment: dict, sent_at: float) -> None:
+        role = assignment.get("role")
+        job_id = assignment.get("job_id")
+        batch_id = assignment.get("batch_id")
+        assignment_id = assignment["assignment_id"]
+        link = assignment.get("relay_profile")
+        if role not in ("RX", "TX") or not is_uuid4(job_id) or type(batch_id) is not int:
+            return
+        if role == "RX" and assignment.get("state") != "OFFERED":
+            return
+        job = await asyncio.to_thread(self.store.local_job, job_id)
+        if job is not None and self._active(job) and job_id not in self.reconciled:
+            return  # Wait until this job's reconcile snapshot reached the controller.
+        reason = None
+        if job is None or not self._active(job):
+            reason = "NO_SLOT"
+        elif job["manifest"].manifest_sha256() != assignment.get("manifest_sha256"):
+            reason = "NO_SLOT"
+        elif not 0 <= batch_id < len(job["manifest"].batches):
+            reason = "NO_SLOT"
+        elif link not in self.budgets or self.adapters(link) is None:
+            reason = "NO_SLOT"
+        elif self._free(role) <= 0:
+            reason = "NO_SLOT"
+        elif role == "RX" and job["role"] != "TARGET":
+            reason = "NO_SLOT"
+        elif role == "TX" and job["role"] == "TARGET" and not job["allow_forward"]:
+            reason = "NO_SLOT"
+        if reason is not None:
+            await self._report_failure(assignment_id, reason)
+            return
+        worker = Worker(assignment_id, role, job_id, batch_id, link)
+        self.workers[assignment_id] = worker
+        if role == "RX":
+            worker.task = asyncio.create_task(self._receive(worker, job))
+        else:
+            self._update_worker(worker, assignment, sent_at)
+
+    def _update_worker(self, worker: Worker, assignment: dict, sent_at: float) -> None:
+        if worker.role != "TX" or worker.task is not None:
+            return
+        code = assignment.get("croc_code")
+        remaining = assignment.get("lease_remaining_ms")
+        if assignment.get("state") != "RUNNING" or not isinstance(code, str) or type(remaining) is not int:
+            return
+        worker.croc_code = code
+        worker.lease_deadline = sent_at + remaining / 1000
+        worker.task = asyncio.create_task(self._send(worker))
+
+    async def _report_failure(self, assignment_id: str, code: str) -> None:
+        with suppress(ControllerUnavailable, ControllerError):
+            await self._call("POST", f"/v1/assignments/{assignment_id}/fail", body={"code": code},
+                             key=str(uuid4()))
+
+    def _check_budget(self, worker: Worker, batch_bytes: int) -> float:
+        """Return the adapter timeout in seconds or fail before spawning Croc."""
+        budget = self.budgets[worker.link]
+        now = self.clock()
+        remaining_lease_ms = max(0, math.floor((worker.lease_deadline - now) * 1000))
+        result = budget.evaluate(batch_bytes, remaining_lease_ms=remaining_lease_ms,
+                                 remaining_adapter_ms=budget.adapter_timeout_ms)
+        if not result.fits:
+            raise _LocalFailure("TRANSPORT_TIMEOUT")
+        return budget.adapter_timeout_ms / 1000
+
+    async def _receive(self, worker: Worker, job: dict) -> None:
+        segment = job["manifest"].batches[worker.batch_id]
+        committed = False
+        report = None
+        try:
+            worker.phase = "preparing"
+            staging = await asyncio.to_thread(self.store.begin_receive, worker.job_id, worker.batch_id,
+                                              worker.assignment_id)
+            sent_at = self.clock()
+            try:
+                ready = await self._call("POST", f"/v1/assignments/{worker.assignment_id}/ready",
+                                         key=worker.ready_key)
+            except ControllerError:
+                return
+            code, remaining = ready.get("croc_code"), ready.get("lease_remaining_ms")
+            if not isinstance(code, str) or type(remaining) is not int:
+                return
+            worker.lease_deadline = sent_at + remaining / 1000
+            timeout = self._check_budget(worker, segment.size)
+            adapter = self.adapters(worker.link)
+            worker.phase = "downloading"
+            await adapter.receive(
+                staging, code, batch=Batch(UUID(worker.assignment_id), segment.size, segment.sha256),
+                timeout=timeout, lease_deadline=worker.lease_deadline,
+            )
+            worker.phase = "verifying"
+            await asyncio.to_thread(self.store.commit_receive, worker.assignment_id)
+            committed = True
+        except asyncio.CancelledError:
+            await asyncio.to_thread(self.store.abort_receive, worker.assignment_id, state="CANCELED")
+            raise
+        except ControllerUnavailable:
+            pass
+        except (_LocalFailure, CrocError, StoreError) as exc:
+            report = failure_code(exc)
+            self.job_errors[worker.job_id] = str(getattr(exc, "code", exc))
+        except OSError:
+            report = "NO_SPACE"
+        finally:
+            self.workers.pop(worker.assignment_id, None)
+            if not committed:
+                with suppress(StoreError, OSError):
+                    await asyncio.to_thread(self.store.abort_receive, worker.assignment_id)
+        if report is not None:
+            await self._report_failure(worker.assignment_id, report)
+        if committed:
+            self.job_errors.pop(worker.job_id, None)
+            await self._maybe_publish(worker.job_id)
+            await self._flush_job(worker.job_id)
+            self.wake()
+
+    async def _send(self, worker: Worker) -> None:
+        report = None
+        context = None
+        entered = False
+        try:
+            job = await asyncio.to_thread(self.store.local_job, worker.job_id)
+            segment = job["manifest"].batches[worker.batch_id]
+            timeout = self._check_budget(worker, segment.size)
+            worker.phase = "sending"
+            context = self.store.tx_batch(worker.job_id, worker.batch_id, cancel_event=worker.cancel_event)
+            path = await asyncio.to_thread(context.__enter__)
+            entered = True
+            adapter = self.adapters(worker.link)
+            # Recheck after the store pinned the batch: preparing a source batch reads disk.
+            timeout = self._check_budget(worker, segment.size)
+            send = asyncio.create_task(adapter.send(
+                path, worker.croc_code,
+                batch=Batch(UUID(worker.assignment_id), segment.size, segment.sha256),
+                timeout=timeout, lease_deadline=worker.lease_deadline,
+            ))
+            try:
+                while not send.done():
+                    await asyncio.wait({send}, timeout=0.2)
+                    if worker.cancel_event.is_set() and not send.done():
+                        send.cancel()
+                await send
+            except asyncio.CancelledError:
+                if not send.done():
+                    send.cancel()
+                    with suppress(BaseException):
+                        await send
+                if worker.cancel_event.is_set():
+                    report = "CORRUPT"
+                else:
+                    raise
+        except (_LocalFailure, CrocError, StoreError) as exc:
+            report = failure_code(exc)
+        except OSError:
+            report = "TRANSPORT_TIMEOUT"
+        finally:
+            # Hold this assignment through the receiver's hash check and ACK.
+            # The controller can still list it as RUNNING after this send exits.
+            worker.phase = "awaiting_ack"
+            worker.croc_code = None
+            if entered:
+                with suppress(Exception):
+                    await asyncio.to_thread(context.__exit__, None, None, None)
+        if report is not None:
+            await self._report_failure(worker.assignment_id, report)
+        self.wake()
+
+    async def _maybe_publish(self, job_id: str) -> None:
+        job = await asyncio.to_thread(self.store.local_job, job_id)
+        if (
+            job is None or job["closed"] or job["role"] != "TARGET" or job["consent"] != "ACCEPT"
+            or job["delivery_state"] not in ("PLANNED", "PUBLISHING")
+            or len(job["inventory"]) != len(job["manifest"].batches)
+        ):
+            return
+        self.rechecking.add(job_id)
+        try:
+            await asyncio.to_thread(self.store.publish_delivery, job_id)
+        except StoreError as exc:
+            self.job_errors[job_id] = exc.args[0]
+        finally:
+            self.rechecking.discard(job_id)
+
+    # ---- status ----------------------------------------------------------
+
+    async def _refresh_status(self) -> None:
+        with suppress(ControllerUnavailable, ControllerError):
+            self.offers = (await self._call("GET", "/v1/offers")).get("offers", [])
+        with suppress(ControllerUnavailable, ControllerError):
+            self.pairs = (await self._call("GET", "/v1/pairs")).get("pairs", [])
+        for job in await asyncio.to_thread(self._open_jobs):
+            job_id = job["job_id"]
+            if job_id in self.unpublished:
+                continue
+            try:
+                status = await self._call("GET", f"/v1/jobs/{job_id}/status")
+            except ControllerUnavailable:
+                return
+            except ControllerError as exc:
+                if exc.status == 404:
+                    await asyncio.to_thread(self.store.close_job, job_id)
+                continue
+            self.statuses[job_id] = status
+            if status.get("state") != "OPEN":
+                await self._stop_job_workers(job_id)
+                await asyncio.to_thread(self.store.close_job, job_id)
+            elif job["role"] == "TARGET":
+                await self._maybe_publish(job_id)
+
+    async def _stop_job_workers(self, job_id: str) -> None:
+        for worker in list(self.workers.values()):
+            if worker.job_id == job_id and worker.task is not None:
+                worker.task.cancel()
+
+    # ---- local API actions ----------------------------------------------
+
+    async def enroll(self, enrollment_code: str, display_name: str) -> dict:
+        if self.credentials is not None:
+            raise AgentError("ALREADY_ENROLLED", "Thiết bị đã ghi danh.")
+        try:
+            response = await asyncio.to_thread(
+                self._anonymous.request, "POST", "/v1/devices/enroll",
+                body={"enrollment_code": enrollment_code, "display_name": display_name}, auth=False,
+            )
+        except ControllerUnavailable:
+            raise AgentError("CONTROLLER_UNAVAILABLE", "Không gọi được controller.", 503) from None
+        except ControllerError as exc:
+            raise AgentError("ENROLLMENT_FAILED", "Mã ghi danh không hợp lệ hoặc đã hết hạn.",
+                             400 if exc.status < 500 else 503) from None
+        body = response.body
+        credentials = Credentials(body["device_id"], body["device_token"], body["display_name"])
+        await asyncio.to_thread(save_credentials, self.store.root, credentials)
+        self.credentials = credentials
+        self.client = self._anonymous.with_token(credentials.device_token)
+        self._next_heartbeat = 0
+        self.wake()
+        return {"device_id": credentials.device_id, "display_name": credentials.display_name}
+
+    async def _action(self, method: str, path: str, *, body: object = None, key: str | None = None):
+        try:
+            return await self._call(method, path, body=body, key=key)
+        except ControllerUnavailable:
+            raise AgentError("CONTROLLER_UNAVAILABLE", "Không gọi được controller.", 503) from None
+        except ControllerError as exc:
+            raise AgentError(exc.code, exc.message, exc.status if exc.status < 500 else 503) from None
+
+    async def open_pair(self) -> dict:
+        result = await self._action("POST", "/v1/pairs", key=str(uuid4()))
+        self.open_pair_codes[result["pair_id"]] = result
+        self._next_status = 0
+        return result
+
+    async def claim_pair(self, pair_code: str) -> dict:
+        result = await self._action("POST", "/v1/pairs/claim", body={"pair_code": pair_code},
+                                    key=str(uuid4()))
+        self._next_status = 0
+        self.wake()
+        return result
+
+    async def decide_pair(self, pair_id: str, decision: str) -> dict:
+        result = await self._action("POST", f"/v1/pairs/{pair_id}/decision",
+                                    body={"decision": decision}, key=str(uuid4()))
+        self.open_pair_codes.pop(pair_id, None)
+        self._next_status = 0
+        self.wake()
+        return result
+
+    async def create_job(self, source: Path, target_device_ids: list[str]) -> dict:
+        if self.credentials is None:
+            raise AgentError("NOT_ENROLLED", "Ghi danh thiết bị trước.")
+        job_id = str(uuid4())
+        try:
+            manifest = await asyncio.to_thread(
+                self.store.import_source, job_id, self.credentials.device_id, source,
+                max_bytes=self.max_source_bytes, piece_size=self.piece_size, batch_size=self.batch_size,
+            )
+        except (StoreError, ValueError, OSError) as exc:
+            code = exc.args[0] if isinstance(exc, StoreError) else "SOURCE_NOT_AVAILABLE"
+            raise AgentError(code, "Không đọc được tệp nguồn.", 400) from None
+        self.unpublished[job_id] = {
+            "job_id": job_id, "manifest": json.loads(manifest.to_json()),
+            "target_device_ids": list(target_device_ids),
+        }
+        await self._publish(job_id)
+        return {"job_id": job_id, "published": job_id not in self.unpublished}
+
+    async def _publish(self, job_id: str) -> None:
+        # Creation from the API and retries from the agent loop share this queue.
+        async with self._publication_lock:
+            body = self.unpublished.get(job_id)
+            if body is None:
+                return
+            try:
+                await self._call("POST", "/v1/jobs", body=body, key=job_id)
+            except ControllerUnavailable:
+                self.job_errors[job_id] = "CONTROLLER_UNAVAILABLE"
+                return
+            except ControllerError as exc:
+                if exc.retryable:
+                    self.job_errors[job_id] = exc.code
+                    return
+                await asyncio.to_thread(self.store.close_job, job_id)
+                del self.unpublished[job_id]
+                raise AgentError(exc.code, exc.message or "Controller từ chối tạo lượt gửi.", exc.status) from None
+            await asyncio.to_thread(self.store.announce, job_id)
+            del self.unpublished[job_id]
+            self.job_errors.pop(job_id, None)
+            self._next_status = 0
+            self.wake()
+
+    async def _publish_pending(self) -> None:
+        for job_id in list(self.unpublished):
+            with suppress(AgentError):
+                await self._publish(job_id)
+
+    async def decide_offer(self, offer_id: str, decision: str, allow_forward: bool) -> dict:
+        if decision == "DECLINE":
+            result = await self._action("POST", f"/v1/offers/{offer_id}/decision",
+                                        body={"decision": "DECLINE"}, key=str(uuid4()))
+            self._next_status = 0
+            return result
+        if decision != "ACCEPT" or not isinstance(allow_forward, bool):
+            raise AgentError("INVALID_REQUEST", status=400)
+        try:
+            response = await self._call("GET", f"/v1/offers/{offer_id}", raw=True)
+        except ControllerUnavailable:
+            raise AgentError("CONTROLLER_UNAVAILABLE", "Không gọi được controller.", 503) from None
+        except ControllerError as exc:
+            raise AgentError(exc.code, exc.message, exc.status if exc.status < 500 else 503) from None
+        try:
+            verified = verify_offer_manifest(response.raw)
+        except OfferManifestError as exc:
+            raise AgentError(exc.code, "Manifest của lượt gửi không hợp lệ.", 409) from None
+        offer = response.body
+        if offer.get("state") != "PENDING" or offer.get("offer_id") != offer_id:
+            raise AgentError("STATE_CONFLICT", "Lượt gửi không còn chờ quyết định.")
+        job_id, source_id = offer.get("job_id"), offer.get("source_device_id")
+        if not is_uuid4(job_id) or not is_uuid4(source_id):
+            raise AgentError("INVALID_OFFER_PAYLOAD", status=409)
+        existing = await asyncio.to_thread(self.store.local_job, job_id)
+        if existing is not None and existing["consent"] == "ACCEPT":
+            key = existing["consent_request_key"]
+            allow_forward = existing["allow_forward"]
+            destination = Path(existing["delivery_path"])
+        elif existing is not None:
+            raise AgentError("STATE_CONFLICT", "Lượt gửi đã có quyết định khác trên máy này.")
+        else:
+            key = str(uuid4())
+            directory = self._download_directory()
+            destination = free_destination(directory, verified.manifest.name)
+        try:
+            await asyncio.to_thread(
+                self.store.register_target, job_id, source_id, offer_id, verified.manifest, destination,
+                consent_request_key=key, allow_forward=allow_forward,
+            )
+        except (StoreError, ValueError, OSError) as exc:
+            code = exc.args[0] if isinstance(exc, StoreError) else "DESTINATION_UNAVAILABLE"
+            raise AgentError(code, "Không chuẩn bị được vị trí lưu.", 409) from None
+        try:
+            result = await self._action("POST", f"/v1/offers/{offer_id}/decision", key=key, body={
+                "decision": "ACCEPT", "manifest_sha256": verified.manifest_sha256,
+                "allow_forward": allow_forward,
+            })
+        except AgentError as exc:
+            if exc.status in (404, 409, 410):
+                await asyncio.to_thread(self.store.withdraw_target, job_id)
+            raise
+        await asyncio.to_thread(self.store.announce, job_id)
+        await self._maybe_publish(job_id)
+        self._next_status = 0
+        self.wake()
+        return result
+
+    def _download_directory(self) -> Path:
+        if self.download_dir is not None:
+            directory = self.download_dir
+        else:
+            downloads = Path.home() / "Downloads"
+            directory = downloads if downloads.is_dir() else self.store.root / "received"
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        return directory
+
+    async def withdraw_offer(self, offer_id: str) -> dict:
+        job = next((job for job in await asyncio.to_thread(self.store.list_jobs, limit=200)
+                    if job["offer_id"] == offer_id), None)
+        if job is not None and job["consent"] == "ACCEPT" and not job["closed"]:
+            # Block local RX/TX before telling the controller.
+            await asyncio.to_thread(self.store.withdraw_target, job["job_id"])
+            await self._stop_job_workers(job["job_id"])
+        result = await self._action("POST", f"/v1/offers/{offer_id}/withdraw", key=str(uuid4()))
+        self._next_status = 0
+        self.wake()
+        return result
+
+    async def cancel_job(self, job_id: str) -> dict:
+        async with self._publication_lock:
+            if job_id in self.unpublished:
+                await asyncio.to_thread(self.store.close_job, job_id)
+                del self.unpublished[job_id]
+                return {"job_id": job_id, "state": "CANCELED"}
+        result = await self._action("POST", f"/v1/jobs/{job_id}/cancel", key=str(uuid4()))
+        await self._stop_job_workers(job_id)
+        await asyncio.to_thread(self.store.close_job, job_id)
+        self._next_status = 0
+        return result
+
+    # ---- snapshot for the UI --------------------------------------------
+
+    async def snapshot(self) -> dict:
+        """Build the view the loopback UI renders. It never includes tokens or Croc codes."""
+        jobs = await asyncio.to_thread(self.store.list_jobs, limit=50)
+        local_offers = {job["offer_id"]: job for job in jobs if job["offer_id"]}
+        offers = []
+        for offer in self.offers:
+            if offer.get("state") not in ("PENDING", "ACCEPTED"):
+                continue
+            local = local_offers.get(offer.get("offer_id"))
+            accepted_here = local is not None and local["consent"] == "ACCEPT"
+            offers.append({
+                "offer_id": offer.get("offer_id"), "source_name": offer.get("source_display_name"),
+                "file_name": offer.get("file_name"), "size_bytes": offer.get("size"),
+                "expires_at": offer.get("expires_at"),
+                "save_location": local["delivery_path"] if local is not None else None,
+                "reason": None, "state": offer.get("state"), "ui": "idle",
+                "allow_forward": bool(local["allow_forward"]) if local is not None else False,
+                "can_act": offer.get("state") == "PENDING" or accepted_here,
+            })
+        return {
+            "device": {
+                "enrolled": self.credentials is not None,
+                "device_id": self.credentials.device_id if self.credentials else None,
+                "display_name": (self.credentials.display_name if self.credentials
+                                 else self.default_display_name),
+                "controller": "online" if self.online else "offline",
+                "error": self.last_error,
+                "rx_slots": self.rx_slots, "tx_slots": self.tx_slots,
+                "rx_active": self.rx_slots - self._free("RX"),
+                "tx_active": self.tx_slots - self._free("TX"),
+                "links": sorted(self.budgets),
+            },
+            "pairs": [self._pair_view(pair) for pair in self.pairs],
+            "offers": offers,
+            "jobs": [self._job_view(job) for job in jobs if not job["closed"] or job["job_id"] in self.statuses],
+        }
+
+    def _pair_view(self, pair: dict) -> dict:
+        view = {key: pair.get(key) for key in ("pair_id", "state", "expires_at", "comparison_code",
+                                               "peer_device_id")}
+        mine = self.credentials.device_id if self.credentials else None
+        for side in ("initiator", "claimant"):
+            participant = pair.get(side)
+            if isinstance(participant, dict) and participant.get("device_id") != mine:
+                view["peer_name"] = participant.get("display_name")
+            if isinstance(participant, dict) and participant.get("device_id") == mine:
+                view["confirmed_by_me"] = participant.get("confirmed_at") is not None
+        opened = self.open_pair_codes.get(pair.get("pair_id"))
+        if opened is not None and pair.get("state") == "OPEN":
+            view["pair_code"] = opened.get("pair_code")
+        return view
+
+    def _job_view(self, job: dict) -> dict:
+        job_id = job["job_id"]
+        manifest = job["manifest"]
+        status = self.statuses.get(job_id, {})
+        activity = []
+        for worker in self.workers.values():
+            if worker.job_id != job_id:
+                continue
+            if worker.role == "RX":
+                activity.append("verifying" if worker.phase == "verifying" else "downloading")
+            elif job["role"] == "TARGET" and worker.phase == "sending":
+                activity.append("forwarding")
+        if job_id in self.rechecking and job["delivery_state"] in ("PLANNED", "PUBLISHING") \
+                and len(job["inventory"]) == len(manifest.batches):
+            activity.append("assembling")
+        state = status.get("state", "OPEN")
+        if job["role"] == "TARGET":
+            mine = status.get("target") or {}
+            receipt = "sent" if mine.get("receipt") else "pending"
+            file_verified = job["delivery_state"] == "PUBLISHED"
+            verified_bytes = job["verified_bytes"]
+            outcome = "complete" if receipt == "sent" and file_verified else (
+                "open" if state == "OPEN" else "partial")
+            results = None
+        else:
+            targets = status.get("targets") or []
+            receipt = "sent" if targets and all(target.get("receipt") for target in targets) else "pending"
+            file_verified = receipt == "sent"
+            verified_bytes = min((target.get("verified_bytes", 0) for target in targets), default=0)
+            outcome = {"OPEN": "open", "COMPLETE": "complete"}.get(state, "partial")
+            results = [{
+                "device_name": target.get("display_name"), "file_verified": bool(target.get("receipt")),
+                **({} if target.get("receipt") else {"reason": target.get("state")}),
+            } for target in targets]
+        missing = len(job["inventory"]) < len(manifest.batches)
+        if not self.online:
+            connection = "controller_offline"
+        elif job["role"] == "SOURCE" and any(target.get("connection") == "OFFLINE"
+                                             for target in status.get("targets") or []):
+            connection = "peer_offline"
+        elif job["role"] == "TARGET" and missing and state == "OPEN" and not activity \
+                and job["consent"] == "ACCEPT":
+            since = self._waiting_since.setdefault(job_id, self.clock())
+            connection = "waiting_source" if self.clock() - since >= WAITING_SOURCE_AFTER_S else "ok"
+        else:
+            self._waiting_since.pop(job_id, None)
+            connection = "ok"
+        progress = {
+            "job_id": job_id, "total_bytes": manifest.size,
+            "verified_bytes": min(verified_bytes, manifest.size), "activity": activity,
+            "connection": connection, "rechecking": job_id in self.rechecking, "receipt": receipt,
+            "file_verified": file_verified, "location": job["delivery_path"] if file_verified else None,
+            "eta": None, "outcome": outcome,
+        }
+        if results is not None and outcome == "partial":
+            progress["recipient_results"] = results
+        return {
+            "job_id": job_id, "role": job["role"], "file_name": manifest.name,
+            "state": state if job_id not in self.unpublished else "UNPUBLISHED",
+            "consent": job["consent"], "allow_forward": job["allow_forward"],
+            "error": self.job_errors.get(job_id), "progress": progress,
+        }

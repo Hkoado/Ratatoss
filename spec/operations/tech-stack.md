@@ -46,6 +46,39 @@ Tiến trình đọc biến trực tiếp từ môi trường. [.env.example](..
 
 Khi triển khai loader, kiểm tra kiểu, miền giá trị, quan hệ giữa các timeout và điều kiện đường dẫn lúc khởi động. Chỉ bật role đã có đủ cấu hình hợp lệ. Giới hạn upload, kích thước manifest, dung lượng staging và ngân sách disk/CPU/đường truyền dùng profile của bản đóng gói và phải được chốt trước ca đo. Mặc định tắt nhân bản dự phòng và SafeExit. Các giá trị 30/180 giây và timeout adapter cần hiệu chỉnh bằng số đo, theo [giao thức](../../docs/control-protocol.md) và [kế hoạch](../../plan/ASTRA_PLAN.md).
 
+## Cấu hình Node Agent
+
+`ratatoss serve --config node.toml` bật Agent. Không có `--config` thì Node đọc `RATATOSS_NODE_CONFIG`, rồi `node.toml` trong thư mục dữ liệu. Không có tệp nào thì Node chạy chế độ starter. Đường dẫn tương đối tính từ thư mục chứa TOML. Tên link phải trùng link trong cấu hình controller, vì assignment mang tên link ở `relay_profile`.
+
+Controller và Agent giữ các profile có thể chở dữ liệu qua relay ở trạng thái tắt trong bản tích hợp này. Ghi danh, ghép cặp, tạo offer và xác nhận nhận tệp vẫn hoạt động. Kiểm thử lịch cố định dùng link mô phỏng. Mở đường dữ liệu thật sau khi có xác minh quyền chuyển relay của từng đích theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md).
+
+```toml
+[controller]
+url = "https://controller.lab:9443"   # HTTPS, không có thông tin xác thực hay đường dẫn
+ca_file = "ratatoss-ca.pem"            # Bỏ trống để dùng kho CA của hệ điều hành
+display_name = "Node B"
+
+[transfer]
+rx_slots = 1
+tx_slots = 1                           # 0 tắt hướng tương ứng
+download_dir = "D:\\Ratatoss\\Nhan"    # Mặc định là thư mục Downloads của tài khoản
+max_source_bytes = 68719476736
+
+[croc]
+executable = "C:\\Program Files\\Ratatoss\\croc.exe"
+
+[links.lab-lan]
+relay = "192.168.1.10:9009"
+password_file = "relay-lab-lan.pass"   # Tệp chỉ tài khoản chạy Node đọc được
+min_goodput_bps = 8000000
+setup_ms = 2200
+verify_commit_ms = 400
+margin_ms = 500
+adapter_timeout_ms = 180000
+```
+
+Trong bộ cài Windows, có thể bỏ `[croc]` để launcher dùng `croc.exe` đi kèm. Lệnh CLI chạy từ mã nguồn cần khai báo đường dẫn tuyệt đối của executable khi có link. Agent dùng ngân sách của link để kiểm lease còn lại ngay trước khi mở Croc, cùng cách tính với [preflight lease](../../ratatoss/lease_profile.py). Adapter Croc được dựng khi link được dùng lần đầu và tự kiểm binary ghim. Token thiết bị nằm trong `controller-credentials.json` quyền `0600` cạnh `node.sqlite3`. UI không bao giờ nhận token, mật khẩu relay hay mã Croc.
+
 ## Topology và ngân sách lease của controller
 
 Cấu hình TOML của controller khai báo tuyến theo UUID thiết bị, giới hạn tổng số phiên và số phiên đồng thời trên mỗi link. Một link cũng là ID relay profile mà Node nhận trong assignment. Mỗi chiều cần được khai báo riêng. Ví dụ dùng hồ sơ 64 MiB của cổng 0 cho Windows loopback. Đường dẫn benchmark được tính từ thư mục chứa TOML.

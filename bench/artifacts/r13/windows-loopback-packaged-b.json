@@ -1,0 +1,121 @@
+{
+  "status": "pass",
+  "started": "2026-11-30T11:50:11+07:00",
+  "commit": "dfd96e23663bf15670d4b39c37a1dc6759f6d89e",
+  "os": "Windows-11-10.0.22631-SP0",
+  "python": "3.14.2",
+  "scope": "One Windows host; synthetic Croc payload via localhost only. Relay approvals are recorded by the harness for the B/C test roles.",
+  "input": {
+    "croc_sha256": "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e",
+    "fixture_sha256": "cdf2287f633d6558a33bcdbbfd6428708c8f869b3fc4ffb3cca88366703a353c",
+    "fixture_bytes": 134217728,
+    "fixture": "a-128mib.bin"
+  },
+  "packaged_B": {
+    "executable_sha256": "845dc1ad1db8a9b85d70db2e75e9a3f91ed4e1c7278acf1ee2f09872bb8a4209",
+    "bundled_croc_sha256": "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
+  },
+  "profile": {
+    "controller": "HTTPS loopback",
+    "node_api": "HTTP loopback",
+    "data_path": "relay loopback",
+    "croc": "v11.6.5",
+    "batch_profile": "R0.2/64",
+    "slots_per_node": {
+      "rx": 1,
+      "tx": 1
+    },
+    "max_sessions": 2,
+    "nodes": [
+      "A",
+      "B",
+      "C"
+    ],
+    "physical_hosts": 1
+  },
+  "paired": [
+    "A-B",
+    "A-C",
+    "B-C"
+  ],
+  "source": "browser_upload_api",
+  "local_test_relay_approval": [
+    "B",
+    "C"
+  ],
+  "destinations": {
+    "B": {
+      "sha256": "cdf2287f633d6558a33bcdbbfd6428708c8f869b3fc4ffb3cca88366703a353c",
+      "bytes": 134217728,
+      "receipt_observed_after_first_consent_ms": 19363
+    },
+    "C": {
+      "sha256": "cdf2287f633d6558a33bcdbbfd6428708c8f869b3fc4ffb3cca88366703a353c",
+      "bytes": 134217728,
+      "receipt_observed_after_first_consent_ms": 28270
+    }
+  },
+  "acked_batch_routes": [
+    {
+      "from": "B",
+      "to": "C",
+      "batch": 0,
+      "outcome": "ACKED"
+    },
+    {
+      "from": "A",
+      "to": "C",
+      "batch": 1,
+      "outcome": "ACKED"
+    },
+    {
+      "from": "A",
+      "to": "B",
+      "batch": 0,
+      "outcome": "ACKED"
+    },
+    {
+      "from": "A",
+      "to": "B",
+      "batch": 1,
+      "outcome": "ACKED"
+    }
+  ],
+  "assignment_state_counts": {
+    "ACKED": 4
+  },
+  "reopened_tab_verified": true,
+  "trace": {
+    "A": [
+      {
+        "role": "tx",
+        "code": "ok",
+        "exit": 0
+      },
+      {
+        "role": "tx",
+        "code": "ok",
+        "exit": 0
+      },
+      {
+        "role": "tx",
+        "code": "ok",
+        "exit": 0
+      }
+    ],
+    "C": [
+      {
+        "role": "rx",
+        "code": "ok",
+        "exit": 0
+      },
+      {
+        "role": "rx",
+        "code": "ok",
+        "exit": 0
+      }
+    ]
+  },
+  "started_processes_closed": true,
+  "finished": "2026-11-30T11:51:06+07:00"
+}

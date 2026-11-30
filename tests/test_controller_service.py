@@ -76,7 +76,7 @@ class ControllerServiceTests(pairing_tests.ControllerTestCase):
         self.runtime = ControllerRuntime(
             self.db_path, ControllerConfig(FixedSchedule(self.routes, {"loopback": 2}, 2),
                                            {"loopback": profile}),
-            clock=self.clock,
+            clock=self.clock, enable_synthetic_links=True,
         )
         app = create_service(self.runtime, pair_code_key=pairing_tests.CODE_KEY, tick_seconds=60)
         return pairing_tests.ControllerServer(self.db_path, self.clock, app=app)

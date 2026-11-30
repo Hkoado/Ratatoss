@@ -2,14 +2,14 @@
 
 import sqlite3
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 
 from ..database import open_database
 from .config import ControllerConfig
-from .leases import SessionCodes, reset_connections
+from .leases import LeaseProfile, SessionCodes, reset_connections
 from .registry import Registry, SlotReport
 from .schedule import issue_assignments
 
@@ -20,13 +20,20 @@ def wall_clock_ms() -> int:
 
 class ControllerRuntime:
     def __init__(self, database: Path, config: ControllerConfig,
-                 *, clock: Callable[[], int] = wall_clock_ms):
+                 *, clock: Callable[[], int] = wall_clock_ms, enable_synthetic_links: bool = False):
         self.database = database
         self.config = config
+        self._enable_synthetic_links = enable_synthetic_links
         self.clock = clock
         self.codes = SessionCodes()
         self._writer = Lock()
         self._slot_reports: dict[str, SlotReport] = {}
+
+    @property
+    def dispatch_profiles(self) -> Mapping[str, LeaseProfile]:
+        # Existing profiles permit relay payload. ADR 0003 gates them until
+        # the destination's relay authorization can be checked per assignment.
+        return self.config.lease_profiles if self._enable_synthetic_links else {}
 
     def connect(self) -> sqlite3.Connection:
         return open_database(self.database, "controller")
@@ -50,6 +57,6 @@ class ControllerRuntime:
 
     def tick(self) -> list[str]:
         with self.transaction() as registry:
-            issued = issue_assignments(registry, self.config.schedule, self.config.lease_profiles)
+            issued = issue_assignments(registry, self.config.schedule, self.dispatch_profiles)
             self.codes.discard_expired(registry.now_ms)
         return issued

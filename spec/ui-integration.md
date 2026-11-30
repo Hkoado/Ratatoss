@@ -13,6 +13,8 @@ Khi triển khai giao diện thật, dùng UI Kit làm chuẩn hình thức và 
 
 Dùng runtime và điểm vào hiện tại của dự án cho đến khi có quyết định kiến trúc mới. Các màn hình cần dữ liệu thật phải đọc trạng thái từ Node. Hiển thị dữ liệu mô phỏng với nhãn **DEMO**, và chỉ hiển thị **Đã xác minh** khi có xác nhận theo hợp đồng. Luồng mở web từ bản cài tuân theo [đặc tả bộ cài Windows](operations/windows-installer.md).
 
+Màn **Gửi** lấy một tệp từ bộ chọn của trình duyệt và gửi nội dung theo luồng qua API loopback. Node kiểm giới hạn byte và chỗ trống trước khi nhập, tạo bản chụp đã kiểm hash rồi mới công bố lượt gửi cho các đích đã chọn. Tệp nhập tạm được dọn sau khi xử lý. [Brief v1.3 §6.1](../docs/source/Ratatoss_Project_Brief_v1.3.md#61-một-ứng-dụng-giao-diện-web-chạy-tại-máy) · [UX §Gửi](../docs/ux.md#gửi)
+
 ## Màn Nhận và Tiến độ (#70)
 
 Mở trực tiếp [`ratatoss/static/preview/transfer.html`](../ratatoss/static/preview/transfer.html)
@@ -63,5 +65,9 @@ trong snapshot mới nếu muốn khôi phục lựa chọn đó.
   và lý do dưới dạng văn bản. Hai renderer chỉ hiển thị snapshot và phát sự kiện.
 - Wheel lấy hai asset dùng thật từ glob `static/*`. Hai tệp dưới
   `static/preview/` nằm ngoài glob này. PyInstaller của macOS chép cả
-  thư mục `ratatoss/static/`, gồm preview **DEMO**. Các route hiện tại của
-  starter phục vụ `/` và `/style.css`.
+  thư mục `ratatoss/static/`, gồm preview **DEMO**. Node phục vụ `/`,
+  `/style.css`, `/app.js`, `/transfer-ui.css` và `/transfer-ui.js` cùng origin.
+  [`app.js`](../ratatoss/static/app.js) đọc `GET /api/state` mỗi giây, giữ một
+  vùng DOM riêng cho từng `offer_id` và `job_id`, rồi chuyển hai sự kiện của
+  renderer thành `POST /api/offers/{offer_id}/decision` và
+  `POST /api/offers/{offer_id}/withdraw` theo [API loopback](api/README.md#api-loopback-của-node).

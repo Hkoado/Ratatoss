@@ -58,10 +58,15 @@ def is_uuid4(value: object) -> bool:
     return parsed.version == 4 and str(parsed) == value
 
 
-def validate_job(payload: dict, *, max_targets: int) -> tuple[Manifest, list[str]]:
+def validate_job(payload: dict, *, max_targets: int) -> tuple[Manifest, list[str], str | None]:
+    """Return the manifest, targets and the source's optional proposed job ID."""
     try:
-        if payload.keys() != {"manifest", "target_device_ids"}:
+        if payload.keys() not in ({"manifest", "target_device_ids"},
+                                  {"job_id", "manifest", "target_device_ids"}):
             raise ValueError("Invalid job fields")
+        job_id = payload.get("job_id")
+        if "job_id" in payload and not is_uuid4(job_id):
+            raise ValueError("Invalid job ID")
         targets = payload["target_device_ids"]
         if (
             not isinstance(targets, list)
@@ -75,7 +80,7 @@ def validate_job(payload: dict, *, max_targets: int) -> tuple[Manifest, list[str
             raise ValueError("File size exceeds storage limit")
     except ValueError as exc:
         raise RegistryError(400) from exc
-    return manifest, targets
+    return manifest, targets, job_id
 
 
 class Registry:
@@ -102,10 +107,17 @@ class Registry:
         return cursor.execute(sql, parameters).fetchone()
 
     def create_job(self, source_id: str, manifest: Manifest, targets: list[str],
-                   active_pair_id: Callable[[sqlite3.Connection, str, str], str | None]) -> dict:
-        """Resolve every target using the identity module under the write lock."""
+                   active_pair_id: Callable[[sqlite3.Connection, str, str], str | None],
+                   job_id: str | None = None) -> dict:
+        """Resolve every target using the identity module under the write lock.
+
+        A source may propose the job ID under which it already stored the
+        snapshot. An ID that is already in use is a conflict.
+        """
         if not targets or len(set(targets)) != len(targets) or source_id in targets:
             raise RegistryError(400)
+        if job_id is not None and self.row("SELECT 1 FROM jobs WHERE job_id = ?", (job_id,)):
+            raise RegistryError(409)
 
         pairs = []
         for target_id in targets:
@@ -117,7 +129,7 @@ class Registry:
 
         canonical = manifest.canonical_bytes()
         digest = sha256(canonical).digest()
-        job_id = str(uuid4())
+        job_id = job_id or str(uuid4())
         self.db.execute(
             "INSERT INTO jobs (job_id, source_device_id, manifest_canonical, manifest_sha256, "
             "file_sha256, size_bytes, created_at_ms, state) VALUES (?, ?, ?, ?, ?, ?, ?, 'OPEN')",

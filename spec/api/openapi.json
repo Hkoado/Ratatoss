@@ -1292,7 +1292,8 @@
                     "x-example-file": "examples/heartbeat-response.json",
                     "value": {
                       "server_time": "2026-11-18T12:00:02Z",
-                      "connection": "ONLINE"
+                      "connection": "ONLINE",
+                      "reconcile_required": false
                     }
                   }
                 }
@@ -2378,6 +2379,10 @@
       "JobRequest": {
         "type": "object",
         "properties": {
+          "job_id": {
+            "$ref": "#/components/schemas/Id",
+            "description": "Optional ID proposed by the source. The Node stores its durable snapshot under this ID before publishing. An ID already in use returns 409."
+          },
           "manifest": {
             "$ref": "#/components/schemas/Manifest"
           },
@@ -2685,11 +2690,16 @@
           "connection": {
             "type": "string",
             "const": "ONLINE"
+          },
+          "reconcile_required": {
+            "type": "boolean",
+            "description": "True when this heartbeat started a new connection epoch. The Node must reconcile each open job before it receives assignments or sends ACK and receipt."
           }
         },
         "required": [
           "server_time",
-          "connection"
+          "connection",
+          "reconcile_required"
         ],
         "additionalProperties": false
       },
