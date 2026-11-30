@@ -24,6 +24,12 @@ from .lease_profile import evaluate_lease_budget
 
 CROC_VERSION = "11.6.5"
 WINDOWS_X64_SHA256 = "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
+# Croc built by packaging/croc-direct with the direct-only patches (#89).
+DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.1"
+DIRECT_ONLY_WINDOWS_X64_SHA256 = "cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944"
+# Reasons the direct-only profile reports for the target's UI (#9, ADR 0003).
+DIRECT_ONLY_REASONS = ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_UNAVAILABLE", "DIRECT_PATH_LOST",
+                       "RELAY_PAYLOAD_DETECTED")
 COMMON_FLAGS = ("--disable-clipboard", "--no-update-check")
 MAX_BATCH_BYTES = 128 * 1024 * 1024
 CrocTransport = Literal["relay", "derp", "auto"]
@@ -36,6 +42,11 @@ class TailcatSummary:
     streams: int
     sent: int
     received: int
+    # Present with the direct-only build. WireGuard bytes handed to DERP and
+    # packets withheld from DERP or a peer relay. Disco traffic is excluded.
+    derp_data_bytes: int | None = None
+    relay_blocked_packets: int | None = None
+    direct_only: bool | None = None
 
 
 class _PayloadProgress:
@@ -43,9 +54,21 @@ class _PayloadProgress:
 
     _frame = re.compile(rb"^\s*(?:1/1 )?batch-[^\r\n]*?\s+(\d{1,3})%\s*\|")
     _summary = re.compile(
-        rb"\bTailcat transport summary: path=(direct|derp|relay|mixed|unknown) "
+        rb"\bTailcat transport summary: path=(direct|derp|relay|mixed|unknown|connecting) "
         rb"streams=([0-9]{1,3}) setup=[0-9.hmsu\xc2\xb5]{1,32} sent=([0-9]{1,20}) "
-        rb"received=([0-9]{1,20})(?=\s|$)"
+        rb"received=([0-9]{1,20})(?: derp_data_bytes=([0-9]{1,20}) "
+        rb"relay_blocked_packets=([0-9]{1,20}) direct_only=(true|false))?(?=\s|$)"
+    )
+    _counters = re.compile(
+        rb"\bTailcat relay counters: derp_data_bytes=([0-9]{1,20}) "
+        rb"relay_blocked_packets=[0-9]{1,20} direct_only=(?:true|false)(?=\s|$)"
+    )
+    # Only these fixed phrases are matched. The raw line is never kept.
+    _reasons = (
+        (re.compile(rb"direct-only unsupported by peer|direct-only requires Tailcat on both peers"),
+         "DIRECT_ONLY_UNSUPPORTED"),
+        (re.compile(rb"\bTailcat transport: direct path lost\b"), "DIRECT_PATH_LOST"),
+        (re.compile(rb"\bTailcat [a-z ]{1,40} failed:"), "DIRECT_PATH_UNAVAILABLE"),
     )
 
     def __init__(self, *, observe_progress: bool = True, observe_tailcat: bool = False):
@@ -55,12 +78,30 @@ class _PayloadProgress:
         self.last = None
         self.first_percent = None
         self.tailcat = None
+        self.reason = None
+        self.relay_payload_detected = False
 
     def feed(self, frame: bytes, observed: float, *, complete: bool = True):
         if self.observe_tailcat and complete and (summary := self._summary.search(frame)):
+            extended = summary[5] is not None
             self.tailcat = TailcatSummary(
                 summary[1].decode("ascii"), int(summary[2]), int(summary[3]), int(summary[4]),
+                derp_data_bytes=int(summary[5]) if extended else None,
+                relay_blocked_packets=int(summary[6]) if extended else None,
+                direct_only=summary[7] == b"true" if extended else None,
             )
+            if extended and int(summary[5]) > 0:
+                self.relay_payload_detected = True
+        if self.observe_tailcat and complete:
+            counters = self._counters.search(frame)
+            if counters and int(counters[1]) > 0:
+                self.relay_payload_detected = True
+            # A terminal loss overrides an earlier setup diagnostic.
+            for pattern, reason in self._reasons:
+                if pattern.search(frame):
+                    if self.reason is None or reason == "DIRECT_PATH_LOST":
+                        self.reason = reason
+                    break
         if not self.observe_progress:
             return
         match = self._frame.match(frame)
@@ -118,12 +159,19 @@ class RelayProfile:
     margin_ms: int
     transport: CrocTransport = field(default="relay", kw_only=True)
     no_compress: bool = field(default=False, kw_only=True)
+    # ADR 0003: carry file data only over a verified direct path. Needs the
+    # patched Croc from packaging/croc-direct on both peers.
+    direct_only: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
         if self.transport not in ("relay", "derp", "auto"):
             raise ValueError("Expected relay, derp or auto for Croc transport")
         if type(self.no_compress) is not bool:
             raise ValueError("Expected no_compress to be a boolean")
+        if type(self.direct_only) is not bool:
+            raise ValueError("Expected direct_only to be a boolean")
+        if self.direct_only and self.transport != "derp":
+            raise ValueError("The direct-only profile requires transport derp")
         host, _, port = self.endpoint.rpartition(":")
         try:
             ipaddress.IPv4Address(host)
@@ -252,16 +300,25 @@ class CrocAdapter:
             raise self._io_error(exc) from None
         self._verify_binary()
 
+    def _expected_binary(self) -> tuple[str, str, tuple[str, ...]]:
+        """Return the pinned digest, version and extra flags for this profile."""
+        if self.relay.direct_only:
+            if not DIRECT_ONLY_WINDOWS_X64_SHA256:
+                raise CrocError("CROC_DIRECT_ONLY_NOT_PINNED")
+            return DIRECT_ONLY_WINDOWS_X64_SHA256, DIRECT_ONLY_VERSION, ("--direct-only",)
+        return WINDOWS_X64_SHA256, CROC_VERSION, ()
+
     def _verify_binary(self) -> None:
         if os.name != "nt" or self.executable.suffix.lower() != ".exe":
             raise CrocError("CROC_PLATFORM_UNSUPPORTED")
+        digest, version, extra_flags = self._expected_binary()
         try:
             _check_path(self.executable, directory=False)
-            if sha256_file(self.executable) != WINDOWS_X64_SHA256:
+            if sha256_file(self.executable) != digest:
                 raise CrocError("CROC_DIGEST_MISMATCH")
             checks = (
-                (("--version",), (f"croc version {CROC_VERSION}",)),
-                (("--help",), (*COMMON_FLAGS, "--relay", "--yes", "--throttleUpload")),
+                (("--version",), (f"croc version {version}",)),
+                (("--help",), (*COMMON_FLAGS, "--relay", "--yes", "--throttleUpload", *extra_flags)),
                 (("send", "--help"), ("--no-local", "--transport")),
                 (("relay", "--help"), ("--host", "--ports")),
             )
@@ -288,6 +345,8 @@ class CrocAdapter:
             common.append("--no-compress")
         if self.relay.transport != "relay":
             common.append("--debug")
+        if self.relay.direct_only:
+            common.append("--direct-only")
         common.extend(("--relay", self.relay.endpoint))
         if role == "tx":
             return [*common, "send", "--no-local", "--transport", self.relay.transport, batch.filename]
@@ -536,10 +595,28 @@ class CrocAdapter:
             first_progress_percent=output.first_percent,
             tailcat_summary=output.tailcat,
         )
+        if self.relay.direct_only:
+            error = self._direct_only_outcome(error, output)
         if error:
             error.process = result
             raise error
         return result
+
+    @staticmethod
+    def _direct_only_outcome(error, output):
+        """Name the observed reason, and never accept a run that used a relay."""
+        summary = output.tailcat
+        if output.relay_payload_detected:
+            return CrocError("RELAY_PAYLOAD_DETECTED")
+        if output.reason == "DIRECT_PATH_LOST":
+            return CrocError("DIRECT_PATH_LOST")
+        if error is not None:
+            if output.reason is not None and error.code in ("CROC_EXIT_NONZERO", "TRANSPORT_TIMEOUT"):
+                return CrocError(output.reason)
+            return error
+        if summary is None or summary.direct_only is not True or summary.derp_data_bytes != 0:
+            return CrocError("DIRECT_PATH_UNAVAILABLE")
+        return None
 
     @staticmethod
     def _io_error(exc: OSError) -> CrocError:

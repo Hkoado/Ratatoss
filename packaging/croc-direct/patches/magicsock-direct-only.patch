@@ -1,0 +1,77 @@
+diff --git a/wgengine/magicsock/endpoint.go b/wgengine/magicsock/endpoint.go
+index f4304fe..fedb21f 100644
+--- a/wgengine/magicsock/endpoint.go
++++ b/wgengine/magicsock/endpoint.go
+@@ -1130,6 +1130,23 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
+ 	de.lastSendAny = now
+ 	de.mu.Unlock()
+ 
++	if ratatossDirectOnly.Load() {
++		// Ratatoss direct-only: WireGuard packets never take DERP or a peer
++		// relay. Disco messages keep using DERP to find a direct path, and the
++		// pings above keep running while packets are withheld.
++		if !udpAddr.isDirect() {
++			udpAddr = epAddr{}
++		}
++		if derpAddr.IsValid() || !udpAddr.ap.IsValid() {
++			ratatossBlockedPackets.Add(int64(len(buffs)))
++		}
++		derpAddr = netip.AddrPort{}
++		if !udpAddr.ap.IsValid() {
++			// Behave like packet loss so WireGuard retries once a direct path exists.
++			return nil
++		}
++	}
++
+ 	if !udpAddr.ap.IsValid() && !derpAddr.IsValid() {
+ 		// Make a last ditch effort to see if we have a DERP route for them. If
+ 		// they contacted us over DERP and we don't know their UDP endpoints or
+@@ -1194,6 +1211,7 @@ func (de *endpoint) send(buffs [][]byte, offset int) error {
+ 				allOk = false
+ 			}
+ 		}
++		ratatossDERPDataBytes.Add(int64(txBytes))
+ 
+ 		if update := de.c.connCounter.Load(); update != nil {
+ 			update(0, netip.AddrPortFrom(de.nodeAddr, 0), derpAddr, len(buffs), txBytes, false)
+diff --git a/wgengine/magicsock/ratatoss_direct.go b/wgengine/magicsock/ratatoss_direct.go
+new file mode 100644
+index 0000000..15a66ff
+--- /dev/null
++++ b/wgengine/magicsock/ratatoss_direct.go
+@@ -0,0 +1,35 @@
++// Ratatoss direct-only policy for croc's Tailcat data plane. Not part of
++// upstream Tailscale. See the Ratatoss ADR 0003.
++
++package magicsock
++
++import "sync/atomic"
++
++var (
++	ratatossDirectOnly     atomic.Bool
++	ratatossDERPDataBytes  atomic.Int64
++	ratatossBlockedPackets atomic.Int64
++)
++
++// SetRatatossDirectOnly makes every endpoint in this process send WireGuard
++// packets only to a direct UDP address. DERP stays available for disco.
++func SetRatatossDirectOnly(enabled bool) {
++	ratatossDirectOnly.Store(enabled)
++}
++
++// RatatossCounterSnapshot is a process-wide view of relay use for WireGuard data.
++type RatatossCounterSnapshot struct {
++	DirectOnly     bool
++	DERPDataBytes  int64
++	BlockedPackets int64
++}
++
++// RatatossCounters returns the WireGuard bytes handed to DERP and the packets
++// withheld from DERP or a peer relay.
++func RatatossCounters() RatatossCounterSnapshot {
++	return RatatossCounterSnapshot{
++		DirectOnly:     ratatossDirectOnly.Load(),
++		DERPDataBytes:  ratatossDERPDataBytes.Load(),
++		BlockedPackets: ratatossBlockedPackets.Load(),
++	}
++}
