@@ -888,7 +888,7 @@ class NodeAgent:
                 "connection": connection, "rechecking": False,
                 "receipt": "sent" if verified else "pending", "file_verified": verified, "location": None,
                 "eta": None, "outcome": "complete" if verified else (
-                    "open" if state in ("PENDING", "ACCEPTED") else "partial"),
+                    "open" if state in ("PENDING", "ACCEPTED") else "closed"),
             },
         }
 
@@ -914,14 +914,19 @@ class NodeAgent:
             file_verified = job["delivery_state"] == "PUBLISHED"
             verified_bytes = job["verified_bytes"]
             outcome = "complete" if receipt == "sent" and file_verified else (
-                "open" if state == "OPEN" else "partial")
+                "open" if state == "OPEN" else "closed")
             results = None
         else:
             targets = status.get("targets") or []
             receipt = "sent" if targets and all(target.get("receipt") for target in targets) else "pending"
             file_verified = receipt == "sent"
             verified_bytes = min((target.get("verified_bytes", 0) for target in targets), default=0)
-            outcome = {"OPEN": "open", "COMPLETE": "complete"}.get(state, "partial")
+            outcome = {"OPEN": "open", "COMPLETE": "complete"}.get(state)
+            if outcome is None:
+                if any(target.get("receipt") for target in targets):
+                    outcome = "partial"
+                else:
+                    outcome = "canceled" if state == "CANCELED" else "no_delivery"
             results = [{
                 "device_name": target.get("display_name"), "file_verified": bool(target.get("receipt")),
                 **({} if target.get("receipt") else {"reason": target.get("state")}),
