@@ -14,12 +14,14 @@ spec.loader.exec_module(e2e)
 DIGEST = "a" * 64
 
 
-def side(exit_code=0, *, path="direct", derp=0, enabled=True, markers=()):
+def side(exit_code=0, *, path="direct", derp=0, blocked=0, enabled=True, markers=(), counters=True):
     summary = None if path is None else {
         "path": path, "streams": 8, "sent": 0, "received": 0, "derp_data_bytes": derp,
-        "relay_blocked_packets": 0, "direct_only": enabled,
+        "relay_blocked_packets": blocked, "direct_only": enabled,
     }
-    return {"exit_code": exit_code, "summary": summary, "markers": list(markers)}
+    reported = {"derp_data_bytes": derp, "relay_blocked_packets": blocked, "direct_only": enabled}
+    return {"exit_code": exit_code, "summary": summary, "counters": reported if counters else None,
+            "markers": list(markers)}
 
 
 class ExpectationTests(unittest.TestCase):
@@ -38,11 +40,21 @@ class ExpectationTests(unittest.TestCase):
         self.assertFalse(e2e.expectations("direct", relayed, DIGEST)["path_direct"])
 
     def test_blocked_direct_path_must_fail_without_relay_bytes(self):
-        failed = {"tx": side(1, path=None), "rx": side(1, path="connecting"), "received_sha256": None}
+        failed = {"tx": side(1, path=None, blocked=3), "rx": side(1, path=None, blocked=5),
+                  "received_sha256": None}
         self.assertTrue(all(e2e.expectations("no-direct-path", failed, DIGEST).values()))
         delivered = {"tx": side(), "rx": side(derp=10), "received_sha256": DIGEST}
         checks = e2e.expectations("no-direct-path", delivered, DIGEST)
         self.assertFalse(checks["transfer_failed"] or checks["zero_relay_bytes"])
+        # Missing counters are not evidence of zero relay bytes.
+        silent = {"tx": side(1, path=None, counters=False), "rx": side(1, path=None, blocked=5),
+                  "received_sha256": None}
+        checks = e2e.expectations("no-direct-path", silent, DIGEST)
+        self.assertFalse(checks["counters_reported"] or checks["zero_relay_bytes"])
+
+    def test_failure_counters_line_is_parsed(self):
+        line = "Tailcat relay counters: derp_data_bytes=0 relay_blocked_packets=31 direct_only=true"
+        self.assertEqual(e2e.COUNTERS.search(line).groups(), ("0", "31", "true"))
 
     def test_baseline_and_unsupported_peer(self):
         baseline = {"tx": side(path="derp", derp=4096, enabled=False), "rx": side(path="derp", enabled=False),

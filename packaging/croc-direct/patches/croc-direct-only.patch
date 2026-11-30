@@ -89,16 +89,17 @@ index 86724c0..5aca70f 100644
  		return err
 diff --git a/src/croc/ratatoss_direct.go b/src/croc/ratatoss_direct.go
 new file mode 100644
-index 0000000..7232da6
+index 0000000..3602b39
 --- /dev/null
 +++ b/src/croc/ratatoss_direct.go
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,44 @@
 +package croc
 +
 +import (
 +	"errors"
 +	"time"
 +
++	log "github.com/schollz/croc/v11/src/logger"
 +	"github.com/schollz/croc/v11/src/tailcattransport"
 +)
 +
@@ -120,6 +121,14 @@ index 0000000..7232da6
 +
 +func enableRatatossDirectOnly() {
 +	tailcattransport.EnableDirectOnly(ratatossDirectLossGrace)
++}
++
++// logRatatossRelayCounters records relay use when no bundle summary follows,
++// for example when Tailcat setup fails before streams open.
++func logRatatossRelayCounters() {
++	counters := tailcattransport.DirectOnlyCounters()
++	log.Debugf("Tailcat relay counters: derp_data_bytes=%d relay_blocked_packets=%d direct_only=%t",
++		counters.DERPDataBytes, counters.BlockedPackets, counters.Enabled)
 +}
 +
 +func (c *Client) ratatossPolicy() string {
@@ -147,7 +156,7 @@ index 35a957c..2048a54 100644
  	return b.closeErr
  }
 diff --git a/src/croc/tailcat_negotiation.go b/src/croc/tailcat_negotiation.go
-index c84a157..349689e 100644
+index c84a157..4dac04e 100644
 --- a/src/croc/tailcat_negotiation.go
 +++ b/src/croc/tailcat_negotiation.go
 @@ -195,6 +195,9 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
@@ -180,6 +189,14 @@ index c84a157..349689e 100644
  	if c.Options.IsSender {
  		return c.Options.Transport == TransportAuto
  	}
+@@ -342,6 +351,7 @@ func (c *Client) tailcatPathEvent(status string) {
+ func (c *Client) tailcatError(stage string, err error, tokenValue string) error {
+ 	safeErr := redact.Error(err, tokenValue, c.Options.SharedSecret)
+ 	log.Debugf("Tailcat %s failed: %v", stage, safeErr)
++	logRatatossRelayCounters()
+ 	return fmt.Errorf("%w: %s: %w", ErrDERPConnection, stage, safeErr)
+ }
+ 
 diff --git a/src/pakekey/pakekey.go b/src/pakekey/pakekey.go
 index 73e5fcd..1863be5 100644
 --- a/src/pakekey/pakekey.go

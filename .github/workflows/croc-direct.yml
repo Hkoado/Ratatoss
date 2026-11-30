@@ -33,13 +33,28 @@ jobs:
           python3 packaging/croc-direct/build.py
           --work "$RUNNER_TEMP/croc-direct-src"
           --out "$RUNNER_TEMP/croc-direct-dist"
-          --check-pins
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: croc-direct-binaries
           path: ${{ runner.temp }}/croc-direct-dist
           if-no-files-found: ignore
+
+  pins:
+    name: Compare with pinned digests
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: croc-direct-binaries
+          path: ${{ runner.temp }}/croc-direct-dist
+      - name: Check reproducible digests
+        run: python3 packaging/croc-direct/build.py --check-manifest "$RUNNER_TEMP/croc-direct-dist/manifest.json"
 
   e2e:
     name: Direct-only transfer on one host

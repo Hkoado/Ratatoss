@@ -5,6 +5,7 @@ modules, apply the magicsock patch to the vendored Tailscale tree, vet and test
 the patched packages, then build reproducible Windows and Linux binaries.
 
     python packaging/croc-direct/build.py --work <empty dir> --out <dist dir> [--check-pins]
+    python packaging/croc-direct/build.py --check-manifest <dist dir>/manifest.json
 
 Requires git and the Go toolchain named in GO_VERSION on PATH. The script only
 uses the standard library so CI can run it with the runner's Python.
@@ -95,13 +96,42 @@ def build(source: Path, out: Path) -> dict[str, dict]:
     return results
 
 
+def compare_pins(manifest: dict) -> int:
+    """Compare a build manifest with this checkout's patches and pinned digests."""
+    problems = []
+    patches = {path.name: sha256(path) for path in sorted(PATCHES.glob("*.patch"))}
+    if manifest.get("patches") != patches:
+        problems.append("the manifest was built from other patches")
+    for key, expected in (("croc_commit", CROC_COMMIT), ("go", GO_VERSION), ("version", VERSION)):
+        if manifest.get(key) != expected:
+            problems.append(f"{key} is {manifest.get(key)!r}, expected {expected!r}")
+    binaries = manifest.get("binaries", {})
+    for name, pinned in PINNED_SHA256.items():
+        built = binaries.get(name, {}).get("sha256")
+        if not pinned:
+            problems.append(f"{name} has no pinned digest yet (built {built})")
+        elif built != pinned:
+            problems.append(f"{name} built {built}, pinned {pinned}")
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    if not problems:
+        print("Build matches the pinned digests")
+    return 1 if problems else 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--work", type=Path, required=True, help="Empty directory for the source tree")
-    parser.add_argument("--out", type=Path, required=True, help="Directory for binaries and the manifest")
+    parser.add_argument("--check-manifest", type=Path,
+                        help="Only compare an existing manifest.json with the pins and exit")
+    parser.add_argument("--work", type=Path, help="Empty directory for the source tree")
+    parser.add_argument("--out", type=Path, help="Directory for binaries and the manifest")
     parser.add_argument("--check-pins", action="store_true",
                         help="Fail when a pinned digest differs from the build")
     args = parser.parse_args()
+    if args.check_manifest is not None:
+        return compare_pins(json.loads(args.check_manifest.read_text(encoding="utf-8")))
+    if args.work is None or args.out is None:
+        parser.error("--work and --out are required to build")
     work = args.work.resolve()
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
@@ -119,14 +149,8 @@ def main() -> int:
     }
     (args.out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(manifest, indent=2))
-    mismatched = [name for name, result in results.items()
-                  if PINNED_SHA256[name] and PINNED_SHA256[name] != result["sha256"]]
-    unpinned = [name for name in results if not PINNED_SHA256[name]]
-    if mismatched:
-        print(f"Digest differs from the pin: {', '.join(mismatched)}", file=sys.stderr)
-    if unpinned:
-        print(f"No pinned digest yet: {', '.join(unpinned)}", file=sys.stderr)
-    return 1 if args.check_pins and (mismatched or unpinned) else 0
+    status = compare_pins(manifest)
+    return status if args.check_pins else 0
 
 
 if __name__ == "__main__":

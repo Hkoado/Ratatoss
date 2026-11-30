@@ -17,7 +17,7 @@ Workflow [Croc direct-only](../../.github/workflows/croc-direct.yml) chạy khi 
 
 1. [build.py](build.py) clone Croc tại commit đã ghim, kiểm Go `go1.27.3`, áp bản vá Croc, chạy `go mod vendor`, rồi áp bản vá magicsock vào `vendor/tailscale.com`.
 2. Chạy `go vet` cho các gói đã sửa cùng test của chúng, và test Go mới cho ràng buộc chính sách PAKE và ngưỡng mất đường trực tiếp.
-3. Dựng `windows-amd64/croc.exe` và `linux-amd64/croc` với `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`. Ghi `manifest.json` gồm commit, toolchain, SHA-256 của bản vá và từng binary. `--check-pins` báo lỗi khi digest khác `PINNED_SHA256` hoặc chưa ghim.
+3. Dựng `windows-amd64/croc.exe` và `linux-amd64/croc` với `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`. Ghi `manifest.json` gồm commit, toolchain, SHA-256 của bản vá và từng binary. Job `pins` chạy `build.py --check-manifest` để so manifest với bản vá trong checkout và `PINNED_SHA256`, báo lỗi khi lệch hoặc chưa ghim.
 4. [e2e.py](e2e.py) chạy bốn ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, và peer thiếu khả năng bị từ chối ở bước PAKE. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
 
 Digest đã ghim của bản dựng hiện tại:

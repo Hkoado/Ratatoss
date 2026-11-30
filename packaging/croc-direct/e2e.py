@@ -9,7 +9,8 @@ Raw Croc output carries the session code, so only parsed fields are reported.
 Cases:
 - direct: both peers direct-only. The file arrives and no WireGuard byte goes to DERP.
 - no-direct-path: the receiver cannot use direct UDP. The transfer fails, the
-  receiver has no file and both peers report zero WireGuard bytes on DERP.
+  receiver has no file, both peers report their relay counters with zero
+  WireGuard bytes on DERP, and packets were withheld from the relay.
 - relay-baseline: same network limit without direct-only. Croc delivers over
   DERP and the counter shows those bytes, which proves it measures relay payload.
 - unsupported-peer: only the sender asks for direct-only. The sender stops at
@@ -35,6 +36,9 @@ SUMMARY = re.compile(
     r"Tailcat transport summary: path=(\w+) streams=(\d+) setup=\S+ sent=(\d+) received=(\d+) "
     r"derp_data_bytes=(\d+) relay_blocked_packets=(\d+) direct_only=(true|false)"
 )
+COUNTERS = re.compile(
+    r"Tailcat relay counters: derp_data_bytes=(\d+) relay_blocked_packets=(\d+) direct_only=(true|false)"
+)
 MARKERS = {
     "unsupported_peer": "direct-only unsupported by peer",
     "direct_path_lost": "Tailcat transport: direct path lost",
@@ -58,6 +62,7 @@ class Peer:
 
     def __init__(self, argv: list[str], cwd: Path, env: dict):
         self.summary = None
+        self.counters = None
         self.markers = set()
         self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -72,6 +77,10 @@ class Peer:
                     self.summary = {"path": path, "streams": int(streams), "sent": int(sent),
                                     "received": int(received), "derp_data_bytes": int(derp),
                                     "relay_blocked_packets": int(blocked), "direct_only": enabled == "true"}
+                if match := COUNTERS.search(line):
+                    derp, blocked, enabled = match.groups()
+                    self.counters = {"derp_data_bytes": int(derp), "relay_blocked_packets": int(blocked),
+                                     "direct_only": enabled == "true"}
                 for name, marker in MARKERS.items():
                     if (marker.search(line) if isinstance(marker, re.Pattern) else marker in line):
                         self.markers.add(name)
@@ -87,7 +96,14 @@ class Peer:
             self.reader.join(timeout=5)
 
     def report(self, exit_code):
-        return {"exit_code": exit_code, "summary": self.summary, "markers": sorted(self.markers)}
+        # The bundle summary carries the counters when streams opened. Otherwise
+        # Croc logs them when Tailcat setup fails.
+        counters = self.counters
+        if self.summary is not None:
+            counters = {key: self.summary[key] for key in ("derp_data_bytes", "relay_blocked_packets",
+                                                           "direct_only")}
+        return {"exit_code": exit_code, "summary": self.summary, "counters": counters,
+                "markers": sorted(self.markers)}
 
 
 def run_case(name: str, case: dict, croc: Path, fixture: Path, work: Path) -> dict:
@@ -132,10 +148,13 @@ def expectations(name: str, result: dict, digest: str) -> dict[str, bool]:
             "direct_only_enabled": all(side["summary"] and side["summary"]["direct_only"] for side in (tx, rx)),
         }
     if name == "no-direct-path":
+        counters = [side["counters"] for side in (tx, rx)]
         return {
             "transfer_failed": tx["exit_code"] != 0 or rx["exit_code"] != 0,
             "no_complete_file": result["received_sha256"] != digest,
-            "zero_relay_bytes": no_relay_bytes,
+            "counters_reported": all(item is not None and item["direct_only"] for item in counters),
+            "zero_relay_bytes": all(item is not None and item["derp_data_bytes"] == 0 for item in counters),
+            "packets_withheld": any(item is not None and item["relay_blocked_packets"] > 0 for item in counters),
         }
     if name == "relay-baseline":
         return {
