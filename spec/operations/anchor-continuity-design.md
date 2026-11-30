@@ -29,7 +29,7 @@ rank(member) = (designated && online, source && online,
                 full_verified, verified_count, device_id)
 ```
 
-Chỉ xét thành viên online, có danh sách thành viên của job (ADR 0004) và đã reconcile trong epoch hiện hành. Không dùng IP, SSID hay độ trễ.
+Chỉ xét thành viên online, còn quyền theo job, có phiên bản danh sách đã phát chứa chính mình (ADR 0004) và đã reconcile trong epoch hiện hành, gồm nguồn, đích `ACCEPTED` và đích `VERIFIED` đã đồng ý chuyển tiếp khi job còn mở. `full_verified` đúng khi thành viên có toàn bộ batch đã xác minh, bất kể `ACCEPTED` hay `VERIFIED`; thứ tự giống bảng hạng ở ADR 0005 mục 2. Không dùng IP, SSID hay độ trễ.
 
 ## 4. Trình tự bàn giao
 

@@ -21,11 +21,11 @@
 | --- | --- |
 | 1 | Anchor được chỉ định đã có hiệu lực, còn online |
 | 2 | Máy nguồn còn online |
-| 3 | Đích `ACCEPTED` có toàn bộ batch đã xác minh |
+| 3 | Đích có toàn bộ batch đã xác minh: `ACCEPTED`, hoặc `VERIFIED` đã đồng ý chuyển tiếp khi job còn mở |
 | 4 | Đích `ACCEPTED`, nhiều batch đã xác minh hơn |
-| 5 | Thành viên còn lại của job |
+| 5 | Thành viên còn lại có quyền theo job |
 
-Hòa hạng phá bằng `device_id` tăng dần. Không dùng IP, SSID, subnet hay độ trễ đo được. Ứng viên phải có danh sách thành viên của job theo ADR 0004.
+Hòa hạng phá bằng `device_id` tăng dần. Không dùng IP, SSID, subnet hay độ trễ đo được. Ứng viên phải còn quyền theo job và có phiên bản danh sách đã phát chứa chính mình theo ADR 0004: nguồn, đích `ACCEPTED`, hoặc đích `VERIFIED` đã đồng ý chuyển tiếp khi job còn mở. Đích `VERIFIED` không đồng ý chuyển tiếp đã hết quyền theo job nên không làm ứng viên.
 
 3. **Tiếp quản tự động**: anchor phát advertise mỗi `RATATOSS_HEARTBEAT_S` (5 giây). Thành viên coi anchor vắng khi không nhận advertise quá `OFFLINE_AFTER_S` (20 giây). Ứng viên hạng cao nhất phát claim `epoch + 1`, chờ `CLAIM_GRACE_S` (đề xuất 5 giây, **chưa hiệu chỉnh**), hết grace mà không có claim cao hơn thì thành `ACTIVE`. Không cần đa số. Thời gian tiếp quản dự kiến `OFFLINE_AFTER_S + CLAIM_GRACE_S` ≈ 25 giây, chưa đo. Anchor đổi mạng và nối lại trước `OFFLINE_AFTER_S` thì giữ nguyên vai trò và lease.
 4. **Fencing**: lease mang `(job_id, anchor_epoch, anchor_device_id)`. Thứ tự giữa hai anchor so theo cặp `(anchor_epoch, rank_key)`, với `rank_key` là giá trị ghi trong claim đã thắng. Thành viên chỉ nhận lease từ anchor có cặp cao nhất đã thấy; lease của anchor thấp hơn bị từ chối, kể cả khi cùng epoch. Anchor `ACTIVE` thấy advertise có cặp cao hơn thì xuống `DEPUTY`, ngừng cấp lease, hủy lease chưa chạy; lease đang chạy của nó được bên thắng xử lý như lease cũ ở mục 5. ACK muộn và receipt giữ quy tắc hiện hành; hash batch và SHA-256 toàn tệp là chân lý.
@@ -87,6 +87,7 @@ PR này chỉ thêm tệp trong `spec/`, không sửa `docs/`, `plan/` hay hợp
 | Mất bằng chứng mốc vắng | thành viên vừa được đánh dấu `OFFLINE` sau bàn giao; thời gian đã vắng bắt đầu từ 0, offer còn đủ hạn chờ |
 | Anchor chỉ định chưa đủ điều kiện | B được chỉ định nhưng còn `PENDING` hoặc từ chối: nguồn điều phối, B không nhận lease vai trò anchor; B chấp nhận và có trong danh sách đã phát thì chỉ định có hiệu lực |
 | Hủy hợp lệ và cờ hủy giả sau bàn giao | Áp dụng `CANCELED` khi thành viên chuyển tiếp bằng chứng khớp `cancel_commitment`, nguồn vắng; từ chối cờ hủy của thành viên khi thiếu hoặc sai bằng chứng, tiếp tục cấp lease |
+| Đích đã `VERIFIED` khi anchor mất | B đã gửi receipt, đồng ý chuyển tiếp; C còn `ACCEPTED` và thiếu batch; A mất: B tiếp quản (hạng 3) |
 | Anchor mất sau khi nhận lệnh hủy | B lưu `CANCELED` rồi mất trước khi C, D xác nhận: B chưa trả thành công, A gửi lại hủy cho C; C không cấp lease cho job. B mất sau khi C, D xác nhận: C tiếp quản, áp dụng `CANCELED` từ reconcile, không cấp lease |
 | Quay lại sát hạn | quay lại ngay trước hạn: tiếp tục phần thiếu; ngay sau hạn: offer `CANCELED`; ghi mốc offline đã lưu và mốc quay lại |
 | Đổi anchor với relay | offer `ACCEPTED` thiếu xác nhận relay hoặc profile đã đổi: relay bị chặn tới khi đích xác nhận lại; byte relay, payload qua DERP bằng 0 |
