@@ -1,0 +1,425 @@
+diff --git a/src/cli/cli.go b/src/cli/cli.go
+index ab249b0..011fe5a 100644
+--- a/src/cli/cli.go
++++ b/src/cli/cli.go
+@@ -209,6 +209,7 @@ func newApp() *cli.App {
+ 		&cli.BoolFlag{Name: "disable-clipboard", Usage: "disable copy to clipboard"},
+ 		&cli.BoolFlag{Name: "extended-clipboard", Usage: "copy full command with secret as env variable to clipboard"},
+ 		&cli.BoolFlag{Name: "no-update-check", Usage: "skip the update check on send and receive", EnvVars: []string{"CROC_NO_UPDATE_CHECK"}},
++		&cli.BoolFlag{Name: "direct-only", Usage: "Ratatoss: carry file data only over a verified direct Tailcat path (sender needs --transport derp)"},
+ 		&cli.StringFlag{Name: "revoke", Usage: "revoke a stored transfer using its local sender receipt"},
+ 		&cli.StringFlag{Name: "multicast", Value: "239.255.255.250", Usage: "multicast address to use for local discovery"},
+ 		&cli.StringFlag{Name: "curve", Value: "p256", Usage: "choose an encryption curve (" + strings.Join(pake.AvailableCurves(), ", ") + ")"},
+@@ -681,6 +682,7 @@ func send(c *cli.Context) (err error) {
+ 		ExtendedClipboard: c.Bool("extended-clipboard"),
+ 		NoUpdateCheck:     c.Bool("no-update-check"),
+ 		Transport:         transport,
++		DirectOnly:        c.Bool("direct-only"),
+ 	}
+ 	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
+ 		crocOptions.RelayAddress6 = ""
+@@ -704,6 +706,9 @@ func send(c *cli.Context) (err error) {
+ 	if crocOptions.OnlyLocal && crocOptions.Transport != croc.TransportAuto {
+ 		return errors.New("--transport must be auto for local-only transfers")
+ 	}
++	if crocOptions.DirectOnly && crocOptions.Transport != croc.TransportDERP {
++		return errors.New("--direct-only requires --transport derp")
++	}
+ 	if crocOptions.ShowQrCode && crocOptions.Transport == croc.TransportDERP {
+ 		return errors.New("--transport derp cannot be combined with --qrcode")
+ 	}
+@@ -1005,6 +1010,7 @@ func receive(c *cli.Context) (err error) {
+ 		ExtendedClipboard: c.Bool("extended-clipboard"),
+ 		NoUpdateCheck:     c.Bool("no-update-check"),
+ 		Transport:         croc.TransportAuto,
++		DirectOnly:        c.Bool("direct-only"),
+ 	}
+ 	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
+ 		crocOptions.RelayAddress6 = ""
+diff --git a/src/croc/croc.go b/src/croc/croc.go
+index 86724c0..5aca70f 100644
+--- a/src/croc/croc.go
++++ b/src/croc/croc.go
+@@ -132,6 +132,9 @@ type Options struct {
+ 	ExtendedClipboard bool
+ 	NoUpdateCheck     bool
+ 	Transport         TransportMode `json:",omitempty"`
++	// DirectOnly is the Ratatoss policy: file data only over a verified direct
++	// Tailcat UDP path, never over DERP, a peer relay or the croc relay.
++	DirectOnly bool `json:",omitempty"`
+ }
+ 
+ // TransportMode controls how a sender selects the file-data connection after
+@@ -252,6 +255,7 @@ type Client struct {
+ 	peerChunkedFileInfo        bool
+ 	peerStagedTransport        bool
+ 	peerImplicitTailcatReady   bool
++	peerRatatossDirectOnly     bool
+ 	incomingFileManifest       *incomingFileManifest
+ 	tailcat                    tailcatClientState
+ 	transportSelectionReceived bool
+@@ -408,6 +412,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
+ 	defer func() { err = redact.Error(err, ops.SharedSecret) }()
+ 	c = new(Client)
+ 	c.startup.start()
++	if ops.DirectOnly {
++		enableRatatossDirectOnly()
++	}
+ 	c.exactHashPending = -1
+ 	c.exactHashResults = make(map[int]bool)
+ 	if transport == nil {
+@@ -2791,6 +2798,10 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
+ 	c.peerChunkedFileInfo = supportsFeature(m.Features, chunkedFileInfoFeature)
+ 	c.peerStagedTransport = supportsFeature(m.Features, stagedTransportFeature)
+ 	c.peerImplicitTailcatReady = supportsFeature(m.Features, implicitTailcatReadyFeature)
++	c.peerRatatossDirectOnly = supportsFeature(m.Features, ratatossDirectOnlyFeature)
++	if c.Options.DirectOnly && !c.peerRatatossDirectOnly {
++		return pakeHandshakeError{err: errRatatossDirectOnlyUnsupported}
++	}
+ 	c.bundles.peerHandshake = supportsFeature(m.Features, bundle.Feature)
+ 	c.bundles.peerNative = c.bundles.peerHandshake && supportsFeature(m.Features, bundle.NativeFeature)
+ 	if c.pakeConfirmationPending || c.Key != nil {
+@@ -2885,6 +2896,7 @@ func (c *Client) derivePakeKeys(salt []byte) error {
+ 		Initiator: c.pakeInitiator,
+ 		Responder: c.pakeResponder,
+ 		Salt:      salt,
++		Policy:    c.ratatossPolicy(),
+ 	})
+ 	if err != nil {
+ 		return err
+diff --git a/src/croc/ratatoss_direct.go b/src/croc/ratatoss_direct.go
+new file mode 100644
+index 0000000..7232da6
+--- /dev/null
++++ b/src/croc/ratatoss_direct.go
+@@ -0,0 +1,35 @@
++package croc
++
++import (
++	"errors"
++	"time"
++
++	"github.com/schollz/croc/v11/src/tailcattransport"
++)
++
++// Ratatoss direct-only policy (ADR 0003 of the Ratatoss project).
++//
++// The feature is advertised in the PAKE message so a peer without it gets a
++// clear error. The policy is also bound into the confirmed PAKE transcript, so
++// a peer that does not enforce the same policy fails key confirmation before
++// any data channel opens. Each side enforces the policy locally in magicsock.
++const (
++	ratatossDirectOnlyFeature = "ratatoss-direct-only-v1"
++	ratatossDirectOnlyPolicy  = "ratatoss-direct-only-v1"
++	// ratatossDirectLossGrace is how long an open bundle may lack a direct path
++	// before the transfer stops. Packets are withheld from relays meanwhile.
++	ratatossDirectLossGrace = 10 * time.Second
++)
++
++var errRatatossDirectOnlyUnsupported = errors.New("direct-only unsupported by peer")
++
++func enableRatatossDirectOnly() {
++	tailcattransport.EnableDirectOnly(ratatossDirectLossGrace)
++}
++
++func (c *Client) ratatossPolicy() string {
++	if c.Options.DirectOnly {
++		return ratatossDirectOnlyPolicy
++	}
++	return ""
++}
+diff --git a/src/croc/tailcat_data_transport.go b/src/croc/tailcat_data_transport.go
+index 35a957c..2048a54 100644
+--- a/src/croc/tailcat_data_transport.go
++++ b/src/croc/tailcat_data_transport.go
+@@ -123,8 +123,11 @@ func (b *tailcatDataBundle) Close() error {
+ 		if b.cleanup != nil {
+ 			b.closeErr = b.cleanup()
+ 		}
+-		log.Debugf("Tailcat transport summary: path=%s streams=%d setup=%s sent=%d received=%d",
+-			stats.Path, stats.StreamCount, stats.SetupDuration, stats.BytesSent, stats.BytesReceived)
++		counters := tailcattransport.DirectOnlyCounters()
++		log.Debugf("Tailcat transport summary: path=%s streams=%d setup=%s sent=%d received=%d "+
++			"derp_data_bytes=%d relay_blocked_packets=%d direct_only=%t",
++			stats.Path, stats.StreamCount, stats.SetupDuration, stats.BytesSent, stats.BytesReceived,
++			counters.DERPDataBytes, counters.BlockedPackets, counters.Enabled)
+ 	})
+ 	return b.closeErr
+ }
+diff --git a/src/croc/tailcat_negotiation.go b/src/croc/tailcat_negotiation.go
+index c84a157..349689e 100644
+--- a/src/croc/tailcat_negotiation.go
++++ b/src/croc/tailcat_negotiation.go
+@@ -195,6 +195,9 @@ func (c *Client) activateSecureChannel(attempt *transferAttemptState) (err error
+ 	if c.Options.Transport == TransportDERP && !c.tailcat.peerCapable {
+ 		return fmt.Errorf("--transport derp requires a Tailcat-capable peer")
+ 	}
++	if c.Options.DirectOnly && !(localTailcat && c.tailcat.peerCapable) {
++		return fmt.Errorf("direct-only requires Tailcat on both peers")
++	}
+ 	if localTailcat && c.tailcat.peerCapable {
+ 		if c.Options.IsSender {
+ 			if c.Options.Transport == TransportAuto && c.peerStagedTransport {
+@@ -218,6 +221,9 @@ func (c *Client) pakeFeatures() []string {
+ 	if c.Options.IsSender && c.Options.Transport == TransportDERP {
+ 		features = append(features, tailcatRequiredFeature)
+ 	}
++	if c.Options.DirectOnly {
++		features = append(features, ratatossDirectOnlyFeature)
++	}
+ 	return features
+ }
+ 
+@@ -232,6 +238,9 @@ func (c *Client) localTailcatSupported() bool {
+ }
+ 
+ func (c *Client) tailcatFallbackAllowed() bool {
++	if c.Options.DirectOnly {
++		return false
++	}
+ 	if c.Options.IsSender {
+ 		return c.Options.Transport == TransportAuto
+ 	}
+diff --git a/src/pakekey/pakekey.go b/src/pakekey/pakekey.go
+index 73e5fcd..1863be5 100644
+--- a/src/pakekey/pakekey.go
++++ b/src/pakekey/pakekey.go
+@@ -37,6 +37,10 @@ type Context struct {
+ 	Initiator []byte
+ 	Responder []byte
+ 	Salt      []byte
++	// Policy, when non-empty, is bound into the transcript so both peers
++	// confirm the same transfer policy (Ratatoss direct-only) before any data
++	// channel opens. An empty Policy keeps the upstream transcript unchanged.
++	Policy string
+ }
+ 
+ // Keys contains the traffic key and the role-specific confirmation tags.
+@@ -93,7 +97,7 @@ func Derive(sharedKey []byte, context Context) (Keys, error) {
+ 	}
+ 	version := make([]byte, 8)
+ 	binary.LittleEndian.PutUint64(version, ProtocolVersion)
+-	transcript := frame(
++	fields := [][]byte{
+ 		[]byte(transcriptDomain),
+ 		version,
+ 		[]byte(context.Purpose),
+@@ -104,7 +108,11 @@ func Derive(sharedKey []byte, context Context) (Keys, error) {
+ 		context.Initiator,
+ 		context.Responder,
+ 		context.Salt,
+-	)
++	}
++	if context.Policy != "" {
++		fields = append(fields, []byte("policy"), []byte(context.Policy))
++	}
++	transcript := frame(fields...)
+ 
+ 	material := make([]byte, 96)
+ 	if _, err = io.ReadFull(hkdf.New(sha256.New, sharedKey, context.Salt, transcript), material); err != nil {
+diff --git a/src/pakekey/ratatoss_policy_test.go b/src/pakekey/ratatoss_policy_test.go
+new file mode 100644
+index 0000000..ec386bc
+--- /dev/null
++++ b/src/pakekey/ratatoss_policy_test.go
+@@ -0,0 +1,43 @@
++package pakekey
++
++import (
++	"bytes"
++	"testing"
++)
++
++func ratatossContext(policy string) Context {
++	return Context{
++		Purpose:   PurposeTransfer,
++		Room:      "room",
++		Curve:     "p256",
++		Initiator: []byte("initiator"),
++		Responder: []byte("responder"),
++		Salt:      bytes.Repeat([]byte{7}, SaltSize),
++		Policy:    policy,
++	}
++}
++
++func TestRatatossPolicyIsBoundIntoConfirmation(t *testing.T) {
++	shared := bytes.Repeat([]byte{1}, 32)
++	plain, err := Derive(shared, ratatossContext(""))
++	if err != nil {
++		t.Fatal(err)
++	}
++	direct, err := Derive(shared, ratatossContext("ratatoss-direct-only-v1"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	again, err := Derive(shared, ratatossContext("ratatoss-direct-only-v1"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if Confirm(plain.ConfirmationA, direct.ConfirmationA) || Confirm(plain.ConfirmationB, direct.ConfirmationB) {
++		t.Fatal("a peer without the policy must fail key confirmation")
++	}
++	if bytes.Equal(plain.EncryptionKey, direct.EncryptionKey) {
++		t.Fatal("the policy must change the traffic key")
++	}
++	if !Confirm(direct.ConfirmationA, again.ConfirmationA) || !Confirm(direct.ConfirmationB, again.ConfirmationB) {
++		t.Fatal("peers with the same policy must confirm each other")
++	}
++}
+diff --git a/src/tailcattransport/bundle_supported.go b/src/tailcattransport/bundle_supported.go
+index 20ea539..57a1bc3 100644
+--- a/src/tailcattransport/bundle_supported.go
++++ b/src/tailcattransport/bundle_supported.go
+@@ -129,10 +129,27 @@ func (b *Bundle) Connections() []net.Conn {
+ func (b *Bundle) watchPath() {
+ 	ticker := time.NewTicker(250 * time.Millisecond)
+ 	defer ticker.Stop()
++	lastDirect := time.Now()
+ 	for {
+ 		select {
+ 		case <-ticker.C:
+ 			b.updatePath()
++			grace := directOnlyLossGrace()
++			if grace <= 0 {
++				continue
++			}
++			now := time.Now()
++			if b.path.get() == "direct" {
++				lastDirect = now
++			} else if directPathLost(lastDirect, now, grace) {
++				// Ratatoss direct-only: packets were withheld from relays while the
++				// path was missing. Stop instead of waiting for the lease to expire.
++				if b.path.events != nil {
++					b.path.events("direct path lost")
++				}
++				_ = b.Close()
++				return
++			}
+ 		case <-b.stopStatus:
+ 			return
+ 		}
+diff --git a/src/tailcattransport/ratatoss_direct.go b/src/tailcattransport/ratatoss_direct.go
+new file mode 100644
+index 0000000..425c31c
+--- /dev/null
++++ b/src/tailcattransport/ratatoss_direct.go
+@@ -0,0 +1,28 @@
++package tailcattransport
++
++import (
++	"sync/atomic"
++	"time"
++)
++
++// DirectOnlyStats reports the Ratatoss direct-only counters of this process.
++type DirectOnlyStats struct {
++	Enabled bool
++	// DERPDataBytes counts WireGuard bytes handed to DERP. It stays zero while
++	// direct-only is enabled; disco and DERP keepalives are not included.
++	DERPDataBytes int64
++	// BlockedPackets counts WireGuard packets withheld from DERP or a peer relay.
++	BlockedPackets int64
++}
++
++var directOnlyGrace atomic.Int64
++
++// directPathLost reports whether a bundle lacked a direct path for longer
++// than grace. A zero grace disables the check.
++func directPathLost(lastDirect, now time.Time, grace time.Duration) bool {
++	return grace > 0 && now.Sub(lastDirect) > grace
++}
++
++func directOnlyLossGrace() time.Duration {
++	return time.Duration(directOnlyGrace.Load())
++}
+diff --git a/src/tailcattransport/ratatoss_direct_supported.go b/src/tailcattransport/ratatoss_direct_supported.go
+new file mode 100644
+index 0000000..4d64aa8
+--- /dev/null
++++ b/src/tailcattransport/ratatoss_direct_supported.go
+@@ -0,0 +1,25 @@
++//go:build !croc_no_tailcat && (linux || windows || darwin || freebsd || openbsd)
++
++package tailcattransport
++
++import (
++	"time"
++
++	"tailscale.com/wgengine/magicsock"
++)
++
++// EnableDirectOnly withholds WireGuard packets from DERP and peer relays in
++// this process and stops a bundle that loses its direct path for longer than grace.
++func EnableDirectOnly(grace time.Duration) {
++	magicsock.SetRatatossDirectOnly(true)
++	directOnlyGrace.Store(int64(grace))
++}
++
++// DirectOnlyCounters returns the process-wide relay counters.
++func DirectOnlyCounters() DirectOnlyStats {
++	counters := magicsock.RatatossCounters()
++	return DirectOnlyStats{
++		Enabled: counters.DirectOnly, DERPDataBytes: counters.DERPDataBytes,
++		BlockedPackets: counters.BlockedPackets,
++	}
++}
+diff --git a/src/tailcattransport/ratatoss_direct_test.go b/src/tailcattransport/ratatoss_direct_test.go
+new file mode 100644
+index 0000000..3982e29
+--- /dev/null
++++ b/src/tailcattransport/ratatoss_direct_test.go
+@@ -0,0 +1,23 @@
++package tailcattransport
++
++import (
++	"testing"
++	"time"
++)
++
++func TestDirectPathLostAfterGrace(t *testing.T) {
++	start := time.Unix(1_800_000_000, 0)
++	for _, tc := range []struct {
++		elapsed, grace time.Duration
++		lost           bool
++	}{
++		{0, 10 * time.Second, false},
++		{10 * time.Second, 10 * time.Second, false},
++		{10*time.Second + time.Millisecond, 10 * time.Second, true},
++		{time.Hour, 0, false},
++	} {
++		if got := directPathLost(start, start.Add(tc.elapsed), tc.grace); got != tc.lost {
++			t.Errorf("elapsed=%s grace=%s: got %t, want %t", tc.elapsed, tc.grace, got, tc.lost)
++		}
++	}
++}
+diff --git a/src/tailcattransport/ratatoss_direct_unsupported.go b/src/tailcattransport/ratatoss_direct_unsupported.go
+new file mode 100644
+index 0000000..91ea8ce
+--- /dev/null
++++ b/src/tailcattransport/ratatoss_direct_unsupported.go
+@@ -0,0 +1,15 @@
++//go:build croc_no_tailcat || (!linux && !windows && !darwin && !freebsd && !openbsd)
++
++package tailcattransport
++
++import "time"
++
++// EnableDirectOnly records the grace period. Without Tailcat no data path exists.
++func EnableDirectOnly(grace time.Duration) {
++	directOnlyGrace.Store(int64(grace))
++}
++
++// DirectOnlyCounters is empty without Tailcat.
++func DirectOnlyCounters() DirectOnlyStats {
++	return DirectOnlyStats{Enabled: directOnlyGrace.Load() > 0}
++}
+diff --git a/src/version/version.go b/src/version/version.go
+index a239728..abcedb6 100644
+--- a/src/version/version.go
++++ b/src/version/version.go
+@@ -2,4 +2,4 @@
+ package version
+ 
+ // Value is the current croc release version.
+-const Value = "11.6.5"
++const Value = "11.6.5-ratatoss.direct.1"

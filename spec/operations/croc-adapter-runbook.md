@@ -74,6 +74,23 @@ Chạy smoke với binary Windows và fixture 32 MiB đã ghim. Cờ `--tailcat`
 python -m scripts.croc_smoke --croc $croc --fixture $fixture --work-parent $lab --report $report --tailcat --rendezvous 1.getcroc.com:9009
 ```
 
+### Profile chỉ truyền trực tiếp
+
+Issue #89 · R0.1 · Tuyến `transport`. Profile `RelayProfile(…, transport="derp", direct_only=True)` thực thi chính sách của [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#thiết-kế-phiên-croc-và-chọn-ipv4ipv6) ở tầng truyền. Profile cần Croc dựng từ [packaging/croc-direct](../../packaging/croc-direct/README.md) trên cả hai đầu. Adapter kiểm digest ghim của bản dựng, phiên bản `11.6.5-ratatoss.direct.1` và cờ `--direct-only` trước khi chạy, rồi thêm cờ này cho TX và RX.
+
+Trong bản dựng, magicsock chỉ gửi gói WireGuard tới địa chỉ UDP trực tiếp và bỏ nhánh DERP cùng peer relay. Disco vẫn qua DERP để dò đường. Chính sách được ràng buộc vào transcript PAKE nên peer không bật cùng chính sách thất bại trước khi mở kênh dữ liệu. Bundle dừng khi thiếu đường trực tiếp quá 10 giây. Tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`.
+
+Adapter chỉ chấp nhận lượt có `direct_only=true`, `path=direct` và `derp_data_bytes=0`. Trường hợp khác không công bố tệp và trả một mã lỗi:
+
+| Mã | Ý nghĩa |
+| --- | --- |
+| `DIRECT_ONLY_UNSUPPORTED` | Peer không có hoặc không bật chính sách. Phiên dừng ở bước PAKE. |
+| `DIRECT_PATH_UNAVAILABLE` | Chưa thiết lập được đường trực tiếp trong hạn thiết lập Tailcat, hoặc lượt thiếu bằng chứng đi trực tiếp. |
+| `DIRECT_PATH_LOST` | Đường trực tiếp mất giữa phiên quá thời gian ân hạn. Gói bị giữ lại, không đi qua relay. |
+| `RELAY_PAYLOAD_DETECTED` | Tóm tắt báo có byte WireGuard giao cho DERP. Lượt bị loại. |
+
+#9 ánh xạ các mã này sang lý do hiển thị cho đúng đích và báo `DIRECT_PATH_UNAVAILABLE` lên controller. Tái sử dụng kết nối theo cặp và các ca lab LAN/WAN của #89 chưa chạy.
+
 ## Preflight ngân sách lease chạy
 
 Issue #25 · tuyến `transport` và điểm bàn giao `control`. Căn cứ [Brief §6.3 và §8 giai đoạn 0](../../docs/source/Ratatoss_Project_Brief_v1.3.md#63-thành-phần-và-trạng-thái), [kế hoạch cổng 0 và lịch cố định](../../plan/ASTRA_PLAN.md), [giao thức phân công và báo cáo](../../docs/control-protocol.md#phân-công-và-báo-cáo) và [runbook thử nghiệm cổng 0–1](../../docs/experiments.md#cổng-0--transport). Phạm vi gồm mục này, [preflight](../../ratatoss/lease_profile.py) và [kiểm thử CLI](../../tests/test_croc_lease.py).
