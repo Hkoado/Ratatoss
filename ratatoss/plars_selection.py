@@ -8,6 +8,13 @@ checks consent and leases inside its own transaction when it grants work.
 All times are integer milliseconds relative to the snapshot instant. Rates are
 payload bits per second. Iteration follows sorted identifiers, so the result
 does not depend on the order of the input collections.
+
+The policy fields on Snapshot default to the base PLARS plan: the target with
+the highest ETA goes first and no capacity is held for seeding. ADR 0003
+proposes, for large files, seeding distinct batches from the origin first and
+then favoring the target with the shorter remaining ETA. The caller opts in
+with ``seed_first`` and ``target_order`` and can keep slow targets moving
+with ``starvation_ms``. Every threshold stays caller supplied.
 """
 
 from dataclasses import dataclass
@@ -15,6 +22,14 @@ from typing import Iterable
 
 WAIT_FOR_SLOT = "WAIT_FOR_SLOT"
 NO_CANDIDATE = "NO_CANDIDATE"
+# The target waits because every option it has would outrun the lease budget.
+LEASE_BUDGET = "LEASE_BUDGET"
+# A route was skipped because a shared resource on it has no bandwidth left.
+NO_BANDWIDTH = "NO_BANDWIDTH"
+
+LONGEST_ETA_FIRST = "LONGEST_ETA_FIRST"
+SHORTEST_ETA_FIRST = "SHORTEST_ETA_FIRST"
+TARGET_ORDERS = frozenset({LONGEST_ETA_FIRST, SHORTEST_ETA_FIRST})
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,6 +58,9 @@ class Device:
     is_origin: bool = False
     eta_ms: int = 0
     verify_ms: int = 0
+    # Time this target has been missing batches without a grant, tracked by
+    # the caller across rounds. Compared with Snapshot.starvation_ms.
+    idle_ms: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,12 +85,29 @@ class SharedResource:
 
 @dataclass(frozen=True, slots=True)
 class Snapshot:
+    """Inputs for one round plus the caller's policy choices.
+
+    ``lease_budget_ms`` is the time a granted transfer may use, typically the
+    earlier of the run lease and the adapter timeout. An option needs setup,
+    transfer, verification and ``lease_margin_ms`` to fit it. None disables
+    the check.
+
+    ``starvation_ms`` keeps a slow target progressing under any target order:
+    a target whose ``idle_ms`` reached it is visited before the others, the
+    longest idle first. None disables the rule.
+    """
+
     batches: tuple[Batch, ...]
     devices: tuple[Device, ...]
     routes: tuple[Route, ...]
     resources: tuple[SharedResource, ...] = ()
     leased: frozenset[tuple[str, int]] = frozenset()
     tolerance_ms: int = 0
+    target_order: str = LONGEST_ETA_FIRST
+    seed_first: bool = False
+    lease_budget_ms: int | None = None
+    lease_margin_ms: int = 0
+    starvation_ms: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -93,9 +128,19 @@ class Waiting:
 
 
 @dataclass(frozen=True, slots=True)
+class Rejection:
+    """A route that offered a target no option when last considered this round."""
+
+    source_id: str
+    target_id: str
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
 class SelectionRound:
     selections: tuple[Selection, ...]
     waiting: tuple[Waiting, ...]
+    rejected: tuple[Rejection, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,11 +159,13 @@ class _Option:
 def select_assignments(snapshot: Snapshot) -> SelectionRound:
     """Return the assignments to grant now for one scheduling round.
 
-    Targets are visited in passes by descending ETA, then device ID. Each pass
-    gives a target at most one assignment. For the visited target, the option
-    with the earliest finish wins, where finish adds slot wait, setup,
-    transfer at the usable goodput and verification. Options within the
-    tolerance of the earliest finish are ranked by fewer WAN bytes, fewer
+    Targets are visited in passes in ``target_order``, then device ID. With
+    the default LONGEST_ETA_FIRST the target with the highest ETA goes first.
+    Targets idle for at least ``starvation_ms`` go before all others.
+    Each pass gives a target at most one assignment. For the visited target,
+    the option with the earliest finish wins, where finish adds slot wait,
+    setup, transfer at the usable goodput and verification. Options within
+    the tolerance of the earliest finish are ranked by fewer WAN bytes, fewer
     origin bytes, then batch ID and source ID.
 
     If the winning option must wait for a busy slot, its batch stays for that
@@ -128,6 +175,28 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     round. Every
     selection reserves its slots, shared bandwidth and key before the next
     choice.
+
+    Starved targets are ordered by the longest ``idle_ms`` first, then by
+    ``target_order`` and device ID.
+
+    With ``seed_first``, each starved target first takes its first regular
+    pass, so seeding cannot claim the origin before a target past the
+    threshold has been considered. A seeding phase follows. In each of its
+    passes a target that may transmit can take one batch from an origin on
+    slots free now, limited to batches that no other device has verified or
+    holds a lease for, and that the target could forward to another target
+    still missing it. Forwarding counts only when that route's setup,
+    transfer at its usable goodput (the route goodput capped by what its
+    shared resources have left, as for regular options), the other target's
+    verification and the lease margin fit the lease budget. Each seeded batch goes to one target
+    only, so the origin spreads distinct batches that peers can forward. The
+    regular passes then share what capacity is left, including origin routes
+    to targets that cannot forward.
+
+    Routes that offered a target no option when last considered are listed
+    in ``rejected`` with NO_BANDWIDTH or LEASE_BUDGET. A target without any
+    option waits with LEASE_BUDGET when the lease budget ruled out one of its
+    routes, otherwise with NO_CANDIDATE.
     """
     _validate(snapshot)
     sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
@@ -137,11 +206,23 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     rx_slots = {key: list(device.rx_slot_free_in_ms) for key, device in devices.items()}
     tx_slots = {key: list(device.tx_slot_free_in_ms) for key, device in devices.items()}
     reserved = set(snapshot.leased)
+    limits = (snapshot.lease_budget_ms, snapshot.lease_margin_ms)
+    sign = 1 if snapshot.target_order == SHORTEST_ETA_FIRST else -1
+    starvation = snapshot.starvation_ms
 
+    def starved(device: Device) -> bool:
+        return starvation is not None and device.idle_ms >= starvation
+
+    # Starved targets go first, the longest idle leading; then target order.
     targets = sorted(
         (device for device in devices.values()
          if device.is_target and device.online and device.reconciled and device.rx_slot_free_in_ms),
-        key=lambda device: (-device.eta_ms, device.device_id),
+        key=lambda device: (
+            not starved(device),
+            -device.idle_ms if starved(device) else 0,
+            sign * device.eta_ms,
+            device.device_id,
+        ),
     )
     sources = sorted(
         (device for device in devices.values()
@@ -150,87 +231,180 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     )
 
     selections: list[Selection] = []
-    waiting: dict[str, str] = {}
     granted: set[str] = set()
+
+    def missing_for(target: Device) -> list[int]:
+        return sorted(
+            batch_id for batch_id in sizes
+            if batch_id not in target.verified_batches
+            and (target.device_id, batch_id) not in reserved
+        )
+
+    def grant(choice: _Option, target: Device) -> None:
+        _reserve(choice, target.device_id, rx_slots, tx_slots, available)
+        reserved.add((target.device_id, choice.batch_id))
+        granted.add(target.device_id)
+        selections.append(Selection(
+            source_id=choice.source_id,
+            target_id=target.device_id,
+            batch_id=choice.batch_id,
+            goodput_bps=choice.goodput_bps,
+            finish_in_ms=choice.finish_ms,
+            wan_bytes=choice.wan_bytes,
+            origin_bytes=choice.origin_bytes,
+        ))
+
+    waiting: dict[str, str] = {}
+    rejected: dict[tuple[str, str], str] = {}
+
+    def visit(target: Device) -> bool:
+        """Give the target at most one regular assignment; tell whether it got one."""
+        if target.device_id in waiting:
+            return False
+        missing = missing_for(target)
+        if not missing:
+            return False
+        options = list(_options(target, missing, sources, sizes, routes, available,
+                                rx_slots, tx_slots, limits, rejected))
+        if not options:
+            if target.device_id not in granted:
+                over_budget = any(
+                    reason == LEASE_BUDGET and target_id == target.device_id
+                    for (_, target_id), reason in rejected.items()
+                )
+                waiting[target.device_id] = LEASE_BUDGET if over_budget else NO_CANDIDATE
+            return False
+        choice = _choose(options, snapshot.tolerance_ms)
+        if choice.wait_ms:
+            held = choice
+            immediate = [
+                option for option in options
+                if not option.wait_ms and option.batch_id != held.batch_id
+                and not _delays(held, option, target, devices[held.source_id],
+                                sizes, routes, available, rx_slots, tx_slots, limits)
+            ]
+            if not immediate:
+                waiting[target.device_id] = WAIT_FOR_SLOT
+                return False
+            choice = _choose(immediate, snapshot.tolerance_ms)
+        grant(choice, target)
+        return True
+
+    def forwards(target: Device, batch_id: int) -> bool:
+        """Tell whether the target could pass the batch on within the lease budget."""
+        budget_ms, margin_ms = limits
+        for other in targets:
+            route = routes.get((target.device_id, other.device_id))
+            if (route is None or batch_id in other.verified_batches
+                    or (other.device_id, batch_id) in reserved):
+                continue
+            goodput = _usable_goodput(route, available)
+            if goodput <= 0:
+                continue
+            work_ms = route.setup_ms + _transfer_ms(sizes[batch_id], goodput)
+            if budget_ms is None or work_ms + other.verify_ms + margin_ms <= budget_ms:
+                return True
+        return False
+
+    # Targets already given their first regular pass, mapped to whether it granted.
+    visited_first: dict[str, bool] = {}
+    origins = [source for source in sources if source.is_origin]
+    if snapshot.seed_first and origins:
+        # Starved targets take their regular pass before seeding claims the
+        # origin, so a batch already seeded to a peer can still reach them.
+        for target in targets:
+            if starved(target):
+                visited_first[target.device_id] = visit(target)
+
+        seeded = {batch_id for device in devices.values() if not device.is_origin
+                  for batch_id in device.verified_batches}
+        seeded.update(batch_id for target_id, batch_id in reserved
+                      if not devices[target_id].is_origin)
+        # Seed a batch only to a target that can forward that batch to another
+        # target missing it, so the origin sends each batch once.
+        source_ids = {source.device_id for source in sources}
+        progress = True
+        while progress:
+            progress = False
+            for target in targets:
+                if target.device_id not in source_ids or target.device_id in waiting:
+                    continue
+                missing = [batch_id for batch_id in missing_for(target)
+                           if batch_id not in seeded and forwards(target, batch_id)]
+                options = [
+                    option for option in _options(target, missing, origins, sizes, routes,
+                                                  available, rx_slots, tx_slots, limits, None)
+                    if not option.wait_ms
+                ]
+                if not options:
+                    continue
+                choice = _choose(options, snapshot.tolerance_ms)
+                grant(choice, target)
+                seeded.add(choice.batch_id)
+                progress = True
+
     progress = True
     while progress:
         progress = False
         for target in targets:
-            if target.device_id in waiting:
+            if target.device_id in visited_first:
+                progress = visited_first.pop(target.device_id) or progress
                 continue
-            missing = sorted(
-                batch_id for batch_id in sizes
-                if batch_id not in target.verified_batches
-                and (target.device_id, batch_id) not in reserved
-            )
-            if not missing:
-                continue
-            options = list(_options(target, missing, sources, sizes, routes, available,
-                                    rx_slots, tx_slots))
-            if not options:
-                if target.device_id not in granted:
-                    waiting[target.device_id] = NO_CANDIDATE
-                continue
-            choice = _choose(options, snapshot.tolerance_ms)
-            if choice.wait_ms:
-                held = choice
-                immediate = [
-                    option for option in options
-                    if not option.wait_ms and option.batch_id != held.batch_id
-                    and not _delays(held, option, target, devices[held.source_id],
-                                    sizes, routes, available, rx_slots, tx_slots)
-                ]
-                if not immediate:
-                    waiting[target.device_id] = WAIT_FOR_SLOT
-                    continue
-                choice = _choose(immediate, snapshot.tolerance_ms)
-
-            _reserve(choice, target.device_id, rx_slots, tx_slots, available)
-            reserved.add((target.device_id, choice.batch_id))
-            granted.add(target.device_id)
-            selections.append(Selection(
-                source_id=choice.source_id,
-                target_id=target.device_id,
-                batch_id=choice.batch_id,
-                goodput_bps=choice.goodput_bps,
-                finish_in_ms=choice.finish_ms,
-                wan_bytes=choice.wan_bytes,
-                origin_bytes=choice.origin_bytes,
-            ))
-            progress = True
+            progress = visit(target) or progress
 
     return SelectionRound(
         selections=tuple(selections),
         waiting=tuple(Waiting(target_id, reason) for target_id, reason in sorted(waiting.items())),
+        rejected=tuple(Rejection(source_id, target_id, reason)
+                       for (source_id, target_id), reason in sorted(rejected.items())),
     )
 
 
 def _options(target: Device, missing: list[int], sources: list[Device], sizes: dict[int, int],
              routes: dict[tuple[str, str], Route], available: dict[str, int],
-             rx_slots: dict[str, list[int]], tx_slots: dict[str, list[int]]) -> Iterable[_Option]:
+             rx_slots: dict[str, list[int]], tx_slots: dict[str, list[int]],
+             limits: tuple[int | None, int],
+             rejected: dict[tuple[str, str], str] | None) -> Iterable[_Option]:
+    """Yield the usable options and record, per route, why none was usable."""
     for source in sources:
         if source.device_id == target.device_id:
             continue
         route = routes.get((source.device_id, target.device_id))
         if route is None:
             continue
+        reason = None
+        found = False
         for batch_id in missing:
             if batch_id not in source.verified_batches:
                 continue
             option = _option(target, source, route, batch_id, sizes[batch_id],
-                             available, rx_slots, tx_slots)
-            if option is not None:
-                yield option
+                             available, rx_slots, tx_slots, limits)
+            if isinstance(option, str):
+                reason = reason or option
+                continue
+            found = True
+            yield option
+        if rejected is not None:
+            key = (source.device_id, target.device_id)
+            if found:
+                rejected.pop(key, None)
+            elif reason is not None:
+                rejected[key] = reason
 
 
 def _option(target: Device, source: Device, route: Route, batch_id: int, size: int,
             available: dict[str, int], rx_slots: dict[str, list[int]],
-            tx_slots: dict[str, list[int]]) -> _Option | None:
-    goodput = min([route.goodput_bps, *(available[key] for key in route.resources)])
+            tx_slots: dict[str, list[int]], limits: tuple[int | None, int]) -> _Option | str:
+    """Return the option, or the reason it is not usable."""
+    goodput = _usable_goodput(route, available)
     if goodput <= 0:
-        return None
+        return NO_BANDWIDTH
+    work_ms = route.setup_ms + _transfer_ms(size, goodput)
+    budget_ms, margin_ms = limits
+    if budget_ms is not None and work_ms + target.verify_ms + margin_ms > budget_ms:
+        return LEASE_BUDGET
     wait = max(min(rx_slots[target.device_id]), min(tx_slots[source.device_id]))
-    transfer_end = wait + route.setup_ms + _transfer_ms(size, goodput)
+    transfer_end = wait + work_ms
     return _Option(
         source_id=source.device_id,
         batch_id=batch_id,
@@ -247,15 +421,15 @@ def _option(target: Device, source: Device, route: Route, batch_id: int, size: i
 def _delays(held: _Option, grant: _Option, target: Device, held_source: Device,
             sizes: dict[int, int], routes: dict[tuple[str, str], Route],
             available: dict[str, int], rx_slots: dict[str, list[int]],
-            tx_slots: dict[str, list[int]]) -> bool:
+            tx_slots: dict[str, list[int]], limits: tuple[int | None, int]) -> bool:
     """Tell whether granting now would make the held faster option finish later."""
     rx = {target.device_id: list(rx_slots[target.device_id])}
     tx = {key: list(tx_slots[key]) for key in {held.source_id, grant.source_id}}
     budget = dict(available)
     _reserve(grant, target.device_id, rx, tx, budget)
     after = _option(target, held_source, routes[(held.source_id, target.device_id)],
-                    held.batch_id, sizes[held.batch_id], budget, rx, tx)
-    return after is None or after.finish_ms > held.finish_ms
+                    held.batch_id, sizes[held.batch_id], budget, rx, tx, limits)
+    return isinstance(after, str) or after.finish_ms > held.finish_ms
 
 
 def _reserve(option: _Option, target_id: str, rx_slots: dict[str, list[int]],
@@ -278,6 +452,11 @@ def _reserve_slot(slots: list[int], busy_until_ms: int) -> None:
     slots[slots.index(min(slots))] = busy_until_ms
 
 
+def _usable_goodput(route: Route, available: dict[str, int]) -> int:
+    """Return the route goodput capped by what its shared resources have left."""
+    return min([route.goodput_bps, *(available[key] for key in route.resources)])
+
+
 def _transfer_ms(size: int, goodput_bps: int) -> int:
     return (size * 8 * 1000 + goodput_bps - 1) // goodput_bps
 
@@ -286,6 +465,15 @@ def _validate(snapshot: Snapshot) -> None:
     if not isinstance(snapshot, Snapshot):
         raise ValueError("Expected a Snapshot")
     _integer("tolerance_ms", snapshot.tolerance_ms, 0)
+    if snapshot.target_order not in TARGET_ORDERS:
+        raise ValueError(f"target_order must be one of {sorted(TARGET_ORDERS)}")
+    if type(snapshot.seed_first) is not bool:
+        raise ValueError("seed_first must be a boolean")
+    if snapshot.lease_budget_ms is not None:
+        _integer("lease_budget_ms", snapshot.lease_budget_ms, 1)
+    _integer("lease_margin_ms", snapshot.lease_margin_ms, 0)
+    if snapshot.starvation_ms is not None:
+        _integer("starvation_ms", snapshot.starvation_ms, 0)
 
     batch_ids = set()
     for batch in snapshot.batches:
@@ -306,6 +494,7 @@ def _validate(snapshot: Snapshot) -> None:
                 raise ValueError(f"{name} must be a boolean")
         _integer("eta_ms", device.eta_ms, 0)
         _integer("verify_ms", device.verify_ms, 0)
+        _integer("idle_ms", device.idle_ms, 0)
         for name in ("rx_slot_free_in_ms", "tx_slot_free_in_ms"):
             slots = getattr(device, name)
             if not isinstance(slots, tuple):
