@@ -24,3 +24,4 @@ bench/artifacts/r14-preflight/tailcat/*.csv text eol=lf
 bench/artifacts/r14-preflight/tailcat/calibration/*.json text eol=lf
 bench/artifacts/r14-preflight/tailcat/runner/*.py text eol=lf
 packaging/croc-direct/patches/*.patch -text -whitespace
+bench/artifacts/release-preflight/** -text

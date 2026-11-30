@@ -9,7 +9,7 @@ Phạm vi phát hành đầu tiên là Windows 11 x64, cài theo tài khoản đ
 | Điểm vào | Kết quả |
 | --- | --- |
 | **Ratatoss** | Bật Node local nếu cần. Khi Node sẵn sàng, mở web bằng trình duyệt mặc định. Hiện thông báo lỗi dễ hiểu nếu không mở được. |
-| **Ratatoss Terminal** | Mở cửa sổ có menu **1. Mở giao diện web**, **2. Kiểm tra trạng thái**, **3. Đóng menu**. Dùng Node của cùng tài khoản. Mục 1 mở web trên chính Node đó. |
+| **Ratatoss Terminal** | Công tắc bật/tắt Ratatoss. Cửa sổ hiện trạng thái (đang chạy kèm địa chỉ, hoặc đang tắt) và menu **1. Mở giao diện web** (khi đang tắt: **Bật Ratatoss và mở web**), **2. Tắt Ratatoss hoàn toàn**, **3. Đóng menu**. Mở Terminal không tự bật Node. Mục 2 hỏi xác nhận rồi yêu cầu Node dừng có kiểm soát qua event riêng của tài khoản, và chờ Node trả khóa dữ liệu. Chọn bằng phím mũi tên và Enter, hoặc phím số 1–3; Esc đóng menu. Khi nhập qua pipe, menu đọc số theo dòng và mục 2 cần dòng `y`. Dùng Node của cùng tài khoản. |
 | Bấm lại biểu tượng Ratatoss | Mở lại web của Node đang chạy. Hiện trạng thái các lượt truyền hiện tại. |
 | Đóng tab hoặc cửa sổ Terminal | Node tiếp tục chạy và giữ phiên truyền. |
 | **Thoát Ratatoss** | Yêu cầu Node dừng có kiểm soát. Nếu còn phiên đang chạy, hiển thị số phiên và xin xác nhận. Khi mở lại, đối chiếu dữ liệu đã lưu trước khi nhận việc mới. |

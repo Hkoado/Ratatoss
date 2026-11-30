@@ -14,6 +14,7 @@ from pathlib import Path
 
 import pywintypes
 import uvicorn
+import win32event
 
 from node_ipc import NodeDataPermissionError, NodeIPC
 from ratatoss.__main__ import prepare_node
@@ -95,7 +96,8 @@ def run_node(ipc):
 
         settings = NodeSettings.load()
         ipc.create_data_dir(settings.data_dir, NODE_DATABASE_NAME)
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ipc.create_pipe() as pipe:
+        with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ipc.create_pipe() as pipe,
+              ipc.create_stop_event() as stop_event):
             port = bind_loopback(listener, settings.port)
             bundle = Path(sys.executable).parent
             app = prepare_node(settings, port, bundled_croc=bundle / "croc.exe",
@@ -105,13 +107,24 @@ def run_node(ipc):
             ))
             stop = threading.Event()
             publisher = threading.Thread(target=publish_when_ready, args=(ipc, pipe, server, port, stop))
+            watcher = threading.Thread(target=exit_on_stop_request, args=(stop_event, server, stop))
             publisher.start()
+            watcher.start()
             try:
                 server.run(sockets=[listener])
             finally:
                 stop.set()
                 publisher.join()
+                watcher.join()
             return 0 if server.started else 2
+
+
+def exit_on_stop_request(stop_event, server, stop):
+    """Shut the server down gracefully (lifespan stops the agent) when the Terminal asks."""
+    while not stop.is_set():
+        if win32event.WaitForSingleObject(stop_event, 200) == win32event.WAIT_OBJECT_0:
+            server.should_exit = True
+            return
 
 
 def get_node_port(ipc, *, timeout=START_TIMEOUT):
@@ -176,27 +189,150 @@ def open_web(port, *, terminal):
                 return False
 
 
-def terminal_menu(ipc):
+STOP_TIMEOUT = 20
+MENU_RULE = "=" * 46
+MENU_HINT = "  ↑↓ chọn · Enter xác nhận · 1-3 chọn nhanh · Esc đóng"
+
+
+def console_attached():
+    """True in a real console window; piped input keeps the numbered menu."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def read_key():
+    """Read one key press: "up", "down", "enter", "close" or the typed character."""
+    import msvcrt
+
+    key = msvcrt.getwch()
+    if key in ("\x00", "\xe0"):
+        return {"H": "up", "P": "down"}.get(msvcrt.getwch())
+    return {"\r": "enter", "\x1b": "close", "\x03": "close"}.get(key, key)
+
+
+def running_port(ipc):
+    """Port of this account's Node, or None. Never starts a Node."""
+    return ipc.read_port(0.5)
+
+
+def status_lines(port):
+    if port is None:
+        return ["Ratatoss đang tắt"]
+    return [f"Ratatoss đang chạy · http://{LOOPBACK}:{port}/", "Starter · Chưa kết nối điều phối"]
+
+
+def menu_items(port):
+    return ("Mở giao diện web" if port is not None else "Bật Ratatoss và mở web",
+            "Tắt Ratatoss hoàn toàn", "Đóng menu")
+
+
+def stop_node(ipc):
+    """Ask the Node to stop and wait until it has released the account mutex."""
+    if not ipc.request_stop():
+        return ipc.node_stopped()
+    deadline = time.monotonic() + STOP_TIMEOUT
+    while time.monotonic() < deadline:
+        if ipc.node_stopped():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def open_or_start(ipc):
+    """Start the Node when needed, open the web UI and return (port, notice)."""
+    try:
+        port = get_node_port(ipc)
+    except (OSError, pywintypes.error) as exc:
+        return None, startup_error(exc)
+    opened = open_web(port, terminal=True)
+    return port, "Đã mở giao diện web." if opened else f"Hãy mở thủ công: http://{LOOPBACK}:{port}/"
+
+
+def shut_down(ipc, port):
+    """Return (port, notice) after a confirmed stop request."""
+    if port is None:
+        return None, "Ratatoss đang tắt."
+    if stop_node(ipc):
+        return None, "Đã tắt Ratatoss. Mở lại bằng biểu tượng Ratatoss hoặc mục 1."
+    return running_port(ipc), f"Ratatoss chưa tắt sau {STOP_TIMEOUT} giây. Hãy thử lại."
+
+
+def render_menu(port, selected, notice, confirm=False):
+    lines = ["\x1b[2J\x1b[H" + MENU_RULE, "  Ratatoss Terminal"]
+    lines += [f"  {line}" for line in status_lines(port)]
+    lines += [MENU_RULE, ""]
+    for index, label in enumerate(menu_items(port)):
+        if index == selected:
+            lines.append(f" \x1b[7m> {index + 1}. {label}\x1b[0m")
+        else:
+            lines.append(f"   {index + 1}. {label}")
+    if confirm:
+        lines += ["", "  Tắt Ratatoss? Các lượt truyền đang chạy sẽ dừng.",
+                  "  Enter hoặc Y: tắt · phím khác: hủy"]
+    else:
+        lines += ["", MENU_HINT]
+    if notice:
+        lines += ["", f"  {notice}"]
+    print("\n".join(lines), flush=True)
+
+
+def interactive_menu(ipc):
+    """Arrow-key menu under a status header, in the style of a console dashboard."""
+    os.system("")  # Turn on ANSI escape handling in the classic Windows console.
+    port, selected, notice = running_port(ipc), 0, ""
     while True:
-        print("\n1. Mở giao diện web\n2. Kiểm tra trạng thái\n3. Đóng menu", flush=True)
+        render_menu(port, selected, notice)
+        key = read_key()
+        if key in ("up", "down"):
+            selected = (selected + (1 if key == "down" else -1)) % 3
+            continue
+        if key in ("1", "2", "3"):
+            selected = int(key) - 1
+        elif key == "close":
+            return 0
+        elif key != "enter":
+            continue
+        if selected == 2:
+            print("\x1b[2J\x1b[H", end="", flush=True)
+            return 0
+        if selected == 0:
+            port, notice = open_or_start(ipc)
+            continue
+        port = running_port(ipc)
+        if port is not None:
+            render_menu(port, selected, "", confirm=True)
+            if read_key() not in ("enter", "y", "Y"):
+                notice = "Đã hủy."
+                continue
+        port, notice = shut_down(ipc, port)
+
+
+def numbered_menu(ipc):
+    """Line-based menu for piped input, as used by scripts and the installed smoke."""
+    port = running_port(ipc)
+    while True:
+        print("\n" + "\n".join(status_lines(port)), flush=True)
+        print("\n".join(f"{index + 1}. {label}" for index, label in enumerate(menu_items(port))), flush=True)
         try:
             choice = input("Chọn 1, 2 hoặc 3: ").strip()
+            if choice == "3":
+                return 0
+            if choice == "1":
+                port, notice = open_or_start(ipc)
+            elif choice == "2":
+                port = running_port(ipc)
+                if port is not None and input("Gõ y để tắt Ratatoss: ").strip().lower() != "y":
+                    notice = "Đã hủy."
+                else:
+                    port, notice = shut_down(ipc, port)
+            else:
+                continue
         except (EOFError, KeyboardInterrupt):
             return 0
-        if choice == "3":
-            return 0
-        if choice not in ("1", "2"):
-            continue
-        try:
-            port = get_node_port(ipc)
-        except (OSError, pywintypes.error) as exc:
-            print(startup_error(exc), flush=True)
-            continue
-        if choice == "1":
-            open_web(port, terminal=True)
-        else:
-            print(f"Ratatoss đang chạy · http://{LOOPBACK}:{port}/", flush=True)
-            print("Starter · Chưa kết nối điều phối", flush=True)
+        print(notice, flush=True)
+
+
+def terminal_menu(ipc):
+    return interactive_menu(ipc) if console_attached() else numbered_menu(ipc)
 
 
 def main():
@@ -214,10 +350,6 @@ def main():
     if Path(sys.executable).stem.lower() == "ratatoss-terminal":
         if not sys.stdout.isatty():
             sys.stdout.reconfigure(encoding="utf-8")
-        try:
-            get_node_port(ipc)
-        except (OSError, pywintypes.error) as exc:
-            print(startup_error(exc), flush=True)
         return terminal_menu(ipc)
 
     timeout = SETUP_START_TIMEOUT if sys.argv[1:] == ["--from-setup"] else START_TIMEOUT

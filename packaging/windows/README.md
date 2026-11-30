@@ -8,7 +8,7 @@ Nguồn triển khai gồm [Brief §6.1](../../docs/source/Ratatoss_Project_Brie
 
 1. Chạy `Ratatoss-Setup-<version>-win-x64.exe` trong tài khoản Windows đang dùng. Bộ cài mặc định ghi vào `%LOCALAPPDATA%\Programs\Ratatoss`.
 2. Chọn **Mở Ratatoss** khi cài xong hoặc mở **Ratatoss** từ Start Menu. Trình duyệt hiển thị giao diện trên địa chỉ `127.0.0.1`.
-3. Mở **Ratatoss Terminal**, dùng phím **1** để mở web, **2** để xem địa chỉ và trạng thái, **3** để đóng menu. Node tiếp tục chạy khi đóng tab hoặc menu.
+3. Dùng **Ratatoss Terminal** để bật hoặc tắt hẳn Ratatoss. Cửa sổ hiện Ratatoss đang chạy (kèm địa chỉ) hay đang tắt. Chọn bằng phím mũi tên và Enter, hoặc phím số: **1** mở web (bật Ratatoss nếu đang tắt), **2** tắt Ratatoss hoàn toàn sau khi xác nhận, **3** hoặc Esc đóng menu. Đóng tab hoặc menu không tắt Ratatoss.
 
 Gỡ bộ cài qua **Settings → Apps → Installed apps**. Dữ liệu mặc định trong `%LOCALAPPDATA%\Ratatoss` được giữ lại.
 
@@ -55,7 +55,7 @@ Sau khi cài, đặt `$env:RATATOSS_TEST_WINDOWS_APP = Join-Path $env:LOCALAPPDA
    Start-Process (Join-Path $shortcuts 'Ratatoss Terminal.lnk')
    ```
 
-3. Trong Terminal chọn **2**, ghi cổng thực tế rồi chọn **1**. Hai tab phải mở cùng địa chỉ và tải HTML/CSS. Chọn **3**, đóng các tab, mở lại shortcut **Ratatoss** và kiểm tra địa chỉ vẫn giữ nguyên. Xác nhận `Get-NetTCPConnection -LocalAddress 127.0.0.1 -State Listen -LocalPort $port` cho một listener, với `$port` là cổng vừa đọc.
+3. Trong Terminal ghi cổng thực tế ở dòng trạng thái rồi chọn **1**. Hai tab phải mở cùng địa chỉ và tải HTML/CSS. Chọn **3**, đóng các tab, mở lại shortcut **Ratatoss** và kiểm tra địa chỉ vẫn giữ nguyên. Xác nhận `Get-NetTCPConnection -LocalAddress 127.0.0.1 -State Listen -LocalPort $port` cho một listener, với `$port` là cổng vừa đọc.
 4. Với cổng thực tế, kiểm API trả `200` cho Host và Origin hợp lệ. Thay Host hoặc Origin bằng cổng bận để nhận `403`. Sau ca dùng `$busy.Stop()`.
 
    ```powershell
