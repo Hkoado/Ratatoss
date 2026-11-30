@@ -73,8 +73,10 @@ def verify_link_executable(executable: Path, *, expected_sha256: str | None = No
     return digest
 
 
-def pick_region(executable: Path, cache_path: Path, *, timeout: float = PICK_REGION_TIMEOUT_S) -> int:
-    """Measure DERP latency once and return the nearest region ID."""
+def pick_region(executable: Path, cache_path: Path, *, timeout: float = PICK_REGION_TIMEOUT_S,
+                expected_sha256: str | None = None) -> int:
+    """Verify the sidecar, measure DERP latency once and return the nearest region ID."""
+    verify_link_executable(executable, expected_sha256=expected_sha256)
     try:
         result = subprocess.run([str(executable), "pick-region", "--derp-map-cache", str(cache_path)],
                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -87,20 +89,25 @@ def pick_region(executable: Path, cache_path: Path, *, timeout: float = PICK_REG
     return region
 
 
-def ensure_derp_home_region(data_dir: Path, identity: DeviceIdentity, executable: Path) -> DeviceIdentity:
+def ensure_derp_home_region(data_dir: Path, identity: DeviceIdentity, executable: Path, *,
+                            expected_sha256: str | None = None) -> DeviceIdentity:
     """Pin the DERP home region on first use; a pinned region never changes here."""
     if identity.derp_home_region is not None:
         return identity
-    region = pick_region(executable, Path(data_dir) / DERP_MAP_CACHE_NAME)
+    region = pick_region(executable, Path(data_dir) / DERP_MAP_CACHE_NAME, expected_sha256=expected_sha256)
     return pin_derp_home_region(data_dir, region)
 
 
 class LinkSidecar:
-    """One running ``ratatoss-link serve`` process owned by this Node."""
+    """One running ``ratatoss-link serve`` process owned by this Node.
+
+    ``start`` verifies the executable (pin and version, see
+    ``verify_link_executable``) before it runs it and hands it the private keys.
+    """
 
     def __init__(self, executable: Path, identity: DeviceIdentity, data_dir: Path, *,
                  ready_timeout: float = READY_TIMEOUT_S, stderr_path: Path | None = None,
-                 env: dict[str, str] | None = None):
+                 env: dict[str, str] | None = None, expected_sha256: str | None = None):
         if identity.derp_home_region is None:
             raise LinkError("LINK_REGION_NOT_PINNED")
         self.executable = Path(executable)
@@ -109,6 +116,7 @@ class LinkSidecar:
         self.ready_timeout = ready_timeout
         self.stderr_path = stderr_path
         self.env = env
+        self.expected_sha256 = expected_sha256
         self.process: subprocess.Popen | None = None
         self.api_port: int | None = None
         self._token = ""
@@ -123,6 +131,7 @@ class LinkSidecar:
     def start(self) -> dict:
         if self.process is not None:
             raise LinkError("LINK_ALREADY_STARTED")
+        verify_link_executable(self.executable, expected_sha256=self.expected_sha256)
         self._token = secrets.token_hex(32)
         config = json.dumps({"listen_key": self.identity.listen_private, "dial_key": self.identity.dial_private,
                              "region_id": self.identity.derp_home_region, "api_token": self._token})
@@ -242,13 +251,19 @@ class LinkSidecar:
                 pass
         self.api_port = None
         self._token = ""
-        for stream in (process.stdin, process.stdout):
-            try:
-                stream.close()
-            except OSError:
-                pass
+        # EOF on stdin also tells the sidecar to exit. Stdout is closed only after
+        # the process is gone: a startup reader may still block in readline().
         try:
-            return process.wait(timeout=STOP_TIMEOUT_S)
+            process.stdin.close()
+        except OSError:
+            pass
+        try:
+            code = process.wait(timeout=STOP_TIMEOUT_S)
         except subprocess.TimeoutExpired:
             process.kill()
-            return process.wait()
+            code = process.wait()
+        try:
+            process.stdout.close()
+        except OSError:
+            pass
+        return code

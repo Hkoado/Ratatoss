@@ -106,8 +106,9 @@ def listener_path(sidecar: LinkSidecar, peer: str) -> dict | None:
 
 
 class Lab:
-    def __init__(self, link: Path, work: Path, region: int):
+    def __init__(self, link: Path, work: Path, region: int, digest: str):
         self.link = link
+        self.digest = digest
         self.work = work
         self.region = region
         self.sidecars: list[LinkSidecar] = []
@@ -118,7 +119,7 @@ class Lab:
         identity = pin_derp_home_region(data, self.region)
         (data / DERP_MAP_CACHE_NAME).write_bytes((self.work / DERP_MAP_CACHE_NAME).read_bytes())
         sidecar = LinkSidecar(self.link, identity, data, stderr_path=data / "sidecar.stderr",
-                              env={**os.environ, **(env or {})})
+                              env={**os.environ, **(env or {})}, expected_sha256=self.digest)
         sidecar.start()
         self.sidecars.append(sidecar)
         return sidecar
@@ -131,12 +132,12 @@ class Lab:
 def run(link: Path, work: Path) -> dict:
     digest = verify_link_executable(link)
     cache = work / DERP_MAP_CACHE_NAME
-    region = pick_region(link, cache)
+    region = pick_region(link, cache, expected_sha256=digest)
     report = {"link_version": LINK_VERSION, "link_sha256": digest, "region_id": region, "cases": {}}
     cases = report["cases"]
     payload = secrets.token_bytes(PAYLOAD_BYTES)
     echo_port = echo_server()
-    lab = Lab(link, work, region)
+    lab = Lab(link, work, region, digest)
     try:
         a, b = lab.node("A"), lab.node("B")
         a_key, b_dial = a.identity.listen_public, b.identity.dial_public
@@ -227,7 +228,8 @@ def run(link: Path, work: Path) -> dict:
 
         a.stop()
         lab.sidecars.remove(a)
-        a2 = LinkSidecar(link, a.identity, work / "A", stderr_path=work / "A" / "sidecar.stderr")
+        a2 = LinkSidecar(link, a.identity, work / "A", stderr_path=work / "A" / "sidecar.stderr",
+                         expected_sha256=digest)
         ready = a2.start()
         lab.sidecars.append(a2)
         a2.set_services({SERVICE_PORT: echo_port})

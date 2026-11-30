@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 import stat
+import subprocess
 import sys
 import tempfile
 import textwrap
@@ -16,6 +17,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from ratatoss import identity as identity_module
 from ratatoss import link as link_module
 from ratatoss.identity import IDENTITY_NAME, IdentityError, load_or_create_identity, pin_derp_home_region
 from ratatoss.link import (
@@ -28,6 +30,8 @@ from ratatoss.link import (
     verify_link_executable,
 )
 
+RECIPE = Path(__file__).resolve().parents[1] / "packaging" / "croc-direct" / "build.py"
+
 # A stand-in for ratatoss-link: same commands, ready line and loopback API.
 # FAKE_MODE in its environment selects a misbehaviour for one test.
 FAKE = textwrap.dedent('''\
@@ -35,8 +39,9 @@ FAKE = textwrap.dedent('''\
     mode = os.environ.get("FAKE_MODE", "")
     record = os.environ.get("FAKE_RECORD")
     args = sys.argv[1:]
+    version = os.environ.get("FAKE_VERSION", "LINK_VERSION_PLACEHOLDER")
     if args == ["--version"]:
-        print("ratatoss-link version " + ("0.0.0" if mode == "old" else os.environ["FAKE_VERSION"]))
+        print("ratatoss-link version " + ("0.0.0" if mode == "old" else version))
         sys.exit(0)
     if args[:1] == ["pick-region"]:
         if mode == "no-region":
@@ -52,6 +57,10 @@ FAKE = textwrap.dedent('''\
     if mode == "hang":
         sys.stdin.read()
         sys.exit(0)
+    if mode == "silent":
+        import time
+        while True:
+            time.sleep(1)
     state = {"allowed": [], "services": {}, "dials": {}}
     token = "Bearer " + config["api_token"]
     done = threading.Event()
@@ -106,7 +115,7 @@ FAKE = textwrap.dedent('''\
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     ready = {"api": "127.0.0.1:%d" % server.server_address[1], "listen_public": os.environ["FAKE_LISTEN_PUBLIC"],
-             "dial_public": config_dial_public, "region_id": config["region_id"], "version": os.environ["FAKE_VERSION"]}
+             "dial_public": config_dial_public, "region_id": config["region_id"], "version": version}
     if mode == "wrong-key":
         ready["listen_public"] = "nodekey:" + "0" * 64
     if mode == "remote-api":
@@ -125,8 +134,10 @@ class LinkSidecarTests(unittest.TestCase):
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
         self.executable = self.root / "ratatoss-link"
-        self.executable.write_text(f"#!{sys.executable}\n{FAKE}", encoding="utf-8")
+        self.executable.write_text(f"#!{sys.executable}\n{FAKE.replace('LINK_VERSION_PLACEHOLDER', LINK_VERSION)}",
+                                   encoding="utf-8")
         self.executable.chmod(self.executable.stat().st_mode | stat.S_IXUSR)
+        self.digest = hashlib.sha256(self.executable.read_bytes()).hexdigest()
         self.data = self.root / "data"
         load_or_create_identity(self.data)
         self.identity = pin_derp_home_region(self.data, 7)
@@ -136,6 +147,7 @@ class LinkSidecarTests(unittest.TestCase):
                     "FAKE_DIAL_PUBLIC": self.identity.dial_public}
 
     def sidecar(self, mode="", **kwargs):
+        kwargs.setdefault("expected_sha256", self.digest)
         sidecar = LinkSidecar(self.executable, self.identity, self.data, env={**self.env, "FAKE_MODE": mode},
                               **kwargs)
         self.addCleanup(sidecar.stop)
@@ -212,6 +224,24 @@ class LinkSidecarTests(unittest.TestCase):
             sidecar.start()
         self.assertLess(time.monotonic() - started, 8)
 
+    def test_sidecar_ignoring_eof_is_killed_after_startup_timeout(self):
+        sidecar = self.sidecar("silent", ready_timeout=0.5)
+        started = time.monotonic()
+        with patch.object(link_module, "STOP_TIMEOUT_S", 0.5):
+            with self.assertRaisesRegex(LinkError, "LINK_START_TIMEOUT"):
+                sidecar.start()
+        self.assertLess(time.monotonic() - started, 8)
+        self.assertIsNone(sidecar.process)
+
+    def test_unverified_executable_is_never_run(self):
+        sidecar = self.sidecar(expected_sha256="0" * 64)
+        with self.assertRaisesRegex(LinkError, "LINK_DIGEST_MISMATCH"):
+            sidecar.start()
+        self.assertIsNone(sidecar.process)
+        self.assertFalse(self.record.exists())
+        with self.assertRaisesRegex(LinkError, "LINK_DIGEST_MISMATCH"):
+            pick_region(self.executable, self.data / DERP_MAP_CACHE_NAME, expected_sha256="0" * 64)
+
     def test_unpinned_region_cannot_start(self):
         data = self.root / "unpinned"
         with self.assertRaisesRegex(LinkError, "LINK_REGION_NOT_PINNED"):
@@ -232,19 +262,20 @@ class LinkSidecarTests(unittest.TestCase):
     def test_pick_region_and_first_run_pin(self):
         data = self.root / "fresh"
         identity = load_or_create_identity(data)
+        cache = data / DERP_MAP_CACHE_NAME
         with patch.dict(os.environ, {"FAKE_MODE": ""}):
-            self.assertEqual(pick_region(self.executable, data / DERP_MAP_CACHE_NAME), 7)
-            pinned = ensure_derp_home_region(data, identity, self.executable)
+            self.assertEqual(pick_region(self.executable, cache, expected_sha256=self.digest), 7)
+            pinned = ensure_derp_home_region(data, identity, self.executable, expected_sha256=self.digest)
         self.assertEqual(pinned.derp_home_region, 7)
         self.assertEqual((pinned.listen_private, pinned.dial_private), (identity.listen_private, identity.dial_private))
         with patch.dict(os.environ, {"FAKE_MODE": "no-region"}):
             # Already pinned: no probe, no change.
             self.assertEqual(ensure_derp_home_region(data, pinned, self.executable).derp_home_region, 7)
             with self.assertRaisesRegex(LinkError, "LINK_REGION_UNAVAILABLE"):
-                pick_region(self.executable, data / DERP_MAP_CACHE_NAME)
+                pick_region(self.executable, cache, expected_sha256=self.digest)
         with patch.dict(os.environ, {"FAKE_MODE": "zero-region"}):
             with self.assertRaisesRegex(LinkError, "LINK_REGION_UNAVAILABLE"):
-                pick_region(self.executable, data / DERP_MAP_CACHE_NAME)
+                pick_region(self.executable, cache, expected_sha256=self.digest)
 
 
 class PinDerpHomeRegionTests(unittest.TestCase):
@@ -282,6 +313,36 @@ class PinDerpHomeRegionTests(unittest.TestCase):
             pin_derp_home_region(self.data, 9)
         self.assertEqual((self.data / IDENTITY_NAME).read_text(encoding="utf-8"), "{}")
 
+    def test_concurrent_pins_from_several_processes_agree_on_one_region(self):
+        identity = load_or_create_identity(self.data)
+        script = ("import sys; from pathlib import Path; from ratatoss.identity import pin_derp_home_region; "
+                  "print(pin_derp_home_region(Path(sys.argv[1]), int(sys.argv[2])).derp_home_region)")
+        root = Path(__file__).resolve().parents[1]
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")]))}
+        processes = [subprocess.Popen([sys.executable, "-c", script, str(self.data), str(region)],
+                                      stdout=subprocess.PIPE, text=True, env=env)
+                     for region in range(1, 9)]
+        results = {process.communicate(timeout=60)[0].strip() for process in processes}
+        self.assertTrue(all(process.returncode == 0 for process in processes))
+        self.assertEqual(len(results), 1)
+        stored = load_or_create_identity(self.data)
+        self.assertEqual(str(stored.derp_home_region), results.pop())
+        self.assertEqual((stored.listen_private, stored.dial_private), (identity.listen_private, identity.dial_private))
+        self.assertEqual(sorted(path.name for path in self.data.iterdir()), [IDENTITY_NAME])
+
+    def test_pin_lock_waits_for_a_live_holder_and_clears_a_stale_one(self):
+        load_or_create_identity(self.data)
+        lock = self.data / f".{IDENTITY_NAME}.lock"
+        lock.write_bytes(b"")
+        with patch.object(identity_module, "PIN_LOCK_TIMEOUT_S", 0.2):
+            with self.assertRaises(TimeoutError):
+                pin_derp_home_region(self.data, 9)
+        self.assertIsNone(load_or_create_identity(self.data).derp_home_region)
+        stale = time.time() - identity_module.STALE_PART_AGE_S - 5
+        os.utime(lock, (stale, stale))
+        self.assertEqual(pin_derp_home_region(self.data, 9).derp_home_region, 9)
+        self.assertFalse(lock.exists())
+
     def test_missing_identity_is_not_created_by_pinning(self):
         with self.assertRaises(FileNotFoundError):
             pin_derp_home_region(self.data, 9)
@@ -300,9 +361,9 @@ class WindowsPinTests(unittest.TestCase):
                     with self.assertRaisesRegex(LinkError, "LINK_NOT_PINNED"):
                         verify_link_executable(executable)
 
+    @unittest.skipUnless(RECIPE.is_file(), "packaging scripts are kept outside the installed wheel")
     def test_pin_matches_the_build_recipe(self):
-        recipe = (Path(__file__).resolve().parents[1] / "packaging" / "croc-direct" / "build.py").read_text(
-            encoding="utf-8")
+        recipe = RECIPE.read_text(encoding="utf-8")
         self.assertIn(f'"windows-amd64": "{link_module.LINK_WINDOWS_X64_SHA256}"', recipe)
         self.assertIn(f'LINK_VERSION = "{LINK_VERSION}"', recipe)
 
