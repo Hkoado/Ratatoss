@@ -31,8 +31,10 @@ class ControllerConfig:
             {"max_manifest_bytes", "max_targets", "lan_peers", "fallbacks"},
             "controller",
         )
-        slots, profiles = _links(config["links"], path.parent)
-        routes = _routes(config["routes"], slots)
+        slots, profiles, relay_links = _links(config["links"], path.parent)
+        routes, relay_routes = _routes(config["routes"], slots)
+        if not set(relay_routes.values()) <= relay_links:
+            raise ValueError("A route relay_link must not be a direct_only link")
         lan = _ids(config["lan_peers"], "lan_peers") if "lan_peers" in config else None
         if lan is not None and len(lan) != 2:
             raise ValueError("lan_peers must contain two distinct device IDs")
@@ -53,6 +55,8 @@ class ControllerConfig:
             max_sessions=_positive(config["max_sessions"], "max_sessions"),
             lan_peers=(lan[0], lan[1]) if lan else None,
             fallbacks=MappingProxyType(fallbacks),
+            relay_links=frozenset(relay_links),
+            relay_routes=MappingProxyType(relay_routes),
         )
         return cls(
             schedule, MappingProxyType(profiles),
@@ -80,14 +84,20 @@ def _ids(value: object, name: str) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _links(links: object, parent: Path) -> tuple[dict[str, int], dict[str, LeaseProfile]]:
+def _links(links: object, parent: Path) -> tuple[dict[str, int], dict[str, LeaseProfile], set[str]]:
     _fields(links, set(), None, "links")
-    slots, profiles = {}, {}
+    slots, profiles, relay_links = {}, {}, set()
     for name, link in links.items():
         if not name or not name.isascii() or not all(char.isalnum() or char in "-_" for char in name):
             raise ValueError("Link names must consist of ASCII letters, digits, hyphens or underscores")
-        _fields(link, {"max_sessions"}, {"budget", "benchmark"}, "link")
+        _fields(link, {"max_sessions"}, {"budget", "benchmark", "direct_only"}, "link")
         slots[name] = _positive(link["max_sessions"], "link max_sessions")
+        if type(link.get("direct_only", False)) is not bool:
+            raise ValueError("link direct_only must be true or false")
+        # ADR 0003: a Croc link may carry file data through a relay unless both
+        # Nodes run the direct-only profile on it, so relay is the default.
+        if not link.get("direct_only", False):
+            relay_links.add(name)
         if "budget" in link and "benchmark" in link:
             raise ValueError("Specify a single budget source per link")
         if "budget" in link:
@@ -102,7 +112,7 @@ def _links(links: object, parent: Path) -> tuple[dict[str, int], dict[str, Lease
             if not isinstance(available, dict) or reference["profile"] not in available:
                 raise ValueError("Benchmark profile is unavailable")
             profiles[name] = _budget(available[reference["profile"]], measured=True)
-    return slots, profiles
+    return slots, profiles, relay_links
 
 
 def _budget(value: object, *, measured: bool = False) -> LeaseProfile:
@@ -112,12 +122,13 @@ def _budget(value: object, *, measured: bool = False) -> LeaseProfile:
     return LeaseProfile(**{field: value[field] for field in fields})
 
 
-def _routes(entries: object, slots: Mapping[str, int]) -> dict[tuple[str, str], str]:
+def _routes(entries: object, slots: Mapping[str, int]
+            ) -> tuple[dict[tuple[str, str], str], dict[tuple[str, str], str]]:
     if not isinstance(entries, list):
         raise ValueError("routes must be an array of tables")
-    result = {}
+    result, relay = {}, {}
     for route in entries:
-        _fields(route, {"source", "target", "link"}, set(), "route")
+        _fields(route, {"source", "target", "link"}, {"relay_link"}, "route")
         source, target = _ids([route["source"], route["target"]], "route")
         link = route["link"]
         if not isinstance(link, str) or link not in slots:
@@ -125,4 +136,9 @@ def _routes(entries: object, slots: Mapping[str, int]) -> dict[tuple[str, str], 
         if (source, target) in result:
             raise ValueError("Duplicate route")
         result[source, target] = link
-    return result
+        if "relay_link" in route:
+            fallback = route["relay_link"]
+            if not isinstance(fallback, str) or fallback not in slots or fallback == link:
+                raise ValueError("Route relay_link must name another configured link")
+            relay[source, target] = fallback
+    return result, relay

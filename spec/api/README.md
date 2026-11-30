@@ -26,6 +26,7 @@ Trong `openapi.json`, mỗi request hoặc mã response có mẫu ở `content.a
 | `GET /v1/offers/{offer_id}` | 200 | `offer-detail-response.json` |
 | `POST /v1/offers/{offer_id}/decision` | 200 | `offer-accept-*`, `offer-peer-accept-*`, `offer-decline-*` |
 | `POST /v1/offers/{offer_id}/withdraw` | 200 | `offer-withdraw-response.json` |
+| `POST /v1/offers/{offer_id}/relay-consent` | 200 | `offer-relay-consent-*` |
 | `POST /v1/jobs/{job_id}/cancel` | 200 | `job-cancel-response.json` |
 | `GET /v1/jobs/{job_id}/status` | 200 | `job-source-status-response.json`, `job-target-status-response.json` |
 | `POST /v1/devices/me/heartbeat` | 200 | `heartbeat-*`. `reconcile_required` báo epoch kết nối mới |
@@ -108,9 +109,18 @@ DB chỉ giữ SHA-256 của mã ghi danh, token và mã ghép. Mã đối chi�
 | `POST /api/pairs`, `POST /api/pairs/claim`, `POST /api/pairs/{pair_id}/decision` | Mở phiên ghép, nhập `{"pair_code"}` của máy kia, gửi `{"decision":"CONFIRM"\|"REJECT"}` sau khi so mã đối chiếu. |
 | `POST /api/jobs`, `POST /api/jobs/{job_id}/cancel` | Nguồn gửi `{"path":"<tuyệt đối>","target_device_ids":[...]}`. Node chụp bản nguồn bền vững dưới một `job_id` mới rồi gọi `POST /v1/jobs` với chính ID đó làm `job_id` và `Idempotency-Key`. Khi mất kết nối, Node giữ yêu cầu và gửi lại cùng khóa. |
 | `POST /api/jobs/upload` | Bộ chọn tệp gửi nội dung theo luồng với `Content-Type: application/octet-stream`, `Content-Length`, tên tệp mã hóa URL trong `X-Ratatoss-File-Name` và mảng ID đích dạng JSON trong `X-Ratatoss-Targets`. Node kiểm số byte và chỗ trống, tạo bản chụp rồi dọn tệp tạm. Phản hồi trả `job_id` và `published`. |
+| `POST /api/offers/{offer_id}/relay` | `{"relay_profile":"<link>"}`. Chỉ đích gửi được, và chỉ cho đúng profile đang được đề nghị trong `relay_proposal` của job. Node gọi `POST /v1/offers/{offer_id}/relay-consent`. UI hiện **Chưa thiết lập được đường trực tiếp**, lý do và nút **Chuyển đường truyền**, rồi hộp thoại **Xác nhận chuyển** / **Tiếp tục chờ**. |
 | `POST /api/offers/{offer_id}/decision`, `POST /api/offers/{offer_id}/withdraw` | `{"decision":"ACCEPT"\|"DECLINE","allow_forward":bool}`. Với `ACCEPT`, Node tải chi tiết offer, kiểm manifest bằng `verify_offer_manifest`, lưu consent, `allow_forward` và vị trí lưu trước khi gọi controller. Khi rút, Node chặn RX/TX cục bộ trước rồi mới gọi controller. |
 
 Mọi request phải từ client loopback với `Host` khớp chính xác địa chỉ đã bind. Request có `Origin` phải khớp origin loopback. Mỗi thao tác không phải `GET` cần thêm `Origin`, cookie phiên hợp lệ và header `X-Ratatoss-CSRF` khớp phiên. Thiếu một điều kiện thì Node trả `403 Forbidden` dạng plain text trước khi chạm vào Agent. Body JSON phải đúng tập trường và tối đa 64 KiB. Body upload chịu giới hạn `transfer.max_source_bytes`, báo `413` khi vượt hoặc `507` khi thiếu chỗ trống. Lỗi API dạng JSON dùng `{"error":{"code","message"}}`.
+
+### Xác nhận chuyển qua relay (ADR 0003)
+
+| Route controller | Hợp đồng |
+| --- | --- |
+| `POST /v1/offers/{offer_id}/relay-consent` | Đích của offer `ACCEPTED` trong job `OPEN` gửi `{"relay_profile":"<link>"}` với `Idempotency-Key`. Link phải là relay có route tới chính thiết bị đó, nếu không trả `409`. Thiết bị khác nhận `404`. Gửi lặp trả cùng `confirmed_at`. Kết quả `{"offer_id","job_id","relay_profile","state":"CONFIRMED","confirmed_at"}`. Xác nhận gắn với offer và profile, nên rút, hủy job hay đổi profile đều cần xác nhận mới. |
+| `GET /v1/jobs/{job_id}/status` | View của đích thêm `relay_proposal` (`null` hoặc `{"relay_profile","reason","confirmed"}`) và `relay_confirmations`. `reason` là `NO_DIRECT_ROUTE` hoặc lý do lần thử trực tiếp cuối, ví dụ `DIRECT_PATH_UNAVAILABLE`, `TRANSPORT_TIMEOUT`, `LEASE_EXPIRED`. View của nguồn thêm `relay` cho từng đích: `null`, `WAITING_CONFIRMATION` hoặc `CONFIRMED`. Chỉ đích bị ảnh hưởng thấy chi tiết. |
+| `POST /v1/assignments/{id}/fail` | Thêm mã `DIRECT_PATH_UNAVAILABLE` cho lý do quan sát ở tầng truyền. Agent ánh xạ `DIRECT_ONLY_UNSUPPORTED`, `DIRECT_PATH_LOST` và `RELAY_PAYLOAD_DETECTED` của adapter #89 sang mã này và giữ mã chi tiết trong lỗi của job. |
 
 ### Luồng Agent
 

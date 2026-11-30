@@ -12,9 +12,12 @@ from starlette.concurrency import run_in_threadpool
 
 from . import connections, idempotency, leases
 from .api import respond
-from .common import IDEMPOTENCY_CONFLICT, Reply, decode_body, error, payload_sha256, utc
+from .common import IDEMPOTENCY_CONFLICT, Reply, decode_body, error, payload_sha256
 from .registry import SQLITE_MAX_INTEGER, Registry, RegistryError, is_uuid4, validate_job
 from .runtime import ControllerRuntime
+from .schedule import confirm_relay, with_relay_state
+
+FAIL_CODES = ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT", "DIRECT_PATH_UNAVAILABLE")
 
 Identify = Callable[[sqlite3.Connection, list[str]], str | None]
 ActivePairId = Callable[[sqlite3.Connection, str, str], str | None]
@@ -208,7 +211,16 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
 
     @router.get("/jobs/{job_id}/status")
     async def job_status(job_id: str, request: Request):
-        return await run(request, lambda r, d, _, _replay: r.job_status(d, job_id), resource_id=job_id)
+        return await run(request, lambda r, d, _, _replay: with_relay_state(
+            r, runtime.config.schedule, runtime.config.lease_profiles, r.job_status(d, job_id),
+        ), resource_id=job_id)
+
+    @router.post("/offers/{offer_id}/relay-consent")
+    async def relay_consent(offer_id: str, request: Request):
+        def apply(registry, device_id, body, _replay):
+            _keys(body, "relay_profile")
+            return confirm_relay(registry, runtime.config.schedule, device_id, offer_id, body["relay_profile"])
+        return await run(request, apply, resource_id=offer_id, json_body=True, durable=True, resource="offer")
 
     @router.post("/devices/me/heartbeat")
     async def heartbeat(request: Request):
@@ -236,18 +248,24 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
     @router.get("/devices/me/assignments")
     async def list_assignments(request: Request):
         def apply(registry, device_id, _body, _replay):
-            if not runtime.dispatch_profiles:
-                return {"server_time": utc(registry.now_ms), "assignments": []}
-            return leases.list_assignments(registry, device_id, runtime.codes)
+            snapshot = leases.list_assignments(registry, device_id, runtime.codes)
+            # Hide relay leases the target never confirmed, e.g. from an older scheduler.
+            snapshot["assignments"] = [item for item in snapshot["assignments"]
+                                       if runtime.relay_authorized(registry, item)]
+            return snapshot
         return await run(request, apply, refresh=True)
 
     @router.post("/assignments/{assignment_id}/ready")
     async def ready(assignment_id: str, request: Request):
         def apply(registry, device_id, _body, replay):
-            profiles = runtime.dispatch_profiles
-            if not profiles:
-                raise RegistryError(409)
-            return leases.ready(registry, device_id, assignment_id, runtime.codes, profiles, replay=replay)
+            assignment = registry.row(
+                "SELECT job_id, target_device_id, relay_profile FROM assignments "
+                "WHERE assignment_id = ? AND target_device_id = ?", (assignment_id, device_id),
+            )
+            if assignment is not None and not runtime.relay_authorized(registry, assignment):
+                raise RegistryError(409, "The target has not confirmed this relay.")
+            return leases.ready(registry, device_id, assignment_id, runtime.codes,
+                                runtime.config.lease_profiles, replay=replay)
 
         return await run(
             request, apply,
@@ -266,7 +284,7 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
     async def fail(assignment_id: str, request: Request):
         def apply(registry, device_id, body, _replay):
             _keys(body, "code")
-            if body["code"] not in ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT"):
+            if body["code"] not in FAIL_CODES:
                 raise RegistryError(400)
             return leases.fail(registry, device_id, assignment_id, body["code"])
         return await run(request, apply, resource_id=assignment_id, json_body=True, durable=True,

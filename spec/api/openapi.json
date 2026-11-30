@@ -1972,6 +1972,85 @@
           }
         }
       }
+    },
+    "/v1/offers/{offer_id}/relay-consent": {
+      "post": {
+        "operationId": "confirmOfferRelay",
+        "summary": "Confirm that a relay may carry the target's missing batches",
+        "description": "Only the target of an ACCEPTED offer in an OPEN job may confirm, and only a relay link that has a configured route to it. Other devices get 404; another link gets 409. A repeat returns the same confirmed_at. The scheduler issues relay leases, lists them and accepts ready only after this confirmation (ADR 0003).",
+        "security": [
+          {
+            "DeviceBearer": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "offer_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Id"
+            }
+          },
+          {
+            "$ref": "#/components/parameters/IdempotencyKey"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RelayConsentRequest"
+              },
+              "examples": {
+                "offer-relay-consent-request": {
+                  "x-example-file": "examples/offer-relay-consent-request.json",
+                  "value": {
+                    "relay_profile": "wan-relay"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful operation.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RelayConsent"
+                },
+                "examples": {
+                  "offer-relay-consent-response": {
+                    "x-example-file": "examples/offer-relay-consent-response.json",
+                    "value": {
+                      "offer_id": "00000000-0000-4000-8000-000000000008",
+                      "job_id": "00000000-0000-4000-8000-000000000006",
+                      "relay_profile": "wan-relay",
+                      "state": "CONFIRMED",
+                      "confirmed_at": "2026-11-18T12:00:40Z"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "$ref": "#/components/responses/NotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/Conflict"
+          }
+        }
+      }
     }
   },
   "components": {
@@ -2638,6 +2717,29 @@
                 "type": "null"
               }
             ]
+          },
+          "relay": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              null,
+              "WAITING_CONFIRMATION",
+              "CONFIRMED"
+            ],
+            "description": "Source view: relay state of this target under ADR 0003."
+          },
+          "relay_proposal": {
+            "$ref": "#/components/schemas/RelayProposal",
+            "description": "Target view only."
+          },
+          "relay_confirmations": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Target view only: relay links this target confirmed."
           }
         },
         "required": [
@@ -3056,7 +3158,8 @@
               "NO_SLOT",
               "NO_SPACE",
               "TRANSPORT_TIMEOUT",
-              "CORRUPT"
+              "CORRUPT",
+              "DIRECT_PATH_UNAVAILABLE"
             ]
           }
         },
@@ -3557,6 +3660,74 @@
         },
         "required": [
           "error"
+        ],
+        "additionalProperties": false
+      },
+      "RelayConsentRequest": {
+        "type": "object",
+        "properties": {
+          "relay_profile": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        "required": [
+          "relay_profile"
+        ],
+        "additionalProperties": false,
+        "description": "ADR 0003: the target confirms that this relay link may carry the batches it still misses."
+      },
+      "RelayConsent": {
+        "type": "object",
+        "properties": {
+          "offer_id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "job_id": {
+            "$ref": "#/components/schemas/Id"
+          },
+          "relay_profile": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string",
+            "const": "CONFIRMED"
+          },
+          "confirmed_at": {
+            "$ref": "#/components/schemas/Utc"
+          }
+        },
+        "required": [
+          "offer_id",
+          "job_id",
+          "relay_profile",
+          "state",
+          "confirmed_at"
+        ],
+        "additionalProperties": false
+      },
+      "RelayProposal": {
+        "type": [
+          "object",
+          "null"
+        ],
+        "description": "Shown only to the affected target when direct paths are exhausted and a relay can reach it.",
+        "properties": {
+          "relay_profile": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string",
+            "description": "NO_DIRECT_ROUTE or the observed reason of the latest direct attempt."
+          },
+          "confirmed": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "relay_profile",
+          "reason",
+          "confirmed"
         ],
         "additionalProperties": false
       }
