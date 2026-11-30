@@ -9,7 +9,7 @@
 | `goodput-samples` | `pass` | [goodput-samples.json](goodput-samples.json) và log thô trong `runs/`, `received/` |
 | `bottleneck-groups` | `blocked` | [bottleneck-groups.json](bottleneck-groups.json): chưa có lượt đồng thời chồng đủ lâu, LAN B↔C chưa đo trên hai máy |
 
-Cổng #10 chỉ mở khi cả hai phép kiểm đạt, nên #10 vẫn chờ một ca đo đồng thời.
+**Quyết định của chủ dự án (01/12/2026).** Cổng mở #10 chỉ còn yêu cầu `goodput-samples` ([cấu hình](../../../.github/issue-readiness.json)). `bottleneck-groups` vẫn giữ `blocked` trong báo cáo này và chuyển thành điều kiện nghiệm thu của #10: scheduler nhận năng lực nhóm nghẽn từ số đo hoặc cấu hình đã khóa cho ca thử, như AGENTS.md quy định. Không giá trị năng lực nào được suy ra từ ca đo này. Ca đồng thời `--repeat 30` và LAN B↔C hai máy (#104) là nguồn số đo cho phần đó.
 
 ## Profile đã khóa
 
