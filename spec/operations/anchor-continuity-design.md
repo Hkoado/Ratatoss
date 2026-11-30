@@ -64,7 +64,7 @@ remaining       = PEER_RETURN_TIMEOUT_S − offline_elapsed   (đề xuất 600 
 | Khi hết hạn | Hành vi |
 | --- | --- |
 | Thành viên vắng là đích | Offer của nó sang `CANCELED`, lý do `PEER_TIMEOUT`; đích khác chạy tiếp |
-| Một batch còn thiếu và mọi ứng viên nguồn đã rời job, hết hạn chờ riêng hoặc xác nhận không giữ batch theo §7 | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`. Khi còn ứng viên chưa reconcile và chưa hết hạn, giữ `WAITING_SOURCE` |
+| Một batch còn thiếu và tập ứng viên gửi theo §7 rỗng | Offer còn thiếu batch đó sang `CANCELED`, lý do `SOURCE_TIMEOUT`. Khi còn ứng viên chưa reconcile và chưa hết hạn, giữ `WAITING_SOURCE` |
 | Mọi offer đã kết thúc | Job đóng, kết quả theo quy tắc hiện hành; batch đã xác minh giữ cho lần gửi lại |
 | Thiết bị quay lại sau khi job đóng | Lỗi job đã đóng, UI hiện "đã hết hạn", không cấp lease |
 
@@ -89,9 +89,22 @@ leases    = member.reconcile.running_leases   (kèm lease_remaining_ms)
 
 Không dùng attestation có chữ ký. Thiếu xác nhận relay hoặc profile đã đổi thì không cấp lease relay cho đích đó tới khi chính đích xác nhận lại.
 
-Hủy job qua bàn giao theo [ADR 0005 mục 6](../governance/adr/0005-anchor-continuity.md#quyết-định): reconcile và advertise mang trạng thái job cùng bằng chứng hủy (bí mật hủy, kiểm bằng `SHA-256(bí mật) = cancel_commitment` trong danh sách thành viên); chỉ báo cáo có bằng chứng hợp lệ mới được áp dụng; anchor chỉ trả hủy thành công sau khi mọi thành viên online đã lưu bền `CANCELED`; thành viên đã lưu từ chối assignment, `ready` và mã Croc của job; anchor kế tiếp thấy bất kỳ báo cáo `CANCELED` nào thì áp dụng ngay. Nguồn chưa nhận thành công thì gửi lại lệnh hủy cho anchor kế tiếp.
+Hủy job qua bàn giao theo [ADR 0005 mục 6](../governance/adr/0005-anchor-continuity.md#quyết-định): reconcile và advertise mang trạng thái job cùng bằng chứng hủy (bí mật hủy, kiểm bằng `SHA-256(bí mật) = cancel_commitment` trong danh sách thành viên); chỉ báo cáo có bằng chứng hợp lệ mới được áp dụng; anchor chỉ trả hủy thành công sau khi mọi thành viên online đã lưu bền `CANCELED`; thành viên đã lưu từ chối assignment, `ready` và mã Croc của job; anchor kế tiếp thấy báo cáo `CANCELED` có bằng chứng hợp lệ thì áp dụng ngay. Nguồn chưa nhận thành công thì gửi lại lệnh hủy cho anchor kế tiếp.
 
-Để xét `SOURCE_TIMEOUT` cho từng batch, lấy nguồn và các đích đã tham gia trong danh sách thành viên mà anchor biết. Phân biệt thành viên chưa reconcile với thành viên đã reconcile đầy đủ theo cặp anchor hiện hành và báo không có batch. Ảnh chụp từ anchor trước có thể giúp nhận diện nguồn nhưng không chứng minh batch vắng mặt, vì Node có thể đã lưu bền batch trước bàn giao mà ACK chưa tới. Thành viên chưa reconcile vẫn là ứng viên trong hạn chờ riêng theo §6. Chỉ dùng inventory đã xác nhận qua reconcile hoặc ACK hợp lệ và kiểm quyền chuyển tiếp trước khi cấp lease. Khi một ứng viên quay lại trong hạn, reconcile rồi giao phần còn thiếu nếu có batch hợp lệ.
+Để xét `SOURCE_TIMEOUT` cho từng batch, lấy nguồn và các đích khác đã tham gia trong danh sách thành viên mà anchor biết, còn quyền theo job:
+
+```text
+có_thể_gửi(m) = m là nguồn
+             hoặc m chưa reconcile theo cặp hiện hành            (chưa biết allow_forward, coi là có thể)
+             hoặc m.reconcile.allow_forward = true
+ứng_viên(b)   = { m | có_thể_gửi(m), chưa rời job, chưa hết hạn chờ riêng,
+                      và (m chưa reconcile hoặc b ∈ m.reconcile.verified_batch_ids) }
+có ứng viên online giữ b          → cấp lease
+không, nhưng còn ứng viên chưa reconcile trong hạn → WAITING_SOURCE
+ứng_viên(b) rỗng                  → SOURCE_TIMEOUT
+```
+
+Phân biệt thành viên chưa reconcile với thành viên đã reconcile đầy đủ theo cặp anchor hiện hành và báo không có batch hoặc `allow_forward=false`; hai loại sau bị loại ngay, không chờ hết hạn của chúng. Ảnh chụp từ anchor trước có thể giúp nhận diện nguồn nhưng không chứng minh batch vắng mặt, vì Node có thể đã lưu bền batch trước bàn giao mà ACK chưa tới. Thành viên chưa reconcile vẫn là ứng viên trong hạn chờ riêng theo §6. Chỉ dùng inventory đã xác nhận qua reconcile hoặc ACK hợp lệ và kiểm quyền chuyển tiếp trước khi cấp lease. Khi một ứng viên quay lại trong hạn, reconcile rồi giao phần còn thiếu nếu có batch hợp lệ.
 
 ## 8. Split-brain
 
