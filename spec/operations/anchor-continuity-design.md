@@ -18,7 +18,7 @@ Anchor không sở hữu consent, batch hay receipt.
 ```text
 MEMBER ──(anchor vắng quá OFFLINE_AFTER_S, hạng cao nhất)──► CLAIMING ──(hết CLAIM_GRACE_S, không claim cao hơn)──► ACTIVE
 CLAIMING ──(thấy claim cao hơn hoặc anchor cũ quay lại)──► MEMBER
-ACTIVE ──(thấy epoch cao hơn)──► DEPUTY
+ACTIVE ──(thấy (epoch, rank_key) cao hơn)──► DEPUTY
 DEPUTY ──(hết ANCHOR_COOLDOWN_S và anchor vắng)──► CLAIMING
 ```
 
@@ -44,7 +44,8 @@ Chỉ xét thành viên online, có danh sách thành viên của job (ADR 0004)
 
 ## 5. Fencing và lease thay thế
 
-- Lease mang `anchor_epoch` và `anchor_device_id`; lệch epoch → `STALE_EPOCH`, sai thiết bị → `NOT_ANCHOR`.
+- Lease mang `anchor_epoch` và `anchor_device_id`. Thứ tự anchor so theo `(anchor_epoch, rank_key)` của claim đã thắng; thành viên ghi cặp cao nhất đã thấy. Lease từ anchor có cặp thấp hơn → `STALE_EPOCH`, kể cả khi cùng epoch; sai thiết bị → `NOT_ANCHOR`.
+- Anchor `ACTIVE` thấy advertise có cặp cao hơn thì xuống `DEPUTY`, ngừng cấp lease và hủy lease chưa chạy. Lease đang chạy của nó được bên thắng coi là lease cũ theo quy tắc lease thay thế dưới đây.
 - Lease cũ chạy tới hết `lease_remaining_ms`; không gia hạn, không mở phiên mới.
 - Giữ bất biến một lần giao còn hiệu lực cho mỗi `(job, đích, batch)` ([Lưu trữ và phục hồi](../../docs/storage-and-recovery.md#sqlite-và-thứ-tự-commit)). Anchor mới chỉ cấp lease thay thế khi:
   - cả đầu gửi và đầu nhận của lease cũ đã báo dừng qua reconcile (`fail`, hủy, hoặc không còn trong lease đang chạy), hoặc
@@ -55,8 +56,9 @@ Chỉ xét thành viên online, có danh sách thành viên của job (ADR 0004)
 ## 6. Thời hạn chờ máy vắng
 
 ```text
-offline_since = lúc anchor hiện hành đánh dấu thiết bị OFFLINE
-              (thiết bị vắng là anchor cũ: lúc ACTIVE − OFFLINE_AFTER_S)
+offline_since = mốc đánh dấu OFFLINE đã lưu, theo đồng hồ đơn điệu của máy lưu
+              thành viên thường: mốc anchor hiện hành đánh dấu OFFLINE
+              anchor cũ: lần advertise cuối + OFFLINE_AFTER_S, do ứng viên thắng lưu trong claim
 deadline      = offline_since + PEER_RETURN_TIMEOUT_S   (đề xuất 600 giây)
 ```
 
@@ -86,7 +88,7 @@ Không dùng attestation có chữ ký. Thiếu xác nhận relay hoặc profile
 | Tình huống | Hành vi | Hậu quả chấp nhận |
 | --- | --- | --- |
 | Phân vùng, hai anchor khác epoch | Mỗi nửa cấp lease cho đích của mình; đây là ngoại lệ của bất biến lease, cần duyệt | Truyền trùng; hash và receipt vẫn đúng |
-| Mạng liền lại | Bên thắng theo epoch rồi `rank_key`; bên kia hủy lease chưa chạy | Byte trùng ghi vào telemetry |
+| Mạng liền lại | Bên thắng theo `(epoch, rank_key)`, kể cả khi cùng epoch; bên thua xuống `DEPUTY`, hủy lease chưa chạy, lease đang chạy xử lý như lease cũ (§5) | Byte trùng ghi vào telemetry |
 | Hai claim cùng epoch | Claim có `rank_key` cao nhất thắng | Không có hai anchor `ACTIVE` trong một phân vùng |
 
 ## 9. Tuyến và relay
@@ -96,7 +98,7 @@ Theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#thiết-k�
 ## 10. Hợp đồng đề xuất
 
 - API: `POST /v1/anchor/advertise`, `POST /v1/anchor/claim`, `GET /v1/jobs/{job_id}/anchor`; thêm `anchor_epoch` vào assignment và reconcile; reconcile mang `running_leases` kèm `lease_remaining_ms`, consent và `relay_confirmations`; mã lỗi `STALE_EPOCH`, `NOT_ANCHOR`; lý do kết thúc offer `PEER_TIMEOUT`, `SOURCE_TIMEOUT`.
-- Controller DB: `jobs.anchor_epoch`, `jobs.designated_anchor_id`, `anchor_claims(job_id, epoch, device_id, boot_id, rank_key, claimed_at_ms, evidence_sha256)`, mốc `offline_since_ms` theo thành viên của job.
+- Controller DB: `jobs.anchor_epoch`, `jobs.designated_anchor_id`, `anchor_claims(job_id, epoch, device_id, boot_id, rank_key, claimed_at_ms, prev_anchor_offline_since_ms, evidence_sha256)`, mốc `offline_since_ms` theo thành viên của job.
 - Node DB: `local_jobs.anchor_role`, `anchor_epoch_seen`, `anchor_claim_intent`.
 - Cấu hình: `RATATOSS_CLAIM_GRACE_S`, `RATATOSS_ANCHOR_COOLDOWN_S`, `RATATOSS_ANCHOR_STALL_S`, `RATATOSS_PEER_RETURN_TIMEOUT_S`.
 - Tăng phiên bản schema và có đường nâng cấp, theo cách đã làm với `relay_consents` ([DB README](../db/README.md#controller)).
