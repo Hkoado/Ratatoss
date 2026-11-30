@@ -184,6 +184,33 @@ def node(conn):
     conn.execute("DELETE FROM outbox WHERE job_id=? AND batch_id=0 AND event_kind='ACK' AND first_sent_at_ms IS NULL", (job,))
     conn.execute("COMMIT")
     assert conn.execute("SELECT COUNT(*) FROM outbox WHERE event_kind='ACK'").fetchone() == (0,)
+    node_pairs(conn)
+
+
+def node_pairs(conn):
+    listen, dial, other = ("nodekey:" + sha256(name).hexdigest() for name in (b"listen", b"dial", b"other"))
+    pair_sql = """
+        INSERT INTO pairs(device_id, display_name, listen_public_key, dial_public_key,
+                          derp_home_region, state, paired_at_ms, revoked_at_ms)
+        VALUES (?, ?, ?, ?, ?, ?, 10, ?)
+    """
+    peer = uid()
+    conn.execute(pair_sql, (peer, "Máy B", listen, dial, 2, "ACTIVE", None))
+    rejected(conn, "SQLITE_CONSTRAINT_PRIMARYKEY", pair_sql, (peer, "Máy B", other, "nodekey:" + "0" * 64, 2, "ACTIVE", None))
+    rejected(conn, "SQLITE_CONSTRAINT_UNIQUE", pair_sql, (uid(), "Máy C", other, dial, 2, "ACTIVE", None))
+    for bad in (
+        (uid(), "", other, "nodekey:" + "1" * 64, 2, "ACTIVE", None),
+        (uid(), "Máy C", other, other, 2, "ACTIVE", None),
+        (uid(), "Máy C", "privkey:" + "1" * 64, "nodekey:" + "2" * 64, 2, "ACTIVE", None),
+        (uid(), "Máy C", other, "nodekey:" + "3" * 64, 0, "ACTIVE", None),
+        (uid(), "Máy C", other, "nodekey:" + "4" * 64, 2, "REVOKED", None),
+        (uid(), "Máy C", other, "nodekey:" + "5" * 64, 2, "ACTIVE", 11),
+        (uid(), "Máy C", other, "nodekey:" + "6" * 64, 2, "REVOKED", 9),
+    ):
+        rejected(conn, "SQLITE_CONSTRAINT_CHECK", pair_sql, bad)
+    conn.execute("UPDATE pairs SET state='REVOKED', revoked_at_ms=11 WHERE device_id=?", (peer,))
+    conn.execute("UPDATE pairs SET state='ACTIVE', revoked_at_ms=NULL, paired_at_ms=12 WHERE device_id=?", (peer,))
+    assert conn.execute("SELECT COUNT(*) FROM pairs WHERE state='ACTIVE'").fetchone() == (1,)
 
 
 if __name__ == "__main__":

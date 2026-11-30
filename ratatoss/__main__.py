@@ -34,11 +34,14 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
                  bundled_croc: Path | None = None, bundled_direct_croc: Path | None = None):
     from .app import create_app
     from .database import NODE_DATABASE_NAME, initialize_database
+    from .identity import load_or_create_identity
 
+    # An unreadable identity stops startup instead of minting a replacement.
+    identity = load_or_create_identity(settings.data_dir)
     initialize_database(settings.data_dir / NODE_DATABASE_NAME, "node")
     config = node_config_path(settings, config)
     if config is None:
-        return create_app(port)
+        return create_app(port, identity=identity)
 
     from .agent import NodeAgent
     from .controller_client import ControllerClient
@@ -56,7 +59,7 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
         download_dir=node_config.download_dir, max_source_bytes=node_config.max_source_bytes,
         display_name=node_config.display_name,
     )
-    return create_app(port, agent)
+    return create_app(port, agent, identity)
 
 
 def main() -> int:

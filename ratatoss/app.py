@@ -64,7 +64,7 @@ class LocalSessions:
         return hmac.compare_digest(self.token(session), token)
 
 
-def create_app(port: int = DEFAULT_NODE_PORT, agent=None) -> FastAPI:
+def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None) -> FastAPI:
     authority = f"{LOOPBACK}:{port}"
     authorities = {authority, LOOPBACK} if port == 80 else {authority}
     loopback_origins = {f"http://{host}" for host in authorities}
@@ -119,6 +119,13 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None) -> FastAPI:
         if agent is None:
             return {"status": "ok", "mode": "starter", "transport_enabled": False}
         return {"status": "ok", "mode": "node", "transport_enabled": bool(agent.budgets)}
+
+    @app.get("/api/identity")
+    async def device_identity():
+        # Available in starter mode too: the code is shown before any controller exists.
+        if identity is None:
+            return _error(503, "IDENTITY_UNAVAILABLE", "Node chưa nạp danh tính thiết bị.")
+        return identity.public_view()
 
     @app.get("/api/session")
     async def session():
