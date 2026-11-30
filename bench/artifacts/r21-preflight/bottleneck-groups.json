@@ -14,19 +14,19 @@
         {
           "a_b_started_at": "2026-11-30T19:00:28.389+00:00",
           "a_d_started_at": "2026-11-30T19:03:48.169+00:00",
-          "overlap_s": 0.479,
-          "a_b_tx_goodput_bps": 25356577,
-          "a_d_tx_goodput_bps": 7943403
+          "estimated_overlap_s": 0.479,
+          "a_b_tx_progress_rate_bps": 25356577,
+          "a_d_tx_progress_rate_bps": 7943403
         },
         {
           "a_b_started_at": "2026-11-30T19:03:53.740+00:00",
           "a_d_started_at": "2026-11-30T19:03:48.169+00:00",
-          "overlap_s": 2.361,
-          "a_b_tx_goodput_bps": 25167125,
-          "a_d_tx_goodput_bps": 7943403
+          "estimated_overlap_s": 2.361,
+          "a_b_tx_progress_rate_bps": 25167125,
+          "a_d_tx_progress_rate_bps": 7943403
         }
       ],
-      "solo_tx_goodput_bps_median": {
+      "solo_tx_progress_rate_bps_median": {
         "A-B": 30695789.5,
         "A-C": 23853895,
         "A-D": 6447713

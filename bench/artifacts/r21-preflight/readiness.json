@@ -1,9 +1,9 @@
 {
   "checks": {
     "goodput-samples": {
-      "status": "pass",
+      "status": "blocked",
       "evidence": {
-        "goodput-samples.json": "c9ab0731c6e330da9aabf45f80f6784a71e6dd81df219a41681d0dd9157347c1",
+        "goodput-samples.json": "bc2328eeb182426a5116605b8b7438eb033ec86fadc1cd4fde74f54a1891d8e8",
         "received/A-B-receive-direct.jsonl": "66bb3716200eb2bc42d6952f5fe31afa4be06c383ec54de37695f6a10b10d70c",
         "received/A-B-receive-r2.jsonl": "f6846a40c4fa12e7674c0452962bc8b23d06fd4081b12c0b73784723d2fa1b1c",
         "received/A-B-receive-repeat-2.jsonl": "9b402a568db1ad147565cb3db4b7b58ee82d2e3ad2cd99d4931ac209630960df",
@@ -18,13 +18,18 @@
         "runs/A-C-send.jsonl": "9cb80c38eab223fe45488766465a7d3cd9f9d779edd99c83dd353ab567954c3e",
         "runs/A-D-send.jsonl": "da2e7723efb7ce1675a8690e1ae62429d4b1c465175730e2437676f53f3ea79f"
       },
-      "scope": "Measured setup and goodput for A->B, A->C, A->D over the default Croc relay and B<->C as same-host-docker, with Croc pins per platform, profile, batch size and timestamps. Direct-only attempts from A (3 to D, 3 to B) all ended with DIRECT_PATH_UNAVAILABLE and carry no setup or goodput."
+      "routes_missing_payload_markers": [
+        "A-B",
+        "A-C",
+        "A-D"
+      ],
+      "scope": "Paired 8,000,000-byte relay samples on A->B, A->C and A->D using the locked builds and first/last payload byte markers from each observer. Croc progress estimates and same-host Docker diagnostics do not satisfy this check."
     },
     "bottleneck-groups": {
       "status": "blocked",
       "reason": "No concurrent A->B + A->D run overlapped long enough to measure the shared A uplink: about 2.8 s across two batch pairs after the relay-room fix. LAN B<->C has no two-machine measurement (#104). The concurrent --repeat 30 session was cancelled; these measurements move to the acceptance criteria of #10.",
       "evidence": {
-        "bottleneck-groups.json": "8a00906a95003d8cb6c3ac71eff449713fee41674e3e88b7218c15ab4ad99b0f"
+        "bottleneck-groups.json": "fc87277fa164f84629259414f38e7a6611a17c7abc55b36e408b931cd717bccb"
       }
     }
   }

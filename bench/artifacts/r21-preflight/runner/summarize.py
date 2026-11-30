@@ -2,8 +2,8 @@
 
 Reads the A-side TX logs in ``runs/`` and the receiver logs in ``received/``,
 matches TX and RX by payload SHA-256, and writes ``goodput-samples.json``,
-``bottleneck-groups.json`` and ``readiness.json`` next to them. Every number
-comes from those logs; nothing is estimated. Evidence hashes are taken over
+``bottleneck-groups.json`` and ``readiness.json`` next to them. Croc progress
+timings are estimates. Readiness requires actual payload markers. Evidence hashes use
 LF-normalised bytes, which is how ``.gitattributes`` checks the files out.
 
     python bench/artifacts/r21-preflight/runner/summarize.py
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import statistics
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,6 +25,13 @@ BATCH = 8_000_000
 # transfers were serialised; they are kept as raw evidence but not used.
 ROOM_FIX = "2026-11-30T18:42:00"
 SEQUENTIAL = {"", "same-host-docker", "direct-seq"}
+RX_PINS = {
+    "A-B": "56d4c1845f2638217c6e8fe2464e3db19db518a0772b570aafbe61af0125a54b",
+    "A-C": "93648f374ef5dcdb9e64d78ca9729f13af3e723312db44278970695be877f2d2",
+    "A-D": "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e",
+}
+TX_PIN = RX_PINS["A-D"]
+SHA256 = re.compile(r"[0-9a-f]{64}")
 
 
 def read_jsonl(path: Path) -> list[dict]:
@@ -34,23 +42,73 @@ def lf_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
+def progress(record: dict, metric: str, legacy: str) -> int | None:
+    # Only the retired log format used the standard measurement field names.
+    return record.get(f"progress_{metric}", record.get(legacy) if "timing_method" not in record else None)
+
+
 def interval(record: dict) -> tuple[datetime, datetime] | None:
-    if record.get("status") != "ok" or not record.get("transfer_ms"):
+    duration = progress(record, "transfer_ms", "transfer_ms")
+    if record.get("status") != "ok" or not duration:
         return None
     end = datetime.fromisoformat(record["finished_at"])
-    return end - timedelta(milliseconds=record["transfer_ms"]), end
+    return end - timedelta(milliseconds=duration), end
 
 
 def median(values: list[float]) -> float | None:
     return statistics.median(values) if values else None
 
 
+def receiver_key(record: dict) -> tuple | None:
+    digest = record.get("payload_sha256")
+    if not isinstance(digest, str) or not SHA256.fullmatch(digest):
+        return None
+    return (
+        record.get("route"), record.get("mode"), record.get("relay"),
+        record.get("transport", "relay"), record.get("size"), digest,
+    )
+
+
+def payload_window(record: dict) -> tuple[int, int] | None:
+    if record.get("timing_method") != "payload-byte-markers":
+        return None
+    started = record.get("session_started_monotonic_ms")
+    first = record.get("first_payload_byte_monotonic_ms")
+    last = record.get("last_payload_byte_monotonic_ms")
+    if not all(type(value) is int for value in (started, first, last)):
+        return None
+    return (first - started, last - first) if 0 <= started <= first < last else None
+
+
+def payload_measurements(tx: dict, rx: dict | None) -> tuple[int | None, int | None]:
+    if (
+        rx is None or tx.get("role") != "send" or tx.get("status") != "ok" or rx.get("status") != "ok"
+        or tx.get("mode") != "relay" or tx.get("relay") != "default"
+        or tx.get("transport", "relay") != "relay" or tx.get("size") != BATCH
+        or tx.get("route") not in RX_PINS
+        or tx.get("croc_sha256") != TX_PIN or rx.get("croc_sha256") != RX_PINS[tx["route"]]
+    ):
+        return None, None
+    sent, received = payload_window(tx), payload_window(rx)
+    if sent is None or received is None:
+        return None, None
+    return received[0], round(tx["size"] * 8 * 1000 / sent[1])
+
+
 def main() -> None:
     tx = {path.stem.removesuffix("-send"): read_jsonl(path) for path in sorted((ROOT / "runs").glob("*-send.jsonl"))}
     rx_records = [record for path in sorted((ROOT / "received").glob("*receive*.jsonl")) for record in read_jsonl(path)]
-    rx_by_payload = {record["payload_sha256"]: record for record in rx_records if record.get("payload_sha256")}
+    rx_by_payload = {}
+    for record in rx_records:
+        if record.get("role") != "receive" or (key := receiver_key(record)) is None:
+            continue
+        # Prefer successful evidence to failed retries, and exact timings to progress estimates.
+        rank = record.get("status") == "ok", payload_window(record) is not None
+        previous = rx_by_payload.get(key)
+        if previous is None or rank > (previous.get("status") == "ok", payload_window(previous) is not None):
+            rx_by_payload[key] = record
 
-    # Overlap of each TX batch with batches of the other A routes, from A-side marks.
+    # Estimated overlap of TX batches from the same A-side progress observations.
     def overlap_s(route: str, record: dict) -> float:
         own = interval(record)
         if own is None:
@@ -67,9 +125,12 @@ def main() -> None:
 
     routes = {}
     for route, records in tx.items():
+        if not records:
+            continue
         rows = []
         for record in records:
-            rx = rx_by_payload.get(record.get("payload_sha256"))
+            rx = rx_by_payload.get(receiver_key(record)) if record.get("route") == route else None
+            payload_setup_ms, payload_goodput_bps = payload_measurements(record, rx)
             label = record.get("label", "")
             if label in SEQUENTIAL:
                 use = "sequential"
@@ -85,15 +146,24 @@ def main() -> None:
                 "tx_status": record["status"],
                 "rx_status": rx["status"] if rx else None,
                 "payload_match": rx is not None,
-                "rx_setup_ms": rx.get("setup_ms") if rx else None,
-                "tx_goodput_bps": record.get("goodput_bps"),
-                "rx_goodput_bps": rx.get("goodput_bps") if rx else None,
-                "overlap_s": overlap_s(route, record) if use.startswith("concurrent") else 0.0,
+                "rx_setup_ms": payload_setup_ms,
+                "tx_goodput_bps": payload_goodput_bps,
+                "rx_progress_setup_ms": progress(rx, "setup_ms", "setup_ms") if rx else None,
+                "tx_progress_rate_bps": progress(record, "rate_bps", "goodput_bps"),
+                "rx_progress_rate_bps": progress(rx, "rate_bps", "goodput_bps") if rx else None,
+                "estimated_overlap_s": overlap_s(route, record) if use.startswith("concurrent") else 0.0,
                 "transport": record.get("transport", "relay"),
             })
-        usable = [row for row in rows if row["use"] in ("sequential", "solo-within-repeat")
-                  and row["transport"] == "relay" and row["tx_status"] == "ok" and row["payload_match"]
-                  and row["rx_status"] == "ok"]
+        usable = [
+            row for row in rows
+            if row["use"] in ("sequential", "solo-within-repeat")
+            and row["transport"] == "relay" and row["tx_status"] == row["rx_status"] == "ok"
+            and row["payload_match"]
+        ]
+        setups = [row["rx_setup_ms"] for row in usable if row["rx_setup_ms"] is not None]
+        rates = [row["tx_goodput_bps"] for row in usable if row["tx_goodput_bps"] is not None]
+        progress_setups = [row["rx_progress_setup_ms"] for row in usable if row["rx_progress_setup_ms"] is not None]
+        progress_rates = [row["tx_progress_rate_bps"] for row in usable if row["tx_progress_rate_bps"] is not None]
         # One entry per distinct Croc build: B and D also ran croc-direct, which
         # must not overwrite their upstream 11.6.5 pin.
         rx_side = sorted({(r["platform"], r["croc_version"], r["croc_sha256"]) for r in rx_records
@@ -119,10 +189,15 @@ def main() -> None:
             },
             "samples_total": len(rows),
             "samples_used": len(usable),
-            "rx_setup_ms_median": median([row["rx_setup_ms"] for row in usable if row["rx_setup_ms"] is not None]),
-            "tx_goodput_bps_median": median([row["tx_goodput_bps"] for row in usable]),
-            "tx_goodput_bps_min": min((row["tx_goodput_bps"] for row in usable), default=None),
-            "tx_goodput_bps_max": max((row["tx_goodput_bps"] for row in usable), default=None),
+            "trusted_samples_used": len(rates),
+            "rx_setup_ms_median": median(setups),
+            "tx_goodput_bps_median": median(rates),
+            "tx_goodput_bps_min": min(rates, default=None),
+            "tx_goodput_bps_max": max(rates, default=None),
+            "rx_progress_setup_ms_median": median(progress_setups),
+            "tx_progress_rate_bps_median": median(progress_rates),
+            "tx_progress_rate_bps_min": min(progress_rates, default=None),
+            "tx_progress_rate_bps_max": max(progress_rates, default=None),
             "rows": rows,
         }
 
@@ -137,8 +212,8 @@ def main() -> None:
             "croc": {"platform": "linux-arm64", "version": docker["croc_version"], "sha256": docker["croc_sha256"]},
             "started_at": docker["started_at"],
             "samples_used": summary["verified_samples"],
-            "rx_setup_ms_median": summary["receiver_setup_ms_median"],
-            "rx_goodput_bps_median": summary["receiver_goodput_bps_median"],
+            "rx_progress_setup_ms_median": summary["receiver_setup_ms_median"],
+            "rx_progress_rate_bps_median": summary["receiver_goodput_bps_median"],
             "scope": "same physical Mac; not a measurement of a two-machine LAN",
         }
     if "A-C" in routes:
@@ -147,8 +222,8 @@ def main() -> None:
     goodput = {
         "issue": 102,
         "generated_by": "runner/summarize.py",
-        "path": ("medians use relay samples only; direct-only (croc-direct, transport=derp) attempts are "
-                 "counted per route in direct_attempts"),
+        "path": ("Paired relay samples only. Fields with progress are timing estimates from Croc output. "
+                 "Direct-only attempts are counted separately."),
         "routes": routes,
     }
 
@@ -165,9 +240,9 @@ def main() -> None:
                 seconds = (min(span[1], other_span[1]) - max(span[0], other_span[0])).total_seconds()
                 if seconds > 0:
                     pairs.append({"a_b_started_at": record["started_at"], "a_d_started_at": other["started_at"],
-                                  "overlap_s": round(seconds, 3),
-                                  "a_b_tx_goodput_bps": record["goodput_bps"],
-                                  "a_d_tx_goodput_bps": other["goodput_bps"]})
+                                  "estimated_overlap_s": round(seconds, 3),
+                                  "a_b_tx_progress_rate_bps": progress(record, "rate_bps", "goodput_bps"),
+                                  "a_d_tx_progress_rate_bps": progress(other, "rate_bps", "goodput_bps")})
     groups = {
         "issue": 102,
         "generated_by": "runner/summarize.py",
@@ -177,8 +252,9 @@ def main() -> None:
                 "routes": ["A-B", "A-C", "A-D"],
                 "status": "insufficient-overlap",
                 "overlapping_pairs": pairs,
-                "solo_tx_goodput_bps_median": {route: routes[route]["tx_goodput_bps_median"]
-                                                for route in ("A-B", "A-C", "A-D") if route in routes},
+                "solo_tx_progress_rate_bps_median": {
+                    route: routes[route]["tx_progress_rate_bps_median"] for route in RX_PINS if route in routes
+                },
                 "capacity_bps": None,
                 "note": ("All A-side samples went through the public Croc relay, so a shared limit seen in "
                          "concurrent runs may sit at the relay rather than at A's uplink."),
@@ -207,15 +283,16 @@ def main() -> None:
 
     raw = sorted([*(ROOT / "runs").glob("*.jsonl"), *(ROOT / "received").glob("*")])
     evidence = {path.relative_to(ROOT).as_posix(): lf_sha256(path) for path in raw}
+    missing = [route for route in RX_PINS if not routes.get(route, {}).get("trusted_samples_used")]
     readiness = {
         "checks": {
             "goodput-samples": {
-                "status": "pass",
+                "status": "blocked" if missing else "pass",
                 "evidence": {"goodput-samples.json": lf_sha256(ROOT / "goodput-samples.json"), **evidence},
-                "scope": ("Measured setup and goodput for A->B, A->C, A->D over the default Croc relay and "
-                          "B<->C as same-host-docker, with Croc pins per platform, profile, batch size and "
-                          "timestamps. Direct-only attempts from A (3 to D, 3 to B) all ended with "
-                          "DIRECT_PATH_UNAVAILABLE and carry no setup or goodput."),
+                "routes_missing_payload_markers": missing,
+                "scope": ("Paired 8,000,000-byte relay samples on A->B, A->C and A->D using the locked builds "
+                          "and first/last payload byte markers from each observer. Croc progress estimates "
+                          "and same-host Docker diagnostics do not satisfy this check."),
             },
             "bottleneck-groups": {
                 "status": "blocked",

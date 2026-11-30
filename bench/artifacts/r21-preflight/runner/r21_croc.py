@@ -1,9 +1,9 @@
-"""Record setup and goodput for one Croc transfer on a real A/B/C/D route (#102).
+"""Record Croc transfer status and progress timing on a lab route (#102).
 
 Run the same script on both ends of a route. The sender generates a synthetic
 random payload, so no user data leaves the machine. The Croc session code is
-passed through CROC_SECRET and is never written to disk: the sender prints it
-once on the console for the operator to hand over out of band.
+passed through CROC_SECRET or entered without echo on both ends. It is never
+written to the output.
 
     python r21_croc.py send    --croc PATH --route A-D --size 8000000 --mode relay
     python r21_croc.py receive --croc PATH --route A-D --mode relay
@@ -14,24 +14,25 @@ four characters (Croc's relay room) differ per route and batch. Concurrent route
 long enough to overlap without hand timing.
 
 Each run appends one JSON line to ``runs/<route>-<role>.jsonl`` with the Croc
-version and SHA-256, mode, batch size, timestamps, setup_ms, transfer_ms,
-goodput_bps and status. Croc output is reduced to fixed messages; raw lines,
-which hold the code and peer addresses, are never stored.
+version and SHA-256, mode, batch size, timestamps, progress estimates and
+status. Croc progress output cannot identify the first or last payload byte.
+Raw output with the code or peer addresses is never stored.
 """
 
 from __future__ import annotations
 
 import argparse
+import getpass
 import hashlib
 import hmac
 import json
 import os
 import re
-import secrets
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -95,57 +96,79 @@ def run_croc(croc: Path, args: list[str], code: str, cwd: Path, timeout_s: int,
     proc = subprocess.Popen([str(croc), *args], cwd=cwd, env=env,
                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT)
-    buffer = b""
     assert proc.stdout is not None
-    deadline = started + timeout_s
-    while True:
-        chunk = proc.stdout.read1(65536) if hasattr(proc.stdout, "read1") else proc.stdout.read(4096)
-        if not chunk:
-            break
-        *lines, buffer = re.split(rb"[\r\n]", buffer + chunk)
-        for line in lines:
-            if tailcat:
-                # --debug output is noisy: keep progress, the summary and the
-                # fixed Tailcat failure phrases only.
-                if found := SUMMARY.search(line):
-                    summary = {
-                        "path": found[1].decode(), "streams": int(found[2]),
-                        "sent": int(found[3]), "received": int(found[4]),
-                    }
-                    if found[5] is not None:
-                        summary.update(derp_data_bytes=int(found[5]),
-                                       relay_blocked_packets=int(found[6]),
-                                       direct_only=found[7] == b"true")
-                for pattern, reason in REASONS:
-                    if pattern.search(line) and reason not in errors:
-                        errors.append(reason)
-                match = PROGRESS.search(line)
-                message = f"progress {int(match.group(1))}%" if match else None
-            else:
-                message = classify(line)
-            if message is None:
-                continue
-            if message.startswith("progress"):
-                percent = int(message.split()[1][:-1])
-                if first_progress is None and percent > 0:
-                    first_progress = time.monotonic()
-                last_percent = max(last_percent, percent)
-            elif message not in errors:
-                errors.append(message)
-        if time.monotonic() > deadline:
-            proc.kill()
-            errors.append("error: runner timeout")
-            break
-    code_rc = proc.wait()
+
+    def observe_line(line: bytes) -> None:
+        nonlocal summary, first_progress, last_percent
+        if tailcat:
+            # --debug output is noisy: keep progress, the summary and the
+            # fixed Tailcat failure phrases only.
+            if found := SUMMARY.search(line):
+                summary = {
+                    "path": found[1].decode(), "streams": int(found[2]),
+                    "sent": int(found[3]), "received": int(found[4]),
+                }
+                if found[5] is not None:
+                    summary.update(derp_data_bytes=int(found[5]),
+                                   relay_blocked_packets=int(found[6]),
+                                   direct_only=found[7] == b"true")
+            for pattern, reason in REASONS:
+                if pattern.search(line) and reason not in errors:
+                    errors.append(reason)
+            match = PROGRESS.search(line)
+            message = f"progress {int(match.group(1))}%" if match else None
+        else:
+            message = classify(line)
+        if message is None:
+            return
+        if message.startswith("progress"):
+            percent = int(message.split()[1][:-1])
+            if first_progress is None and 0 < percent < 100:
+                first_progress = time.monotonic()
+            last_percent = max(last_percent, percent)
+        elif message not in errors:
+            errors.append(message)
+
+    def observe_pipe() -> None:
+        pending = b""
+        with proc.stdout as pipe:
+            while chunk := pipe.read1(65536):
+                *lines, pending = re.split(rb"[\r\n]", pending + chunk)
+                for line in lines:
+                    observe_line(line)
+                pending = pending[-65536:]
+            if pending:
+                observe_line(pending)
+
+    reader = threading.Thread(target=observe_pipe, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        code_rc = proc.wait(timeout=max(0, started + timeout_s - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        code_rc = proc.wait()
     finished = time.monotonic()
+    reader.join(timeout=1)
+    if reader.is_alive():
+        observed_errors = ["error: Croc output did not close"]
+        estimate, percent, tailcat_summary = None, -1, None
+    else:
+        observed_errors = errors
+        estimate = first_progress if first_progress is not None and first_progress < finished else None
+        percent, tailcat_summary = last_percent, summary
+    if timed_out:
+        observed_errors.append("error: runner timeout")
     return {
         "exit_code": code_rc,
-        "errors": errors,
-        "last_percent": last_percent,
-        "setup_ms": round((first_progress - started) * 1000) if first_progress else None,
-        "transfer_ms": round((finished - first_progress) * 1000) if first_progress else None,
+        "errors": observed_errors,
+        "last_percent": percent,
+        "timing_method": "croc-progress-to-exit",
+        "progress_setup_ms": round((estimate - started) * 1000) if estimate is not None else None,
+        "progress_transfer_ms": round((finished - estimate) * 1000) if estimate is not None else None,
         "elapsed_ms": round((finished - started) * 1000),
-        "tailcat": summary,
+        "tailcat": tailcat_summary,
     }
 
 
@@ -185,16 +208,18 @@ def main() -> int:
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be at least 1")
+    if args.timeout < 1 or args.size < 1:
+        parser.error("--timeout and --size must be positive")
     if args.direct_only and args.transport != "derp":
         parser.error("--direct-only needs --transport derp")
 
+    base = os.environ.get("CROC_SECRET")
+    if not base and sys.stdin.isatty():
+        base = getpass.getpass("Shared Croc code: ").strip()
+    if not base:
+        parser.error("Provide the shared code through CROC_SECRET or at an interactive prompt")
     croc = args.croc.resolve()
     version, croc_hash = croc_version(croc), sha256(croc)
-    if args.role == "send":
-        base = os.environ.get("CROC_SECRET") or f"{secrets.token_hex(2)}-r21-{secrets.token_hex(12)}"
-        print(f"\nCroc code (share out of band, do not paste in GitHub): {base}\n", flush=True)
-    else:
-        base = os.environ.get("CROC_SECRET") or input("Croc code from sender: ").strip()
     failed = 0
     for index in range(1, args.repeat + 1):
         code = base if args.repeat == 1 else batch_code(base, args.route, index)
@@ -265,7 +290,7 @@ def run_batch(args: argparse.Namespace, croc: Path, version: str, croc_hash: str
                 record["payload_sha256"] = sha256(received[0])
         record.update(result)
         record["finished_at"] = now()
-        ok = result["exit_code"] == 0 and not result["errors"] and result["transfer_ms"]
+        ok = result["exit_code"] == 0 and not result["errors"] and record.get("payload_sha256") is not None
         if args.direct_only:
             # Publish only what the build itself proves went direct.
             summary = result["tailcat"] or {}
@@ -274,8 +299,9 @@ def run_batch(args: argparse.Namespace, croc: Path, version: str, croc_hash: str
                 if "RELAY_PAYLOAD_DETECTED" not in result["errors"] and summary.get("derp_data_bytes"):
                     result["errors"].append("RELAY_PAYLOAD_DETECTED")
         record["status"] = "ok" if ok else "failed"
-        if ok and record.get("size"):
-            record["goodput_bps"] = round(record["size"] * 8 * 1000 / max(result["transfer_ms"], 1))
+        duration = result["progress_transfer_ms"]
+        if ok and duration and record.get("size"):
+            record["progress_rate_bps"] = round(record["size"] * 8 * 1000 / duration)
     finally:
         shutil.rmtree(workdir, ignore_errors=True)
 
