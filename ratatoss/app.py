@@ -24,10 +24,14 @@ CSRF_HEADER = "x-ratatoss-csrf"
 MAX_SESSIONS = 32
 MAX_BODY_BYTES = 64 * 1024
 ASSETS = {
+    "/theme.css": ("theme.css", "text/css; charset=utf-8"),
+    "/elements.css": ("elements.css", "text/css; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
     "/transfer-ui.css": ("transfer-ui.css", "text/css; charset=utf-8"),
     "/transfer-ui.js": ("transfer-ui.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/ratatoss-logo.webp": ("ratatoss-logo.webp", "image/webp"),
+    "/ratatoss-favicon.png": ("ratatoss-favicon.png", "image/png"),
 }
 CSP = ("default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; "
        "img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")

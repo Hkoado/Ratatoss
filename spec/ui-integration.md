@@ -13,6 +13,15 @@ Khi triển khai giao diện thật, dùng UI Kit làm chuẩn hình thức và 
 
 Dùng runtime và điểm vào hiện tại của dự án cho đến khi có quyết định kiến trúc mới. Các màn hình cần dữ liệu thật phải đọc trạng thái từ Node. Hiển thị dữ liệu mô phỏng với nhãn **DEMO**, và chỉ hiển thị **Đã xác minh** khi có xác nhận theo hợp đồng. Luồng mở web từ bản cài tuân theo [đặc tả bộ cài Windows](operations/windows-installer.md).
 
+## Giao diện Node
+
+Trang chính dùng thiết kế đen–cam của UI Kit và cập nhật từ `GET /api/state`.
+Tổng quan hiển thị số liệu từ snapshot, danh sách thiết bị đã ghép và tiến độ của lượt truyền đầu danh sách.
+
+- [theme.css](../ratatoss/static/theme.css) chứa token dùng chung cho bảng màu, chữ, khoảng cách, kích thước, bo góc và tiêu điểm. Dùng `var(--rt-brand-500)` cho màu cam và `var(--panel)` cho nền thẻ.
+- [elements.css](../ratatoss/static/elements.css) định nghĩa các lớp dùng lại. Dùng `.rt-card` cho thẻ, `.rt-stack` cho nhóm dọc, `.rt-button` kèm `.rt-button-primary` cho nút chính, `.rt-field` cho nhãn bao `.rt-input` và `.rt-dialog` cho hộp thoại.
+- [style.css](../ratatoss/static/style.css) định nghĩa bố cục trang Node. Nạp theme và các phần tử dùng chung trước CSS của màn hình hoặc renderer. Logo và favicon được phục vụ từ tài nguyên cục bộ cùng origin.
+
 Màn **Gửi** lấy một tệp từ bộ chọn của trình duyệt và gửi nội dung theo luồng qua API loopback. Node kiểm giới hạn byte và chỗ trống trước khi nhập, tạo bản chụp đã kiểm hash rồi mới công bố lượt gửi cho các đích đã chọn. Tệp nhập tạm được dọn sau khi xử lý. [Brief v1.3 §6.1](../docs/source/Ratatoss_Project_Brief_v1.3.md#61-một-ứng-dụng-giao-diện-web-chạy-tại-máy) · [UX §Gửi](../docs/ux.md#gửi)
 
 ## Màn Nhận và Tiến độ (#70)
@@ -25,7 +34,7 @@ mẫu và hiệu ứng các nút chỉ dùng trong phiên mở trang.
 
 ### View model cho #9
 
-Nạp `transfer-ui.css` và `transfer-ui.js` dưới dạng tệp ngoài. Gắn lớp
+Nạp `theme.css`, `elements.css`, `transfer-ui.css` và `transfer-ui.js` dưới dạng tệp ngoài. Gắn lớp
 `rt-transfer` vào vùng chứa chung, thêm `rt-transfer-light` khi dùng nền sáng.
 Gọi `window.RatatossTransferUI.renderOffer(root, view)` hoặc
 `window.RatatossTransferUI.renderProgress(root, view)` trên hai vùng DOM riêng.
@@ -66,7 +75,8 @@ trong snapshot mới nếu muốn khôi phục lựa chọn đó.
 - Wheel lấy hai asset dùng thật từ glob `static/*`. Hai tệp dưới
   `static/preview/` nằm ngoài glob này. PyInstaller của macOS chép cả
   thư mục `ratatoss/static/`, gồm preview **DEMO**. Node phục vụ `/`,
-  `/style.css`, `/app.js`, `/transfer-ui.css` và `/transfer-ui.js` cùng origin.
+  `/theme.css`, `/elements.css`, `/style.css`, `/app.js`, `/transfer-ui.css`,
+  `/transfer-ui.js`, logo và favicon cùng origin.
   [`app.js`](../ratatoss/static/app.js) đọc `GET /api/state` mỗi giây, giữ một
   vùng DOM riêng cho từng `offer_id` và `job_id`, rồi chuyển hai sự kiện của
   renderer thành `POST /api/offers/{offer_id}/decision` và

@@ -1,6 +1,5 @@
 """Check packaging and source constraints for the offline transfer preview."""
 
-import hashlib
 import re
 import tomllib
 import unittest
@@ -21,12 +20,16 @@ class PreviewMarkup(HTMLParser):
         super().__init__()
         self.scripts = []
         self.stylesheets = []
+        self.images = []
+        self.ids = set()
         self.violations = []
         self.visible_text = []
         self.raw_text_element = None
 
     def handle_starttag(self, tag, attrs):
         attrs = dict(attrs)
+        if "id" in attrs:
+            self.ids.add(attrs["id"])
         self.violations.extend(name for name in attrs if name == "style" or name.startswith("on"))
         if tag == "style":
             self.violations.append(tag)
@@ -36,6 +39,8 @@ class PreviewMarkup(HTMLParser):
             self.scripts.append(attrs.get("src"))
         if tag == "link" and attrs.get("rel") == "stylesheet":
             self.stylesheets.append(attrs.get("href"))
+        if tag == "img":
+            self.images.append(attrs.get("src"))
 
     def handle_endtag(self, tag):
         if tag == self.raw_text_element:
@@ -60,7 +65,7 @@ class TransferUITests(unittest.TestCase):
         self.assertEqual(parser.violations, [])
         self.assertIn("DEMO", parser.visible_text)
         self.assertEqual(parser.scripts, ["../transfer-ui.js", "demo-data.js"])
-        self.assertEqual(parser.stylesheets, ["../transfer-ui.css"])
+        self.assertEqual(parser.stylesheets, ["../theme.css", "../elements.css", "../transfer-ui.css"])
         for path in parser.scripts + parser.stylesheets:
             with self.subTest(path=path):
                 self.assertTrue((preview / path).is_file())
@@ -75,7 +80,10 @@ class TransferUITests(unittest.TestCase):
                                     r"\b(?:innerHTML|insertAdjacentHTML)\b")
 
     def test_wheel_asset_globs_include_renderers_and_exclude_preview_files(self):
-        names = {"transfer-ui.js", "transfer-ui.css", "app.js", "index.html"}
+        names = {
+            "index.html", "app.js", "style.css", "theme.css", "elements.css",
+            "transfer-ui.js", "transfer-ui.css", "ratatoss-logo.webp", "ratatoss-favicon.png",
+        }
         for name in names:
             with self.subTest(name=name):
                 self.assertTrue(STATIC.joinpath(name).is_file())
@@ -101,13 +109,14 @@ class TransferUITests(unittest.TestCase):
             "rechecking", "receipt_pending", "verified", "partial",
         } <= cases)
 
-    def test_foundation_static_entry_points_match_the_existing_source(self):
-        # Hash text after universal newline conversion for LF and CRLF checkouts.
-        expected = {
-            "index.html": "e0c88cdf507a248d5d1583c934d7e665723d60d20d5b58cce33610ec0f097522",
-            "style.css": "3efa70b0f2641facfa71b143c0e7166a9c7dd02fe74bdfaabcd0b62340fa6bdc",
-        }
-        for name, digest in expected.items():
-            with self.subTest(name=name):
-                source = STATIC.joinpath(name).read_text(encoding="utf-8")
-                self.assertEqual(hashlib.sha256(source.encode("utf-8")).hexdigest(), digest)
+    def test_node_loads_shared_theme_and_keeps_live_views(self):
+        parser = PreviewMarkup()
+        parser.feed(STATIC.joinpath("index.html").read_text(encoding="utf-8"))
+        parser.close()
+        self.assertEqual(parser.violations, [])
+        self.assertEqual(parser.stylesheets, ["/theme.css", "/elements.css", "/transfer-ui.css", "/style.css"])
+        self.assertEqual(parser.scripts, ["/transfer-ui.js", "/app.js"])
+        self.assertEqual(parser.images, ["/ratatoss-logo.webp"])
+        self.assertTrue({"tong-quan", "thiet-bi", "gui", "nhan", "tien-do", "tao-luot-gui",
+                         "danh-sach-nhan", "danh-sach-tien-do"} <= parser.ids)
+        self.assertNotIn("DEMO", parser.visible_text)

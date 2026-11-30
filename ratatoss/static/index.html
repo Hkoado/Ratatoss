@@ -3,65 +3,170 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0e1014">
   <title>Ratatoss</title>
-  <link rel="stylesheet" href="/style.css">
+  <link rel="icon" href="/ratatoss-favicon.png" type="image/png">
+  <link rel="stylesheet" href="/theme.css">
+  <link rel="stylesheet" href="/elements.css">
   <link rel="stylesheet" href="/transfer-ui.css">
+  <link rel="stylesheet" href="/style.css">
   <script src="/transfer-ui.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
-<body>
-  <header>
-    <h1>Ratatoss</h1>
-    <nav aria-label="Điều hướng">
-      <a href="#thiet-bi">Thiết bị</a>
-      <a href="#gui">Gửi</a>
-      <a href="#nhan">Nhận</a>
-      <a href="#tien-do">Tiến độ</a>
+<body class="node-shell">
+  <a class="rt-skip-link" href="#web-chinh">Đến nội dung chính</a>
+  <aside class="sidebar">
+    <a class="brand" href="#tong-quan">
+      <img src="/ratatoss-logo.webp" alt="" width="56" height="56">
+      <span>ratatoss<span class="brand-accent">.</span></span>
+    </a>
+    <nav class="side-nav" aria-label="Điều hướng chính">
+      <a href="#tong-quan" aria-current="page">
+        <svg class="rt-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="3" width="7" height="7" rx="1"></rect><rect x="14" y="3" width="7" height="7" rx="1"></rect>
+          <rect x="3" y="14" width="7" height="7" rx="1"></rect><rect x="14" y="14" width="7" height="7" rx="1"></rect>
+        </svg>
+        Tổng quan
+      </a>
+      <a href="#thiet-bi">
+        <svg class="rt-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="2" y="3" width="20" height="14" rx="2"></rect><path d="M8 21h8m-4-4v4"></path>
+        </svg>
+        Thiết bị
+      </a>
+      <a href="#gui">
+        <svg class="rt-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 16V3m0 0-5 5m5-5 5 5M4 17v3h16v-3"></path>
+        </svg>
+        Gửi tệp
+      </a>
+      <a href="#nhan">
+        <svg class="rt-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M12 3v13m0 0 5-5m-5 5-5-5M4 17v3h16v-3"></path>
+        </svg>
+        Nhận
+      </a>
+      <a href="#tien-do">
+        <svg class="rt-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="3" width="8" height="8" rx="2"></rect><rect x="13" y="13" width="8" height="8" rx="2"></rect>
+          <path d="M7 11v4a2 2 0 0 0 2 2h4"></path>
+        </svg>
+        Tiến độ
+      </a>
     </nav>
-  </header>
-  <main>
-    <p id="trang-thai" class="status" role="status" aria-live="polite">Đang kết nối Node.</p>
-    <section id="thiet-bi" aria-labelledby="thiet-bi-tieu-de">
-      <h2 id="thiet-bi-tieu-de">Thiết bị</h2>
-      <div id="thiet-bi-thong-tin"></div>
-      <form id="ghi-danh" hidden>
-        <p>Nhập mã ghi danh quản trị viên gửi cho máy này.</p>
-        <label>Tên thiết bị <input name="display_name" required maxlength="64" autocomplete="off"></label>
-        <label>Mã ghi danh <input name="enrollment_code" required autocomplete="off" spellcheck="false"></label>
-        <button type="submit">Ghi danh</button>
-      </form>
-      <div id="ghep" hidden>
-        <h3>Ghép thiết bị</h3>
-        <p>Mở phiên ghép rồi gửi mã cho máy kia. Hai máy so cùng mã đối chiếu trước khi xác nhận.</p>
-        <button type="button" id="mo-ghep">Mở phiên ghép</button>
-        <form id="nhan-ma-ghep">
-          <label>Mã ghép từ máy kia <input name="pair_code" required autocomplete="off" spellcheck="false"></label>
-          <button type="submit">Nhập mã</button>
+  </aside>
+  <div class="workspace">
+    <header class="topbar">
+      <span class="topbar-device" id="ten-node">Node cục bộ</span>
+      <p id="trang-thai" class="rt-status" role="status" aria-live="polite">Đang kết nối Node.</p>
+    </header>
+    <main id="web-chinh" class="content" tabindex="-1">
+      <section class="view" id="tong-quan" aria-labelledby="tong-quan-tieu-de">
+        <div class="view-header">
+          <h1 id="tong-quan-tieu-de" tabindex="-1">Tổng quan</h1>
+          <div class="rt-actions">
+            <a class="rt-button" href="#thiet-bi">Xem thiết bị</a>
+            <a class="rt-button rt-button-primary" href="#gui">Gửi tệp mới</a>
+          </div>
+        </div>
+        <dl class="dashboard-metrics">
+          <div class="rt-card rt-metric">
+            <dt>Lượt truyền đang mở</dt>
+            <dd id="luot-truyen-dang-mo">—</dd>
+          </div>
+          <div class="rt-card rt-metric">
+            <dt>Thiết bị đã ghép</dt>
+            <dd id="so-thiet-bi-da-ghep">—</dd>
+          </div>
+          <div class="rt-card rt-metric">
+            <dt>Lời mời chờ phản hồi</dt>
+            <dd id="loi-moi-dang-cho">—</dd>
+          </div>
+          <div class="rt-card rt-metric">
+            <dt>Lượt truyền đã xác minh</dt>
+            <dd id="luot-truyen-da-xac-minh">—</dd>
+          </div>
+        </dl>
+        <div class="dashboard-panels">
+          <article class="rt-card rt-stack">
+            <h2>Thiết bị đã ghép</h2>
+            <div id="tong-quan-thiet-bi"><p class="rt-hint">Chưa có thông tin thiết bị.</p></div>
+            <a class="rt-button" href="#thiet-bi">Quản lý thiết bị</a>
+          </article>
+          <article class="rt-card rt-stack">
+            <h2>Tiến độ truyền tệp</h2>
+            <p id="tong-quan-ten-tep" hidden></p>
+            <div id="tong-quan-tien-do" class="rt-transfer">
+              <p class="rt-hint">Chưa có lượt truyền.</p>
+            </div>
+            <a class="rt-button" href="#tien-do">Xem tiến độ</a>
+          </article>
+        </div>
+      </section>
+
+      <section class="view" id="thiet-bi" aria-labelledby="thiet-bi-tieu-de" hidden>
+        <div class="view-header"><h1 id="thiet-bi-tieu-de" tabindex="-1">Thiết bị</h1></div>
+        <div class="rt-card rt-stack">
+          <h2>Node cục bộ</h2>
+          <div id="thiet-bi-thong-tin"><p class="rt-hint">Chưa có thông tin Node.</p></div>
+          <form id="ghi-danh" class="rt-stack" hidden>
+            <p class="rt-hint">Nhập mã ghi danh quản trị viên gửi cho máy này.</p>
+            <label class="rt-field">
+              Tên thiết bị <input class="rt-input" name="display_name" required maxlength="64" autocomplete="off">
+            </label>
+            <label class="rt-field">
+              Mã ghi danh
+              <input class="rt-input" name="enrollment_code" required autocomplete="off" spellcheck="false">
+            </label>
+            <button class="rt-button rt-button-primary" type="submit">Ghi danh</button>
+          </form>
+        </div>
+        <div id="ghep" class="rt-card rt-stack" hidden>
+          <h2>Ghép thiết bị</h2>
+          <p class="rt-hint">Mở phiên ghép rồi gửi mã cho máy kia. Hai máy so cùng mã đối chiếu trước khi xác nhận.</p>
+          <button class="rt-button rt-button-primary" type="button" id="mo-ghep">Mở phiên ghép</button>
+          <form id="nhan-ma-ghep" class="rt-stack">
+            <label class="rt-field">
+              Mã ghép từ máy kia
+              <input class="rt-input" name="pair_code" required autocomplete="off" spellcheck="false">
+            </label>
+            <button class="rt-button" type="submit">Nhập mã</button>
+          </form>
+          <ul id="danh-sach-ghep" class="rt-list"></ul>
+        </div>
+      </section>
+
+      <section class="view" id="gui" aria-labelledby="gui-tieu-de" hidden>
+        <div class="view-header"><h1 id="gui-tieu-de" tabindex="-1">Gửi tệp</h1></div>
+        <form id="tao-luot-gui" class="rt-card rt-stack">
+          <label class="rt-field">
+            Tệp trên máy này
+            <input class="rt-input" name="file" type="file" required aria-describedby="dung-luong-tep">
+          </label>
+          <output id="dung-luong-tep" class="rt-hint"></output>
+          <fieldset id="dich-gui" class="rt-fieldset">
+            <legend>Gửi tới thiết bị đã ghép</legend>
+            <p class="rt-hint">Chưa có thiết bị đã ghép.</p>
+          </fieldset>
+          <p class="rt-hint">Thiết bị được phép chuyển tiếp có thể đọc dữ liệu của lượt gửi.</p>
+          <button class="rt-button rt-button-primary" type="submit">Gửi</button>
         </form>
-        <ul id="danh-sach-ghep" class="list"></ul>
-      </div>
-    </section>
-    <section id="gui" aria-labelledby="gui-tieu-de">
-      <h2 id="gui-tieu-de">Gửi</h2>
-      <form id="tao-luot-gui">
-        <label>Tệp trên máy này <input name="file" type="file" required aria-describedby="dung-luong-tep"></label>
-        <output id="dung-luong-tep" class="hint"></output>
-        <fieldset id="dich-gui">
-          <legend>Gửi tới thiết bị đã ghép</legend>
-          <p class="hint">Chưa có thiết bị đã ghép.</p>
-        </fieldset>
-        <p class="hint">Thiết bị được phép chuyển tiếp có thể đọc dữ liệu của lượt gửi.</p>
-        <button type="submit">Gửi</button>
-      </form>
-    </section>
-    <section id="nhan" aria-labelledby="nhan-tieu-de">
-      <h2 id="nhan-tieu-de">Nhận</h2>
-      <div id="danh-sach-nhan" class="rt-transfer"><p class="hint">Chưa có lượt gửi đến.</p></div>
-    </section>
-    <section id="tien-do" aria-labelledby="tien-do-tieu-de">
-      <h2 id="tien-do-tieu-de">Tiến độ</h2>
-      <div id="danh-sach-tien-do" class="rt-transfer"><p class="hint">Chưa có lượt truyền.</p></div>
-    </section>
-  </main>
+      </section>
+
+      <section class="view" id="nhan" aria-labelledby="nhan-tieu-de" hidden>
+        <div class="view-header"><h1 id="nhan-tieu-de" tabindex="-1">Nhận</h1></div>
+        <div id="danh-sach-nhan" class="rt-transfer rt-stack">
+          <p class="rt-card rt-hint">Chưa có lượt gửi đến.</p>
+        </div>
+      </section>
+
+      <section class="view" id="tien-do" aria-labelledby="tien-do-tieu-de" hidden>
+        <div class="view-header"><h1 id="tien-do-tieu-de" tabindex="-1">Tiến độ</h1></div>
+        <div id="danh-sach-tien-do" class="rt-transfer rt-stack">
+          <p class="rt-card rt-hint">Chưa có lượt truyền.</p>
+        </div>
+      </section>
+    </main>
+  </div>
 </body>
 </html>

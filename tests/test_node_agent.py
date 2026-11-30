@@ -721,7 +721,7 @@ class EndToEndTests(Lab):
             browser = self.enterContext(playwright.chromium.launch(
                 executable_path=os.environ.get("RATATOSS_TEST_CHROMIUM")))
             page = browser.new_page()
-            page.goto(f"http://127.0.0.1:{a.port}/")
+            page.goto(f"http://127.0.0.1:{a.port}/#tien-do")
 
         fixture = self.source_file(30)
 
@@ -823,7 +823,10 @@ class LocalApiGuardTests(unittest.TestCase):
 
     def test_ui_assets_are_served_from_the_same_origin(self):
         for path, media in (("/app.js", "text/javascript"), ("/transfer-ui.js", "text/javascript"),
-                            ("/transfer-ui.css", "text/css"), ("/", "text/html")):
+                            ("/transfer-ui.css", "text/css"), ("/style.css", "text/css"),
+                            ("/theme.css", "text/css"), ("/elements.css", "text/css"),
+                            ("/ratatoss-logo.webp", "image/webp"), ("/ratatoss-favicon.png", "image/png"),
+                            ("/", "text/html")):
             with self.subTest(path=path):
                 status, _, response = self.browser.request("GET", path)
                 self.assertEqual(status, 200)
@@ -870,6 +873,9 @@ class RelayDialogTests(unittest.TestCase):
             with playwright.chromium.launch(executable_path=os.environ.get("RATATOSS_TEST_CHROMIUM")) as browser:
                 page = browser.new_page()
                 page.goto(f"http://127.0.0.1:{server.port}/")
+                expect(page.get_by_role("heading", name="Tổng quan", exact=True)).to_be_visible()
+                expect(page.locator("#luot-truyen-dang-mo")).to_have_text("2")
+                page.get_by_role("navigation").get_by_role("link", name="Tiến độ").click()
                 page.get_by_role("button", name="Chuyển đường truyền").click()
                 confirm = page.get_by_role("button", name="Xác nhận chuyển")
                 expect(confirm).to_be_focused()
