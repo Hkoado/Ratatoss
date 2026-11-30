@@ -110,6 +110,114 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("2001:db8", repr(result))
         self.assertEqual(self.destination.read_bytes(), self.payload)
 
+    def direct_profile(self):
+        return replace(self.profile, endpoint="1.getcroc.com:9009", password=None, transport="derp",
+                       direct_only=True)
+
+    def test_direct_only_profile_needs_tailcat_and_passes_the_flag_to_both_peers(self):
+        with self.assertRaises(ValueError):
+            replace(self.profile, direct_only=True)
+        with self.assertRaises(ValueError):
+            replace(self.profile, transport="auto", direct_only=True)
+        self.profile = self.direct_profile()
+        adapter = self.adapter()
+        tx, rx = adapter.argv("tx", self.batch), adapter.argv("rx", self.batch)
+        for argv in (tx, rx):
+            self.assertLess(argv.index("--direct-only"), argv.index("--relay"))
+        self.assertEqual(tx[-5:], ["send", "--no-local", "--transport", "derp", self.batch.filename])
+        self.assertEqual(rx[-1], "--yes")
+
+    def test_direct_only_profile_pins_the_patched_build(self):
+        self.profile = self.direct_profile()
+        adapter = self.adapter()
+        with patch("ratatoss.transport.DIRECT_ONLY_WINDOWS_X64_SHA256", ""):
+            with self.assertRaisesRegex(CrocError, "^CROC_DIRECT_ONLY_NOT_PINNED$"):
+                adapter._expected_binary()
+        with patch("ratatoss.transport.DIRECT_ONLY_WINDOWS_X64_SHA256", "a" * 64):
+            self.assertEqual(adapter._expected_binary(),
+                             ("a" * 64, "11.6.5-ratatoss.direct.1", ("--direct-only",)))
+        self.profile = replace(self.profile, direct_only=False)
+        self.assertEqual(self.adapter()._expected_binary(), (WINDOWS_X64_SHA256, "11.6.5", ()))
+
+    async def run_direct(self, output, exit_code=0, *, deliver=True):
+        self.profile = self.direct_profile()
+
+        def child(argv, *, cwd, env, stdout, stderr):
+            if deliver:
+                (cwd / self.batch.filename).write_bytes(self.payload)
+            stdout.write(output)
+            return FakeChild(exit_code)
+
+        with patch("ratatoss.transport.WindowsChild", side_effect=child):
+            return await self.receive(self.adapter())
+
+    async def test_direct_only_run_reports_zero_relay_bytes(self):
+        result = await self.run_direct(
+            b"Tailcat transport: path=direct\n"
+            b"Tailcat transport summary: path=direct streams=8 setup=2s sent=0 received=20 "
+            b"derp_data_bytes=0 relay_blocked_packets=14 direct_only=true\n"
+        )
+        summary = result.tailcat_summary
+        self.assertEqual((summary.path, summary.derp_data_bytes, summary.relay_blocked_packets,
+                          summary.direct_only), ("direct", 0, 14, True))
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+
+    async def test_direct_only_rejects_relay_bytes_and_keeps_the_file_unpublished(self):
+        for output in (
+            b"Tailcat transport summary: path=direct streams=8 setup=2s sent=0 received=20 "
+            b"derp_data_bytes=148 relay_blocked_packets=0 direct_only=true\n",
+            # A build without the counters cannot prove that no payload used a relay.
+            b"Tailcat transport summary: path=direct streams=8 setup=2s sent=0 received=20\n",
+            b"Tailcat transport summary: path=direct streams=8 setup=2s sent=0 received=20 "
+            b"derp_data_bytes=0 relay_blocked_packets=3 direct_only=false\n",
+        ):
+            with self.subTest(output=output[-40:]):
+                with self.assertRaises(CrocError) as caught:
+                    await self.run_direct(output)
+                self.assertIn(caught.exception.code, ("RELAY_PAYLOAD_DETECTED", "DIRECT_PATH_UNAVAILABLE"))
+                self.assertFalse(self.destination.exists())
+                self.batch = self.new_batch()
+
+    async def test_final_path_sample_does_not_discard_a_verified_direct_only_batch(self):
+        result = await self.run_direct(
+            b"Tailcat transport summary: path=derp streams=8 setup=2s sent=0 received=20 "
+            b"derp_data_bytes=0 relay_blocked_packets=3 direct_only=true\n"
+        )
+        self.assertEqual(result.tailcat_summary.path, "derp")
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+
+    async def test_terminal_diagnostics_survive_later_output_and_exit_zero(self):
+        clean = (b"Tailcat transport summary: path=direct streams=8 setup=1s sent=0 received=20 "
+                 b"derp_data_bytes=0 relay_blocked_packets=3 direct_only=true\n")
+        leak = b"Tailcat relay counters: derp_data_bytes=80 relay_blocked_packets=0 direct_only=true\n"
+        lost = b"Tailcat transport: direct path lost\n"
+        for output, code, exit_code in (
+            (leak + lost, "RELAY_PAYLOAD_DETECTED", 1),
+            (leak + clean, "RELAY_PAYLOAD_DETECTED", 0),
+            (clean.replace(b"derp_data_bytes=0", b"derp_data_bytes=80") + clean, "RELAY_PAYLOAD_DETECTED", 0),
+            (lost + clean, "DIRECT_PATH_LOST", 0),
+        ):
+            with self.subTest(code=code), self.assertRaisesRegex(CrocError, f"^{code}$"):
+                await self.run_direct(output, exit_code)
+            self.assertFalse(self.destination.exists())
+            self.batch = self.new_batch()
+
+    async def test_direct_only_failures_name_the_observed_reason(self):
+        cases = (
+            (b"croc: pake handshake: direct-only unsupported by peer\n", "DIRECT_ONLY_UNSUPPORTED"),
+            (b"Tailcat transport: path=direct\nTailcat transport: direct path lost\n"
+             b"Tailcat peer connection failed: read: connection reset\n", "DIRECT_PATH_LOST"),
+            (b"Tailcat peer connection failed: dial Tailcat streams: context deadline exceeded\n",
+             "DIRECT_PATH_UNAVAILABLE"),
+            (b"room not ready\n", "CROC_EXIT_NONZERO"),
+        )
+        for output, code in cases:
+            with self.subTest(code=code):
+                with self.assertRaisesRegex(CrocError, f"^{code}$") as caught:
+                    await self.run_direct(output, exit_code=1, deliver=False)
+                self.assertNotIn("connection reset", repr(caught.exception.process))
+                self.batch = self.new_batch()
+
     @unittest.skipUnless(os.name == "nt", "Windows Croc pin")
     def test_wrong_digest_never_executes_binary(self):
         self.binary.write_bytes(b"untrusted fixture")

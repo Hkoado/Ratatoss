@@ -1,0 +1,35 @@
+name: Kiểm hai binary Croc trên một Node Windows
+on:
+  push:
+    branches: ['test/#9-smoke-hai-profile']
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          run-id: 46368759435
+          github-token: ${{ github.token }}
+          name: croc-direct-binaries
+          path: ${{ runner.temp }}/patched
+      - name: Kiểm pin, phiên bản và cờ CLI của binary thật cho từng link
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m pip install .
+          $archive = Join-Path $env:RUNNER_TEMP upstream.zip
+          Invoke-WebRequest -Uri 'https://github.com/schollz/croc/releases/download/v11.6.5/croc_v11.6.5_Windows-64bit.zip' -OutFile $archive
+          if ((Get-FileHash $archive).Hash -ne 'ae5b9d249099ff159f6a4b91824a2bf7d2b32f0dd77342aef51b34154aa4fffb') { throw 'Upstream archive digest mismatch' }
+          python scripts/smoke_mixed_croc.py
