@@ -206,6 +206,42 @@ class SeedingTests(unittest.TestCase):
         origin_sends = [key for key in keys(first) + keys(second) if key[0] == "A"]
         self.assertEqual(len(origin_sends), 1)
 
+    def test_seed_forwarding_check_uses_the_bottleneck_goodput(self):
+        # Review of PR #107 on 65748e7: B->C has a 64 Mbit/s route goodput and
+        # 500 ms setup, but passes a fixed 16 Mbit/s bottleneck. At that rate
+        # batch 0 needs 500 + 4,000 ms against a 2,000 ms budget, so B cannot
+        # forward it. C->B over the LAN fits. Seeding C lets A send once.
+        def snapshot(b=(), c=()):
+            return Snapshot(
+                batches=(Batch(0, SIZE),),
+                devices=(
+                    device("A", (0,), rx=(), transmit=True, origin=True),
+                    device("B", b, target=True, transmit=True, eta=2_000),
+                    device("C", c, target=True, transmit=True, eta=5_000),
+                ),
+                routes=(
+                    Route("A", "B", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("A", "C", WAN, 500, wan=True, resources=("a-uplink",)),
+                    Route("B", "C", WAN, 500, wan=True, resources=("b-c-link",)),
+                    Route("C", "B", LAN, 100, resources=("lan",)),
+                ),
+                resources=(
+                    SharedResource("a-uplink", WAN),
+                    SharedResource("b-c-link", WAN // 4),
+                    SharedResource("lan", LAN),
+                ),
+                target_order=SHORTEST_ETA_FIRST,
+                seed_first=True,
+                lease_budget_ms=2_000,
+            )
+
+        first = select_assignments(snapshot())
+        self.assertEqual(keys(first), [("A", "C", 0)])
+        second = select_assignments(snapshot(c=(0,)))
+        self.assertEqual(keys(second), [("C", "B", 0)])
+        origin_sends = [key for key in keys(first) + keys(second) if key[0] == "A"]
+        self.assertEqual(len(origin_sends), 1)
+
     def test_starved_target_gets_a_batch_already_seeded_to_a_peer(self):
         # Review of PR #107 on f6a8587: only batch 0 (1,000,000 bytes) fits the
         # lease on A->D at 16 Mbit/s. B already holds batch 0 but cannot reach

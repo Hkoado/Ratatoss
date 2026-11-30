@@ -186,8 +186,9 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     slots free now, limited to batches that no other device has verified or
     holds a lease for, and that the target could forward to another target
     still missing it. Forwarding counts only when that route's setup,
-    transfer at its route goodput, the other target's verification and the
-    lease margin fit the lease budget. Each seeded batch goes to one target
+    transfer at its usable goodput (the route goodput capped by what its
+    shared resources have left, as for regular options), the other target's
+    verification and the lease margin fit the lease budget. Each seeded batch goes to one target
     only, so the origin spreads distinct batches that peers can forward. The
     regular passes then share what capacity is left, including origin routes
     to targets that cannot forward.
@@ -297,7 +298,10 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
             if (route is None or batch_id in other.verified_batches
                     or (other.device_id, batch_id) in reserved):
                 continue
-            work_ms = route.setup_ms + _transfer_ms(sizes[batch_id], route.goodput_bps)
+            goodput = _usable_goodput(route, available)
+            if goodput <= 0:
+                continue
+            work_ms = route.setup_ms + _transfer_ms(sizes[batch_id], goodput)
             if budget_ms is None or work_ms + other.verify_ms + margin_ms <= budget_ms:
                 return True
         return False
@@ -392,7 +396,7 @@ def _option(target: Device, source: Device, route: Route, batch_id: int, size: i
             available: dict[str, int], rx_slots: dict[str, list[int]],
             tx_slots: dict[str, list[int]], limits: tuple[int | None, int]) -> _Option | str:
     """Return the option, or the reason it is not usable."""
-    goodput = min([route.goodput_bps, *(available[key] for key in route.resources)])
+    goodput = _usable_goodput(route, available)
     if goodput <= 0:
         return NO_BANDWIDTH
     work_ms = route.setup_ms + _transfer_ms(size, goodput)
@@ -446,6 +450,11 @@ def _choose(options: list[_Option], tolerance_ms: int) -> _Option:
 
 def _reserve_slot(slots: list[int], busy_until_ms: int) -> None:
     slots[slots.index(min(slots))] = busy_until_ms
+
+
+def _usable_goodput(route: Route, available: dict[str, int]) -> int:
+    """Return the route goodput capped by what its shared resources have left."""
+    return min([route.goodput_bps, *(available[key] for key in route.resources)])
 
 
 def _transfer_ms(size: int, goodput_bps: int) -> int:
