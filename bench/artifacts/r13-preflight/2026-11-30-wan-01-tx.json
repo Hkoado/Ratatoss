@@ -1,0 +1,15 @@
+{
+  "exit_code": null,
+  "summary": null,
+  "counters": null,
+  "markers": [],
+  "role": "tx",
+  "croc_version": "11.6.5-ratatoss.direct.1",
+  "croc_sha256": "cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944",
+  "rendezvous": "1.getcroc.com:9009",
+  "elapsed_ms": 180026,
+  "fixture_name": "a-32mib.bin",
+  "fixture_bytes": 33554432,
+  "fixture_sha256": "25716462de562377f7c3b37dc26507d5cce2d66338af3cc3b415b956b4c2ec8a",
+  "status": "timeout"
+}

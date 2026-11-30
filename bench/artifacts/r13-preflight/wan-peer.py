@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 
@@ -16,6 +17,11 @@ E2E = ROOT / "packaging" / "croc-direct" / "e2e.py"
 SPEC = importlib.util.spec_from_file_location("croc_direct_e2e", E2E)
 CHECK = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHECK)
+CHECK.MARKERS.update(
+    rendezvous_connected=re.compile(r"\bconnected to 1\.getcroc\.com:9009\b"),
+    pake_confirmed="PAKE key confirmation succeeded",
+    pake_confirmation_failed=re.compile(r"\b(?:recipient|sender) PAKE confirmation failed\b"),
+)
 
 VERSION = "croc version 11.6.5-ratatoss.direct.1"
 FIXTURE = "a-32mib.bin"
@@ -31,9 +37,12 @@ def main():
     parser.add_argument("--work", required=True, type=Path, help="New private directory for this attempt")
     parser.add_argument("--fixture", type=Path, help="Pinned fixture from machine A; required for TX")
     parser.add_argument("--timeout", type=int, default=180)
+    parser.add_argument("--start-at", type=datetime.fromisoformat, help="Start at this ISO 8601 time with offset")
     args = parser.parse_args()
     if args.timeout <= 0:
         parser.error("timeout must be positive")
+    if args.start_at is not None and args.start_at.utcoffset() is None:
+        parser.error("start-at must include a UTC offset")
     binary = args.croc.resolve(strict=True)
     digest = CHECK.sha256(binary)
     if digest != args.croc_sha256.lower():
@@ -59,6 +68,12 @@ def main():
         argv.extend(["send", "--no-local", "--transport", "derp", fixture.name])
     else:
         argv.extend(["--yes", "--out", str(work)])
+    if args.start_at is not None:
+        delay = (args.start_at - datetime.now(timezone.utc)).total_seconds()
+        if delay < -2:
+            parser.error("the agreed start time has already passed")
+        time.sleep(max(delay, 0))
+    started_at = datetime.now(timezone.utc)
     started = time.monotonic()
     peer = CHECK.Peer(argv, fixture.parent if args.role == "tx" else work, env)
     del env["CROC_SECRET"], secret
@@ -66,6 +81,8 @@ def main():
     report = peer.report(exit_code)
     report.update(role=args.role, croc_version=VERSION.removeprefix("croc version "),
                   croc_sha256=digest, rendezvous=CHECK.RENDEZVOUS,
+                  started_at=started_at.isoformat(timespec="milliseconds"),
+                  finished_at=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
                   elapsed_ms=round(1000 * (time.monotonic() - started)), fixture_name=FIXTURE)
     received = work / FIXTURE
     if args.role == "rx" and received.is_file():
