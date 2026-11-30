@@ -23,5 +23,7 @@
 | [Lab Croc](operations/croc-lab.md) | Binary đã kiểm, fixture tái tạo và smoke loopback cho R0.1 |
 | [Bộ cài Windows](operations/windows-installer.md) | Đóng gói, mở Web/CLI bằng shortcut, cập nhật và nghiệm thu trên máy sạch |
 | [Tích hợp giao diện](ui-integration.md) | UI Kit v1.2, điểm mở demo và thứ tự ưu tiên khi nối giao diện với Node |
+| [Anchor điều phối dự phòng](governance/adr/0005-anchor-continuity.md) | Đề xuất cho #98: một anchor mỗi job, dự phòng theo hạng, epoch fencing, lease thay thế và thời hạn chờ máy vắng |
+| [Thiết kế anchor và bàn giao](operations/anchor-continuity-design.md) | Máy trạng thái, thứ hạng dự phòng, lease thay thế, thời hạn chờ, dựng lại trạng thái job, ma trận lỗi và hợp đồng đề xuất |
 
 Các mục trong `spec/` ghi rõ nguồn và phân biệt yêu cầu gốc, quyết định đã duyệt, đề xuất triển khai và kết quả đã kiểm chứng. Trước khi sử dụng hoặc sửa đặc tả, áp dụng [quy tắc quản trị](governance/README.md).
