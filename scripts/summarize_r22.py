@@ -27,6 +27,9 @@ Comparisons check CSV conditions across both groups, including failed and
 timed-out runs. Each side needs at least five identifiable, distinct
 performed runs with complete conditions and at least one passing run with
 makespan. Blocked and not_run entries do not count as performed.
+
+Use --run-evidence for controller-clock destination receipts and additional
+relay and retry measurements. See bench/README.md for the evidence format.
 """
 
 import argparse
@@ -46,6 +49,7 @@ else:
 
 MEASUREMENTS = sorted(RUNS_MEASURE_FIELDS)
 PERFORMED_STATUSES = {"pass", "fail", "timeout"}
+EVIDENCE_MEASUREMENTS = ("relay_payload_bytes", "retry_count")
 MIN_PERFORMED_RUNS = 5
 CONDITION_FIELDS = (
     "gate", "commit", "os", "croc_version", "croc_sha256", "relay_config",
@@ -145,6 +149,79 @@ def read_runs(path):
     return runs
 
 
+def apply_run_evidence(runs, evidence):
+    """Attach controller-clock receipts and derive makespan for new evidence."""
+    if not isinstance(evidence, dict):
+        raise ValueError("Run evidence must be a JSON object keyed by run ID")
+    known = {run["run_id"] for run in runs}
+    required = {
+        run["run_id"] for run in runs
+        if run["status"] in PERFORMED_STATUSES and run["repeat"] != 0
+    }
+    missing, unknown = required - evidence.keys(), evidence.keys() - known
+    if missing or unknown:
+        raise ValueError(f"Missing run evidence: {sorted(missing)}. Unknown runs: {sorted(unknown)}.")
+
+    for run in runs:
+        run_id = run["run_id"]
+        if run_id not in evidence:
+            continue
+        if run["status"] not in PERFORMED_STATUSES:
+            raise ValueError(f"Run {run_id!r}: unperformed runs cannot have run evidence")
+        record = evidence[run_id]
+        if not isinstance(record, dict) or record.keys() - {
+            "started_monotonic_ms", "expected_targets", "receipts", *EVIDENCE_MEASUREMENTS,
+        }:
+            raise ValueError(f"Run {run_id!r}: invalid run evidence fields")
+
+        started = record.get("started_monotonic_ms")
+        targets = record.get("expected_targets")
+        receipts = record.get("receipts")
+        if "started_monotonic_ms" not in record or (
+            started is not None and (type(started) is not int or started < 0)
+        ):
+            raise ValueError(f"Run {run_id!r}: started_monotonic_ms must be a nonnegative integer or null")
+        if not isinstance(targets, list) or not targets or not all(map(nonempty_string, targets)) or (
+            len(set(targets)) != len(targets)
+        ):
+            raise ValueError(f"Run {run_id!r}: expected_targets must contain distinct target IDs")
+        if not isinstance(receipts, dict) or receipts.keys() - set(targets):
+            raise ValueError(f"Run {run_id!r}: receipts must be keyed by expected target ID")
+
+        fixture = run["conditions"]["fixture_sha256"].lower()
+        if len(fixture) != 64 or any(char not in "0123456789abcdef" for char in fixture):
+            raise ValueError(f"Run {run_id!r}: run evidence needs a valid fixture SHA-256")
+        target_receipts = dict.fromkeys(targets)
+        for target, receipt in receipts.items():
+            if not isinstance(receipt, dict) or receipt.keys() != {"received_monotonic_ms", "sha256"}:
+                raise ValueError(f"Run {run_id!r}, target {target!r}: invalid receipt fields")
+            received, digest = receipt["received_monotonic_ms"], receipt["sha256"]
+            if type(received) is not int or received < 0 or (started is not None and received < started):
+                raise ValueError(f"Run {run_id!r}, target {target!r}: receipt time must be at or after the start")
+            if not isinstance(digest, str) or digest.lower() != fixture:
+                raise ValueError(f"Run {run_id!r}, target {target!r}: receipt SHA-256 does not match the fixture")
+            target_receipts[target] = {
+                "received_monotonic_ms": received,
+                "sha256": fixture,
+                "elapsed_ms": None if started is None else received - started,
+            }
+
+        makespan = None
+        if started is not None and len(receipts) == len(targets):
+            makespan = max(receipt["elapsed_ms"] for receipt in target_receipts.values())
+        measurements = run["measurements"]
+        if measurements["makespan_ms"] is not None and measurements["makespan_ms"] != makespan:
+            raise ValueError(f"Run {run_id!r}: CSV makespan does not match the verified destination receipts")
+        measurements["makespan_ms"] = makespan
+        for field in EVIDENCE_MEASUREMENTS:
+            value = record.get(field)
+            if value is not None and (type(value) is not int or value < 0):
+                raise ValueError(f"Run {run_id!r}: {field} must be a nonnegative integer or null")
+            measurements[field] = value
+        run["started_monotonic_ms"] = started
+        run["destination_receipts"] = target_receipts
+
+
 def measurement_key(run):
     if run["repeat"] is None or not run["evidence_ref"]:
         return None
@@ -199,7 +276,10 @@ def summarize_group(runs):
     stats = {}
     wan_by_scope = defaultdict(list)
     if not conflicts:
-        for field in MEASUREMENTS:
+        fields = MEASUREMENTS + [
+            field for field in EVIDENCE_MEASUREMENTS if any(field in run["measurements"] for run in runs)
+        ]
+        for field in fields:
             if field == "wan_wire_bytes":
                 continue
             stats[field] = measurement_stats([
@@ -268,12 +348,14 @@ def compare_makespan(plars, control):
     }
 
 
-def summarize_runs(runs_path, transfers_path, configurations):
+def summarize_runs(runs_path, transfers_path, configurations, *, run_evidence=None):
     errors = validate_csv(runs_path, transfers_path)
     if errors:
         raise ValueError("\n".join(errors))
 
     runs = read_runs(runs_path)
+    if run_evidence is not None:
+        apply_run_evidence(runs, run_evidence)
     warmups = [run for run in runs if run["repeat"] == 0]
     measured = [run for run in runs if run["repeat"] != 0]
     by_run, controls = index_configurations(
@@ -322,11 +404,18 @@ def main():
     parser.add_argument("runs", type=Path, help="Path to runs.csv")
     parser.add_argument("transfers", type=Path, help="Path to transfers.csv")
     parser.add_argument("configurations", type=Path, help="Path to the comparison configuration JSON")
+    parser.add_argument("--run-evidence", type=Path, help="JSON with controller-clock receipts and relay/retry metrics")
     args = parser.parse_args()
     try:
         with args.configurations.open(encoding="utf-8-sig") as source:
             configurations = json.load(source)
-        summary = summarize_runs(args.runs, args.transfers, configurations)
+        run_evidence = None
+        if args.run_evidence is not None:
+            with args.run_evidence.open(encoding="utf-8-sig") as source:
+                run_evidence = json.load(source)
+            if run_evidence is None:
+                raise ValueError("Run evidence must be a JSON object keyed by run ID")
+        summary = summarize_runs(args.runs, args.transfers, configurations, run_evidence=run_evidence)
         output = json.dumps(summary, indent=2, sort_keys=True, allow_nan=False)
     except (csv.Error, OSError, ValueError) as error:
         print(error, file=sys.stderr)
