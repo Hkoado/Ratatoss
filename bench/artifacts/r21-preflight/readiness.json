@@ -1,0 +1,28 @@
+{
+  "checks": {
+    "goodput-samples": {
+      "status": "pass",
+      "evidence": {
+        "goodput-samples.json": "5e6e34b01b30483a5ed5ca1d7a8967119c6623c688b1f630208fca577e19aa9e",
+        "received/A-B-receive-r2.jsonl": "f6846a40c4fa12e7674c0452962bc8b23d06fd4081b12c0b73784723d2fa1b1c",
+        "received/A-B-receive-repeat.jsonl": "1637fdfdb870b21a09bd97b5e96cce1365bec299e7787579d1cfab2bdb24bbd0",
+        "received/A-B-receive.jsonl": "00d0dedc8c708cf2746e4d28074545082441e33d3b1c4857671d114b2c9d8976",
+        "received/A-C-receive.jsonl": "bbbcca96f2148c74924e834951193b6bdd4e23f4591af0181f63ab1e80baaef3",
+        "received/A-D-receive.jsonl": "71d539a0502e52eb8f02bd30fab496c43f91138c8f6ce3aeb99c6a532a17d5e0",
+        "received/docker-bc-profile.json": "e0ce7d7417d6666aafb5a64d7a7eff3361e007f64af73ec1436eeabe023e33f3",
+        "received/docker-bc-samples.jsonl": "3b9c71e43fddae5b16ec5894e732e2e8c4fa7bb0b9831b31a93b0c0884d2f81f",
+        "runs/A-B-send.jsonl": "2bb393d012accadbbec33e066487aaeed3a92337bf0c91e0b04b426cd98d660f",
+        "runs/A-C-send.jsonl": "9cb80c38eab223fe45488766465a7d3cd9f9d779edd99c83dd353ab567954c3e",
+        "runs/A-D-send.jsonl": "da2e7723efb7ce1675a8690e1ae62429d4b1c465175730e2437676f53f3ea79f"
+      },
+      "scope": "Measured setup and goodput for A->B, A->C, A->D over the default Croc relay and B<->C as same-host-docker, with Croc pins per platform, profile, batch size and timestamps. Three direct-only A->D attempts ended with DIRECT_PATH_UNAVAILABLE and carry no setup or goodput."
+    },
+    "bottleneck-groups": {
+      "status": "blocked",
+      "reason": "No concurrent A->B + A->D run overlapped long enough to measure the shared A uplink: about 2.8 s across two batch pairs after the relay-room fix. LAN B<->C has no two-machine measurement (#104). Needs a concurrent --repeat 30 session, preferably on the direct path.",
+      "evidence": {
+        "bottleneck-groups.json": "f56ad98f9a62a48bc01d2e732b371b43847847d89db4c8448677c3ba9f972ad0"
+      }
+    }
+  }
+}
