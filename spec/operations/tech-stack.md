@@ -50,7 +50,7 @@ Khi triển khai loader, kiểm tra kiểu, miền giá trị, quan hệ giữa 
 
 `ratatoss serve --config node.toml` bật Agent. Không có `--config` thì Node đọc `RATATOSS_NODE_CONFIG`, rồi `node.toml` trong thư mục dữ liệu. Không có tệp nào thì Node chạy chế độ starter. Đường dẫn tương đối tính từ thư mục chứa TOML. Tên link phải trùng link trong cấu hình controller, vì assignment mang tên link ở `relay_profile`.
 
-Controller và Agent giữ các profile có thể chở dữ liệu qua relay ở trạng thái tắt trong bản tích hợp này. Ghi danh, ghép cặp, tạo offer và xác nhận nhận tệp vẫn hoạt động. Kiểm thử lịch cố định dùng link mô phỏng. Mở đường dữ liệu thật sau khi có xác minh quyền chuyển relay của từng đích theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md).
+Theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#xác-nhận-khi-chuyển-qua-relay), mọi link được coi là có thể chở dữ liệu tệp qua relay, trừ link khai `direct_only = true` với `transport = "derp"`, dùng Croc chỉ truyền trực tiếp của [#89](../../packaging/croc-direct/README.md). Node chỉ mở RX trên link relay khi chính đích đã xác nhận chuyển đường truyền cho job đó. Kiểm này chạy trước khi dựng adapter cho link. `password_file` bắt buộc với `transport = "relay"`, còn với `derp` hoặc `auto` thì có thể bỏ để dùng mật khẩu mặc định của điểm ghép công cộng.
 
 ```toml
 [controller]
@@ -68,10 +68,20 @@ max_source_bytes = 68719476736
 executable = "C:\\Program Files\\Ratatoss\\croc.exe"
 
 [links.lab-lan]
-relay = "192.168.1.10:9009"
+endpoint = "192.168.1.10:9009"         # Relay croc của lab
 password_file = "relay-lab-lan.pass"   # Tệp chỉ tài khoản chạy Node đọc được
 min_goodput_bps = 8000000
 setup_ms = 2200
+verify_commit_ms = 400
+margin_ms = 500
+adapter_timeout_ms = 180000
+
+[links.wan-direct]
+endpoint = "1.getcroc.com:9009"        # Điểm ghép phiên, không chở dữ liệu tệp
+transport = "derp"
+direct_only = true                     # Cần Croc của packaging/croc-direct ở cả hai đầu
+min_goodput_bps = 20000000
+setup_ms = 30000
 verify_commit_ms = 400
 margin_ms = 500
 adapter_timeout_ms = 180000
@@ -95,6 +105,8 @@ source = "a0000000-0000-4000-8000-000000000001"
 target = "b0000000-0000-4000-8000-000000000002"
 link = "lab-windows-loopback"
 ```
+
+Mọi link là relay theo mặc định: bộ lập lịch chỉ cấp lượt trên link đó cho đích đã gọi `POST /v1/offers/{offer_id}/relay-consent`, `GET /v1/devices/me/assignments` ẩn lượt relay chưa được xác nhận, và `ready` trả `409`. Khai `direct_only = true` trên link mà cả hai Node dùng profile chỉ truyền trực tiếp. Một route có thể thêm `relay_link = "<link relay>"` làm đường dự phòng cho cùng cặp. Sau 3 lần thử trực tiếp liên tiếp thất bại tới một đích, bộ lập lịch tạm dừng đường trực tiếp 60 giây, đề nghị relay cho riêng đích đó và chỉ dùng relay sau khi đích xác nhận. `relay_link` không được trỏ tới link `direct_only`. Schema controller 2 thêm bảng `relay_consents`, DB phiên bản 1 được nâng cấp khi mở.
 
 Thay UUID trong ví dụ bằng ID thiết bị đã ghi danh. Có thể dùng bảng `budget` thay `benchmark` trên một link với sáu trường `min_goodput_bps`, `setup_budget_ms`, `verify_commit_ms`, `margin_ms`, `lease_ms` và `adapter_timeout_ms`. Bộ lập lịch chỉ giữ slot trên link có ngân sách đủ cho batch. Controller kiểm lại ngân sách khi nhận `ready` và trả `409` nếu cấu hình hiện tại thiếu ngân sách hoặc batch vượt thời gian khả dụng. Dùng số đo phù hợp với tuyến đang chạy. [Hồ sơ ngân sách R0.2](../../bench/artifacts/r02/batch-profiles.json)
 

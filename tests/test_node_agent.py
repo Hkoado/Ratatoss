@@ -18,6 +18,7 @@ import time
 import unittest
 from collections import Counter
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import quote
 from uuid import uuid4
@@ -40,6 +41,7 @@ from ratatoss.store import NodeStore
 from ratatoss.transport import CrocError
 
 LINK = "loopback"
+RELAY = "wan-relay"
 BUDGET = LinkBudget(100_000_000, 200, 200, 200, 60_000)
 PROFILE = LeaseProfile(100_000_000, 2200, 200, 200, 75_000, 75_000)
 PIECE, BATCH = 1024, 4096
@@ -114,7 +116,8 @@ class _FakeAdapter:
 class Lab(unittest.TestCase):
     """Controller service on loopback with a mutable topology."""
 
-    enable_synthetic_dispatch = True
+    # Links the controller treats as relays. Synthetic test links are direct.
+    controller_relay_links = frozenset()
 
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
@@ -123,15 +126,21 @@ class Lab(unittest.TestCase):
         self.addCleanup(self.db.close)
         self.db.row_factory = sqlite3.Row
         self.routes = {}
-        self.runtime = ControllerRuntime(self.db_path, self.config(),
-                                         enable_synthetic_links=self.enable_synthetic_dispatch)
+        self.runtime = ControllerRuntime(self.db_path, self.config())
         app = create_service(self.runtime, pair_code_key=pairing_tests.CODE_KEY, tick_seconds=0.05)
         self.controller = pairing_tests.ControllerServer(self.db_path, wall_clock_ms, app=app)
         self.addCleanup(self.controller.close)
         self.croc = FakeCroc()
 
-    def config(self, lan_peers=None):
-        return ControllerConfig(FixedSchedule(self.routes, {LINK: 4}, 4, lan_peers=lan_peers), {LINK: PROFILE})
+    def config(self, lan_peers=None, relay_routes=None, relay_links=None):
+        relay_routes = relay_routes or {}
+        relay_links = self.controller_relay_links if relay_links is None else relay_links
+        return ControllerConfig(
+            FixedSchedule(self.routes, {LINK: 4, RELAY: 4}, 4, lan_peers=lan_peers,
+                          relay_links=frozenset(relay_links) | set(relay_routes.values()),
+                          relay_routes=relay_routes),
+            {LINK: PROFILE, RELAY: PROFILE},
+        )
 
     def client(self):
         return ControllerClient(f"http://127.0.0.1:{self.controller.port}", allow_http=True)
@@ -146,11 +155,11 @@ class Lab(unittest.TestCase):
         downloads = self.root / f"downloads-{name}"
         downloads.mkdir()
         defaults = dict(
-            adapters=lambda link: self.croc.node(name) if link == LINK else None,
-            budgets={LINK: BUDGET}, rx_slots=1, tx_slots=1, download_dir=downloads,
+            adapters=lambda link: self.croc.node(name) if link in (LINK, RELAY) else None,
+            budgets={LINK: BUDGET, RELAY: BUDGET}, relay_links=frozenset({RELAY}),
+            rx_slots=1, tx_slots=1, download_dir=downloads,
             max_source_bytes=1 << 20, heartbeat_s=0.2, poll_s=0.05, status_s=0.2,
             piece_size=PIECE, batch_size=BATCH,
-            enable_synthetic_links=True,
         )
         defaults.update(options)
         return NodeAgent(store, self.client(), **defaults)
@@ -185,7 +194,7 @@ async def drive(agents, until, *, timeout=20.0):
     raise AssertionError("Condition not reached before the deadline")
 
 
-class AgentFlowTests(Lab):
+class EnrolledLab(Lab):
     async def enrolled(self, *names, **options):
         agents = []
         for name in names:
@@ -194,6 +203,8 @@ class AgentFlowTests(Lab):
             agents.append(agent)
         return agents
 
+
+class AgentFlowTests(EnrolledLab):
     def test_rx_waits_for_local_consent_and_never_spawns_for_unknown_jobs(self):
         async def scenario():
             a, b = await self.enrolled("a", "b")
@@ -262,7 +273,8 @@ class AgentFlowTests(Lab):
 
         async def scenario():
             a, b = await self.enrolled("a", "b", b={
-                "enable_synthetic_links": False, "adapters": unexpected_adapter,
+                # The legacy controller treats LINK as direct, the Node knows it relays.
+                "relay_links": frozenset({LINK}), "adapters": unexpected_adapter,
             })
             self.connect(a, b)
             self.routes[a.credentials.device_id, b.credentials.device_id] = LINK
@@ -454,7 +466,7 @@ class AgentFlowTests(Lab):
 
 
 class RelayDispatchTests(Lab):
-    enable_synthetic_dispatch = False
+    controller_relay_links = frozenset({LINK})
 
     def test_offer_acceptance_cannot_issue_relay_lease_or_unlock_existing_assignment(self):
         async def scenario():
@@ -474,7 +486,8 @@ class RelayDispatchTests(Lab):
             # Simulate an assignment already persisted by an older scheduler.
             with self.runtime.transaction() as registry:
                 assignment_id, = issue_assignments(
-                    registry, self.runtime.config.schedule, self.runtime.config.lease_profiles,
+                    registry, replace(self.runtime.config.schedule, relay_links=frozenset()),
+                    self.runtime.config.lease_profiles,
                 )
             self.assertEqual(b.client.get("/v1/devices/me/assignments")["assignments"], [])
             with self.assertRaises(ControllerError) as denied:
@@ -647,6 +660,12 @@ class EndToEndTests(Lab):
         source_view = wait(lambda: next((job for job in a.state()["jobs"] if job["job_id"] == job_id
                                          and job["progress"]["outcome"] == "complete"), None))
         self.assertEqual(source_view["progress"]["verified_bytes"], len(payload))
+        # The source keeps progress apart for each target.
+        per_target = {target["device_id"]: target for target in source_view["targets"]}
+        self.assertEqual(set(per_target), {ids["b"], ids["c"]})
+        for target in per_target.values():
+            self.assertEqual((target["progress"]["verified_bytes"], target["progress"]["outcome"],
+                              target["relay"]), (len(payload), "complete", None))
 
         # B forwarded verified batches to C over the LAN link.
         forwarded = self.row("SELECT count(*) FROM assignments WHERE source_device_id = ? "
@@ -769,6 +788,115 @@ class ControllerContractTests(Lab):
                 self.assertEqual(invalid.exception.status, 400)
 
 
+class _NoDirectPath:
+    async def send(self, *_args, **_kwargs):
+        raise CrocError("DIRECT_PATH_UNAVAILABLE")
+
+    async def receive(self, *_args, **_kwargs):
+        raise CrocError("DIRECT_PATH_UNAVAILABLE")
+
+
+class RelayConfirmationTests(EnrolledLab):
+    """ADR 0003: relay payload only after the affected target's own confirmation."""
+
+    def offer_ready(self, agent):
+        return any(offer["state"] == "PENDING" for offer in agent.offers)
+
+    def status(self, agent, job_id):
+        return agent.client.get(f"/v1/jobs/{job_id}/status")
+
+    def test_relay_only_route_waits_for_the_targets_confirmation(self):
+        async def scenario():
+            a, b = await self.enrolled("a", "b")
+            self.connect(a, b)
+            self.routes[a.credentials.device_id, b.credentials.device_id] = RELAY
+            self.runtime.config = self.config(relay_links={RELAY})
+            path = self.source_file(2 * BATCH)
+            job_id = (await a.create_job(path, [b.credentials.device_id]))["job_id"]
+            await drive([a, b], lambda: self.offer_ready(b))
+            offer_id = b.offers[0]["offer_id"]
+            await b.decide_offer(offer_id, "ACCEPT", False)
+            await drive([a, b], lambda: (self.status(b, job_id)["target"].get("relay_proposal") or {})
+                        .get("reason") == "NO_DIRECT_ROUTE")
+            await drive([a, b], lambda: any(job.get("relay_proposal") for job in
+                                            [b._job_view(j) for j in b.store.list_jobs()]))
+            self.assertIsNone(self.row("SELECT 1 FROM assignments"))
+            self.assertEqual(self.status(b, job_id)["target"]["relay_proposal"],
+                             {"relay_profile": RELAY, "reason": "NO_DIRECT_ROUTE", "confirmed": False})
+            self.assertEqual(self.status(a, job_id)["targets"][0]["relay"], "WAITING_CONFIRMATION")
+
+            # Only the target may confirm, and only a profile actually offered to it.
+            with self.assertRaises(ControllerError) as other:
+                a.client.post(f"/v1/offers/{offer_id}/relay-consent", {"relay_profile": RELAY}, key=str(uuid4()))
+            self.assertEqual(other.exception.status, 404)
+            with self.assertRaises(ControllerError) as unknown:
+                b.client.post(f"/v1/offers/{offer_id}/relay-consent", {"relay_profile": LINK}, key=str(uuid4()))
+            self.assertEqual(unknown.exception.status, 409)
+            with self.assertRaises(Exception) as stale:
+                await b.confirm_relay(offer_id, "old-relay")
+            self.assertEqual(stale.exception.code, "STALE_RELAY_PROPOSAL")
+            self.assertIsNone(self.row("SELECT 1 FROM relay_consents"))
+
+            confirmed = await b.confirm_relay(offer_id, RELAY)
+            again = b.client.post(f"/v1/offers/{offer_id}/relay-consent", {"relay_profile": RELAY},
+                                  key=str(uuid4()))
+            self.assertEqual(again["confirmed_at"], confirmed["confirmed_at"])
+            await drive([a, b], lambda: b.store.local_job(job_id)["delivery_state"] == "PUBLISHED")
+            delivered = Path(b.store.local_job(job_id)["delivery_path"])
+            self.assertEqual(delivered.read_bytes(), path.read_bytes())
+            consent_ms = self.row("SELECT confirmed_at_ms FROM relay_consents")[0]
+            self.assertEqual(self.row("SELECT count(*) FROM assignments WHERE created_at_ms < ?",
+                                      (consent_ms,))[0], 0)
+
+        asyncio.run(scenario())
+
+    def test_failed_direct_attempts_offer_relay_only_to_the_affected_target(self):
+        async def scenario():
+            factories = {
+                "b": lambda link: _NoDirectPath() if link == LINK else self.croc.node("b"),
+            }
+            a, b, c = await self.enrolled("a", "b", "c", b={"adapters": factories["b"]})
+            self.connect(a, b)
+            self.connect(a, c)
+            ids = {name: agent.credentials.device_id for name, agent in zip("abc", (a, b, c))}
+            self.routes[ids["a"], ids["b"]] = LINK
+            self.routes[ids["a"], ids["c"]] = LINK
+            self.runtime.config = self.config(relay_routes={(ids["a"], ids["b"]): RELAY})
+            path = self.source_file(BATCH + 5)
+            job_id = (await a.create_job(path, [ids["b"], ids["c"]]))["job_id"]
+            for agent in (b, c):
+                await drive([a, b, c], lambda: self.offer_ready(agent))
+                await agent.decide_offer(agent.offers[0]["offer_id"], "ACCEPT", False)
+            await drive([a, b, c], lambda: (self.status(b, job_id)["target"].get("relay_proposal") or {})
+                        .get("reason") == "DIRECT_PATH_UNAVAILABLE")
+            await drive([a, b, c], lambda: c.store.local_job(job_id)["delivery_state"] == "PUBLISHED")
+            self.assertIsNone(self.status(c, job_id)["target"]["relay_proposal"])
+            self.assertEqual(self.row("SELECT count(*) FROM assignments WHERE target_device_id = ? "
+                                      "AND state = 'FAILED'", (ids["b"],))[0], 3)
+            self.assertIsNone(self.row("SELECT 1 FROM assignments WHERE relay_profile = ?", (RELAY,)))
+            self.assertEqual(self.croc.spawns["b", "RX"], 0)
+
+            await drive([a, b, c], lambda: b.statuses.get(job_id, {}).get("target", {}).get("relay_proposal"))
+            await b.confirm_relay(b.store.local_job(job_id)["offer_id"], RELAY)
+            await drive([a, b, c], lambda: b.store.local_job(job_id)["delivery_state"] == "PUBLISHED")
+            self.assertEqual(Path(b.store.local_job(job_id)["delivery_path"]).read_bytes(), path.read_bytes())
+            self.assertIsNotNone(self.row("SELECT 1 FROM assignments WHERE target_device_id = ? "
+                                          "AND relay_profile = ? AND state = 'ACKED'", (ids["b"], RELAY)))
+
+        asyncio.run(scenario())
+
+    def test_controller_schema_one_gains_the_relay_consent_table(self):
+        path = self.root / "old-controller.sqlite3"
+        with closing(open_database(path, "controller")) as db:
+            db.execute("DROP TABLE relay_consents")
+            db.execute("PRAGMA user_version = 1")
+            db.commit()
+        with closing(open_database(path, "controller")) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
+            self.assertIsNotNone(db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name = 'relay_consents'").fetchone())
+
+
 class HelperTests(unittest.TestCase):
     def test_file_names_are_safe_and_never_replace_existing_files(self):
         self.assertEqual(safe_file_name('a<b>:c?.txt'), "a_b__c_.txt")
@@ -793,7 +921,7 @@ class HelperTests(unittest.TestCase):
                 '[controller]\nurl = "https://controller.lab:9443"\nca_file = "ca.pem"\n'
                 '[transfer]\nrx_slots = 1\ntx_slots = 0\n'
                 '[croc]\nexecutable = "' + str(root / "croc.exe").replace("\\", "\\\\") + '"\n'
-                '[links.lab-lan]\nrelay = "192.168.1.10:9009"\npassword_file = "relay.pass"\n'
+                '[links.lab-lan]\nendpoint = "192.168.1.10:9009"\npassword_file = "relay.pass"\n'
                 'min_goodput_bps = 8000000\nsetup_ms = 2200\nverify_commit_ms = 400\nmargin_ms = 500\n'
                 'adapter_timeout_ms = 180000\n', encoding="utf-8")
             bundled = root / "packaged" / "croc.exe"
@@ -804,6 +932,21 @@ class HelperTests(unittest.TestCase):
             self.assertEqual(loaded.links["lab-lan"].password_file, root / "relay.pass")
             self.assertNotIn("relay.pass", repr(loaded.links["lab-lan"]))
             self.assertEqual(set(loaded.budgets()), {"lab-lan"})
+            # Every link relays unless it runs the direct-only profile of #89.
+            self.assertEqual(loaded.relay_links(), {"lab-lan"})
+            direct = config.read_text(encoding="utf-8").replace(
+                'password_file = "relay.pass"\n', 'transport = "derp"\ndirect_only = true\n')
+            config.write_text(direct, encoding="utf-8")
+            self.assertEqual(NodeConfig.load(config).relay_links(), frozenset())
+            config.write_text(direct.replace('transport = "derp"\n', ""), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "direct_only needs transport derp"):
+                NodeConfig.load(config)
+            config.write_text(direct.replace("direct_only = true\n", ""), encoding="utf-8")
+            self.assertIsNone(NodeConfig.load(config).links["lab-lan"].password_file)
+            config.write_text(direct.replace('transport = "derp"\ndirect_only = true\n', ""), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "password_file is required"):
+                NodeConfig.load(config)
+            config.write_text(direct, encoding="utf-8")
             without_executable = [line for line in config.read_text(encoding="utf-8").splitlines()
                                   if line != "[croc]" and not line.startswith("executable = ")]
             config.write_text("\n".join(without_executable), encoding="utf-8")

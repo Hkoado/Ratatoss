@@ -48,7 +48,12 @@ class LinkBudget:
 class RelayLink:
     budget: LinkBudget
     endpoint: str
-    password_file: Path = field(repr=False)
+    password_file: Path | None = field(repr=False)
+    transport: str = "relay"
+    # Direct-only links use the patched Croc from packaging/croc-direct (#89).
+    # Every other link may carry file data through a relay, so RX on it needs
+    # the target's own confirmation (ADR 0003).
+    direct_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -111,12 +116,23 @@ class NodeConfig:
                 raise ValueError("Link names must consist of ASCII letters, digits, hyphens or underscores")
             budget_fields = {"min_goodput_bps", "setup_ms", "verify_commit_ms", "margin_ms",
                              "adapter_timeout_ms"}
-            _fields(link, budget_fields | {"relay", "password_file"}, set(), f"links.{name}")
-            if not isinstance(link["relay"], str):
-                raise ValueError(f"links.{name}.relay must be a string")
+            _fields(link, budget_fields | {"endpoint"}, {"password_file", "transport", "direct_only"},
+                    f"links.{name}")
+            if not isinstance(link["endpoint"], str):
+                raise ValueError(f"links.{name}.endpoint must be a string")
+            transport = link.get("transport", "relay")
+            if transport not in ("relay", "derp", "auto"):
+                raise ValueError(f"links.{name}.transport must be relay, derp or auto")
+            direct_only = link.get("direct_only", False)
+            if type(direct_only) is not bool or (direct_only and transport != "derp"):
+                raise ValueError(f"links.{name}.direct_only needs transport derp")
+            if "password_file" not in link and transport == "relay":
+                raise ValueError(f"links.{name}.password_file is required for the relay transport")
+            password_file = (_file(link["password_file"], base, f"links.{name}.password_file")
+                             if "password_file" in link else None)
             links[name] = RelayLink(
-                LinkBudget(**{key: link[key] for key in budget_fields}), link["relay"],
-                _file(link["password_file"], base, f"links.{name}.password_file"),
+                LinkBudget(**{key: link[key] for key in budget_fields}), link["endpoint"], password_file,
+                transport, direct_only,
             )
         if links and executable is None:
             if bundled_croc is None:
@@ -127,6 +143,9 @@ class NodeConfig:
 
     def budgets(self) -> dict[str, LinkBudget]:
         return {name: link.budget for name, link in self.links.items()}
+
+    def relay_links(self) -> frozenset[str]:
+        return frozenset(name for name, link in self.links.items() if not link.direct_only)
 
     def croc_adapters(self, work_root: Path) -> Callable[[str], object | None]:
         """Build a lazy factory that returns one verified CrocAdapter per link."""
@@ -140,10 +159,16 @@ class NodeConfig:
             link = self.links.get(link_name)
             if link is None or self.croc_executable is None:
                 return None
-            password = link.password_file.read_text(encoding="utf-8").strip()
+            password = (link.password_file.read_text(encoding="utf-8").strip()
+                        if link.password_file is not None else None)
             budget = link.budget
+            options = {"transport": link.transport}
+            if link.direct_only:
+                if "direct_only" not in getattr(RelayProfile, "__dataclass_fields__", {}):
+                    raise ValueError("Direct-only links need the adapter from #89")
+                options["direct_only"] = True
             profile = RelayProfile(link.endpoint, password, budget.min_goodput_bps, budget.setup_ms,
-                                   budget.verify_commit_ms, budget.margin_ms)
+                                   budget.verify_commit_ms, budget.margin_ms, **options)
             work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             cache[link_name] = CrocAdapter(self.croc_executable, work_root, profile)
             return cache[link_name]

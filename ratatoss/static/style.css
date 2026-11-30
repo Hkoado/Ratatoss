@@ -34,3 +34,8 @@ button:focus-visible, input:focus-visible { outline: 2px solid #192d28; outline-
 .facts dd { margin: 0; }
 .rt-transfer-item + .rt-transfer-item { margin-top: 1rem; }
 .job-header { margin-bottom: .5rem; }
+.notice { font-weight: 600; margin-bottom: .2rem; }
+button.secondary { background: #fff; color: #192d28; }
+.relay-dialog { max-width: 32rem; border: 1px solid #cedbd0; border-radius: .6rem; }
+.job-target { margin: .6rem 0 0 1rem; }
+.job-target-name { margin: 0 0 .2rem; font-weight: 600; }

@@ -35,7 +35,7 @@ from .store import NodeStore, StoreError
 from .transport import Batch, CrocError
 
 LOGGER = logging.getLogger(__name__)
-FAIL_CODES = ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT")
+FAIL_CODES = ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT", "DIRECT_PATH_UNAVAILABLE")
 WAITING_SOURCE_AFTER_S = 10.0
 _UNSAFE_NAME = re.compile(r'[<>:"|?*\x00-\x1f]')
 _UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
@@ -102,6 +102,10 @@ def failure_code(exc: BaseException) -> str:
         return code
     if code in ("INSUFFICIENT_LEASE_BUDGET",):
         return "TRANSPORT_TIMEOUT"
+    # Reasons from the direct-only adapter (#89). The detailed code stays in
+    # the job's error for the target's UI.
+    if code in ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_LOST", "RELAY_PAYLOAD_DETECTED"):
+        return "DIRECT_PATH_UNAVAILABLE"
     if code in ("BATCH_NOT_AVAILABLE", "FORWARDING_NOT_ALLOWED", "TARGET_NOT_ACCEPTED",
                 "JOB_NOT_OPEN", "ASSIGNMENT_CONFLICT", "DESTINATION_EXISTS"):
         return "NO_SLOT"
@@ -112,19 +116,20 @@ class NodeAgent:
     def __init__(
         self, store: NodeStore, client: ControllerClient, *,
         adapters: Callable[[str], object | None], budgets: Mapping[str, LinkBudget],
+        relay_links: frozenset[str] = frozenset(),
         rx_slots: int = 1, tx_slots: int = 1, download_dir: Path | None = None,
         max_source_bytes: int, display_name: str | None = None,
         piece_size: int = DEFAULT_PIECE_SIZE, batch_size: int = DEFAULT_BATCH_SIZE,
         heartbeat_s: float = 5.0, poll_s: float = 1.0, status_s: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
-        enable_synthetic_links: bool = False,
     ):
         self.store = store
         self._anonymous = client
         self.adapters = adapters
-        # Configured Croc links can relay file data. Keep them unavailable until
-        # the Node can check the destination's authorization under ADR 0003.
-        self.budgets = dict(budgets) if enable_synthetic_links else {}
+        self.budgets = dict(budgets)
+        # ADR 0003: a link may relay file data unless it is a direct-only
+        # profile. RX on such a link needs this target's own confirmation.
+        self.relay_links = frozenset(relay_links)
         self.rx_slots = rx_slots
         self.tx_slots = tx_slots
         self.download_dir = download_dir
@@ -150,6 +155,7 @@ class NodeAgent:
         self.pairs: list[dict] = []
         self.statuses: dict[str, dict] = {}
         self.job_errors: dict[str, str] = {}
+        self.relay_confirmed: dict[str, set[str]] = {}
         self.open_pair_codes: dict[str, dict] = {}
         self._waiting_since: dict[str, float] = {}
         self._backoff: dict[str, float] = {}
@@ -400,11 +406,15 @@ class NodeAgent:
             reason = "NO_SLOT"
         elif not 0 <= batch_id < len(job["manifest"].batches):
             reason = "NO_SLOT"
+        elif role == "RX" and job["role"] != "TARGET":
+            reason = "NO_SLOT"
+        elif role == "RX" and link in self.relay_links and link not in self.relay_confirmed.get(job_id, ()):
+            # Never receive file data over a relay this target has not confirmed
+            # (ADR 0003). Checked before an adapter for the link is created.
+            reason = "NO_SLOT"
         elif link not in self.budgets or self.adapters(link) is None:
             reason = "NO_SLOT"
         elif self._free(role) <= 0:
-            reason = "NO_SLOT"
-        elif role == "RX" and job["role"] != "TARGET":
             reason = "NO_SLOT"
         elif role == "TX" and job["role"] == "TARGET" and not job["allow_forward"]:
             reason = "NO_SLOT"
@@ -583,6 +593,9 @@ class NodeAgent:
                     await asyncio.to_thread(self.store.close_job, job_id)
                 continue
             self.statuses[job_id] = status
+            if job["role"] == "TARGET":
+                confirmations = (status.get("target") or {}).get("relay_confirmations") or []
+                self.relay_confirmed[job_id] = set(confirmations)
             if status.get("state") != "OPEN":
                 await self._stop_job_workers(job_id)
                 await asyncio.to_thread(self.store.close_job, job_id)
@@ -762,6 +775,22 @@ class NodeAgent:
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         return directory
 
+    async def confirm_relay(self, offer_id: str, relay_profile: str) -> dict:
+        """Send this target's own confirmation that a relay may carry its missing batches."""
+        job = next((job for job in await asyncio.to_thread(self.store.list_jobs, limit=200)
+                    if job["offer_id"] == offer_id), None)
+        if job is None or job["consent"] != "ACCEPT" or job["closed"]:
+            raise AgentError("STATE_CONFLICT", "Lượt nhận không còn hiệu lực trên máy này.")
+        proposal = ((self.statuses.get(job["job_id"]) or {}).get("target") or {}).get("relay_proposal")
+        if not proposal or proposal.get("relay_profile") != relay_profile:
+            raise AgentError("STALE_RELAY_PROPOSAL", "Đề nghị chuyển đường truyền đã thay đổi.")
+        result = await self._action("POST", f"/v1/offers/{offer_id}/relay-consent",
+                                    body={"relay_profile": relay_profile}, key=str(uuid4()))
+        self.relay_confirmed.setdefault(job["job_id"], set()).add(relay_profile)
+        self._next_status = 0
+        self.wake()
+        return result
+
     async def withdraw_offer(self, offer_id: str) -> dict:
         job = next((job for job in await asyncio.to_thread(self.store.list_jobs, limit=200)
                     if job["offer_id"] == offer_id), None)
@@ -840,6 +869,29 @@ class NodeAgent:
             view["pair_code"] = opened.get("pair_code")
         return view
 
+    def _target_view(self, job_id: str, total: int, target: dict) -> dict:
+        """Progress of one target as the source sees it, kept apart from the others."""
+        verified = bool(target.get("receipt"))
+        state = target.get("state")
+        if not self.online:
+            connection = "controller_offline"
+        elif target.get("connection") == "OFFLINE":
+            connection = "peer_offline"
+        else:
+            connection = "ok"
+        return {
+            "device_id": target.get("device_id"), "device_name": target.get("display_name"),
+            "state": state, "relay": target.get("relay"),
+            "progress": {
+                "job_id": job_id, "total_bytes": total,
+                "verified_bytes": min(target.get("verified_bytes", 0), total), "activity": [],
+                "connection": connection, "rechecking": False,
+                "receipt": "sent" if verified else "pending", "file_verified": verified, "location": None,
+                "eta": None, "outcome": "complete" if verified else (
+                    "open" if state in ("PENDING", "ACCEPTED") else "partial"),
+            },
+        }
+
     def _job_view(self, job: dict) -> dict:
         job_id = job["job_id"]
         manifest = job["manifest"]
@@ -896,7 +948,15 @@ class NodeAgent:
         }
         if results is not None and outcome == "partial":
             progress["recipient_results"] = results
-        return {
+        extra = {}
+        if job["role"] == "TARGET":
+            proposal = (status.get("target") or {}).get("relay_proposal")
+            extra["relay_proposal"] = proposal if job["consent"] == "ACCEPT" and state == "OPEN" else None
+            extra["offer_id"] = job["offer_id"]
+        else:
+            extra["targets"] = [self._target_view(job_id, manifest.size, target)
+                                for target in status.get("targets") or []]
+        return {**extra,
             "job_id": job_id, "role": job["role"], "file_name": manifest.name,
             "state": state if job_id not in self.unpublished else "UNPUBLISHED",
             "consent": job["consent"], "allow_forward": job["allow_forward"],

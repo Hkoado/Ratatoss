@@ -50,7 +50,8 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
     agent = NodeAgent(
         store, ControllerClient(node_config.controller_url, ca_file=node_config.ca_file),
         adapters=node_config.croc_adapters(settings.data_dir / "croc-work"),
-        budgets=node_config.budgets(), rx_slots=node_config.rx_slots, tx_slots=node_config.tx_slots,
+        budgets=node_config.budgets(), relay_links=node_config.relay_links(),
+        rx_slots=node_config.rx_slots, tx_slots=node_config.tx_slots,
         download_dir=node_config.download_dir, max_source_bytes=node_config.max_source_bytes,
         display_name=node_config.display_name,
     )

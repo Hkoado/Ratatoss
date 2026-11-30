@@ -11,8 +11,15 @@ from .settings import local_absolute_path
 
 Role = Literal["node", "controller"]
 NODE_DATABASE_NAME = "node.sqlite3"
-SCHEMA_VERSIONS = {"node": 2, "controller": 1}
+SCHEMA_VERSIONS = {"node": 2, "controller": 2}
 BUSY_TIMEOUT_MS = 5000
+# Controller schema 2 adds the table below. Keep it identical to spec/db/controller.sql.
+RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
+    offer_id TEXT NOT NULL REFERENCES offers(offer_id),
+    relay_profile TEXT NOT NULL CHECK (length(relay_profile) > 0),
+    confirmed_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (offer_id, relay_profile)
+) STRICT"""
 APPLICATION_IDS = {
     "node": 0x5241544E,        # RATN
     "controller": 0x52415443,  # RATC
@@ -108,6 +115,8 @@ def open_database(path: Path, role: Role) -> sqlite3.Connection:
                 for statement in _schema_statements(role):
                     connection.execute(statement)
                 connection.execute(f"PRAGMA application_id = {application_id}")
+            elif role == "controller" and version == 1:
+                connection.execute(RELAY_CONSENTS_DDL)
             elif role == "node" and version == 1:
                 connection.execute(
                     """ALTER TABLE outbox ADD COLUMN sent_boot_id TEXT
