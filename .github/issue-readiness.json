@@ -48,6 +48,10 @@
     "17": {
       "blocked_by": [12],
       "reports": {"bench/artifacts/r34-preflight/readiness.json": ["key-trust-model", "payload-read-policy"]}
+    },
+    "98": {
+      "blocked_by": [],
+      "files": ["spec/governance/adr/0004-device-identity-discovery.md"]
     }
   },
   "outputs": {
