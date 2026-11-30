@@ -31,6 +31,7 @@ from ratatoss.link import (
 )
 
 RECIPE = Path(__file__).resolve().parents[1] / "packaging" / "croc-direct" / "build.py"
+LOCK_NAME = f".{IDENTITY_NAME}.lock"
 
 # A stand-in for ratatoss-link: same commands, ready line and loopback API.
 # FAKE_MODE in its environment selects a misbehaviour for one test.
@@ -328,20 +329,53 @@ class PinDerpHomeRegionTests(unittest.TestCase):
         stored = load_or_create_identity(self.data)
         self.assertEqual(str(stored.derp_home_region), results.pop())
         self.assertEqual((stored.listen_private, stored.dial_private), (identity.listen_private, identity.dial_private))
-        self.assertEqual(sorted(path.name for path in self.data.iterdir()), [IDENTITY_NAME])
+        # Only the identity and the persistent lock file remain: no temporaries.
+        self.assertEqual(sorted(path.name for path in self.data.iterdir()), sorted([IDENTITY_NAME, LOCK_NAME]))
 
-    def test_pin_lock_waits_for_a_live_holder_and_clears_a_stale_one(self):
+    def _python(self, code: str, *args: str) -> subprocess.Popen:
+        root = Path(__file__).resolve().parents[1]
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")]))}
+        return subprocess.Popen([sys.executable, "-c", code, str(self.data), *args], stdout=subprocess.PIPE,
+                                stdin=subprocess.PIPE, text=True, env=env)
+
+    def _holder(self) -> subprocess.Popen:
+        # Takes the pin lock, reports it, then holds it until killed or stdin closes.
+        holder = self._python("import sys; from pathlib import Path; from ratatoss import identity\n"
+                              "with identity._pin_lock(Path(sys.argv[1])):\n"
+                              "    print('locked', flush=True); sys.stdin.read()")
+        self.addCleanup(lambda: (holder.kill(), holder.wait(), holder.stdout.close(), holder.stdin.close()))
+        self.assertEqual(holder.stdout.readline().strip(), "locked")
+        return holder
+
+    def test_pin_waits_while_another_process_holds_the_lock(self):
         load_or_create_identity(self.data)
-        lock = self.data / f".{IDENTITY_NAME}.lock"
-        lock.write_bytes(b"")
-        with patch.object(identity_module, "PIN_LOCK_TIMEOUT_S", 0.2):
+        holder = self._holder()
+        with patch.object(identity_module, "PIN_LOCK_TIMEOUT_S", 0.3):
             with self.assertRaises(TimeoutError):
                 pin_derp_home_region(self.data, 9)
         self.assertIsNone(load_or_create_identity(self.data).derp_home_region)
-        stale = time.time() - identity_module.STALE_PART_AGE_S - 5
-        os.utime(lock, (stale, stale))
+        holder.stdin.close()
+        holder.wait(timeout=10)
         self.assertEqual(pin_derp_home_region(self.data, 9).derp_home_region, 9)
-        self.assertFalse(lock.exists())
+
+    def test_lock_of_a_killed_holder_is_released_to_two_contenders(self):
+        identity = load_or_create_identity(self.data)
+        holder = self._holder()
+        script = ("import sys; from pathlib import Path; from ratatoss.identity import pin_derp_home_region; "
+                  "print(pin_derp_home_region(Path(sys.argv[1]), int(sys.argv[2])).derp_home_region)")
+        contenders = [self._python(script, str(region)) for region in (21, 22)]
+        time.sleep(0.3)  # both contenders are now waiting on the held lock
+        holder.kill()
+        holder.wait(timeout=10)
+        results = set()
+        for contender in contenders:
+            results.add(contender.communicate(timeout=30)[0].strip())
+            self.assertEqual(contender.returncode, 0)
+        self.assertEqual(len(results), 1)
+        stored = load_or_create_identity(self.data)
+        self.assertIn(stored.derp_home_region, (21, 22))
+        self.assertEqual(str(stored.derp_home_region), results.pop())
+        self.assertEqual((stored.listen_private, stored.dial_private), (identity.listen_private, identity.dial_private))
 
     def test_missing_identity_is_not_created_by_pinning(self):
         with self.assertRaises(FileNotFoundError):
@@ -357,9 +391,13 @@ class WindowsPinTests(unittest.TestCase):
             with patch.object(link_module, "_REQUIRE_PIN", True):
                 with self.assertRaisesRegex(LinkError, "LINK_DIGEST_MISMATCH"):
                     verify_link_executable(executable)
+                # A caller cannot swap in another pin on Windows, even the file's own digest.
+                own = hashlib.sha256(executable.read_bytes()).hexdigest()
+                with self.assertRaisesRegex(LinkError, "LINK_PIN_OVERRIDE_REFUSED"):
+                    verify_link_executable(executable, expected_sha256=own)
                 with patch.object(link_module, "LINK_WINDOWS_X64_SHA256", ""):
                     with self.assertRaisesRegex(LinkError, "LINK_NOT_PINNED"):
-                        verify_link_executable(executable)
+                        verify_link_executable(executable, expected_sha256=own)
 
     @unittest.skipUnless(RECIPE.is_file(), "packaging scripts are kept outside the installed wheel")
     def test_pin_matches_the_build_recipe(self):

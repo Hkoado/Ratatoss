@@ -48,13 +48,17 @@ def sha256_file(path: Path) -> str:
 def verify_link_executable(executable: Path, *, expected_sha256: str | None = None) -> str:
     """Check the binary's pin and version; return its SHA-256.
 
-    Windows Nodes always require the pinned digest. Other platforms are lab and
-    development builds: pass ``expected_sha256`` to pin them too.
+    Windows Nodes run only the release build pinned in LINK_WINDOWS_X64_SHA256,
+    whatever the caller passes. On other platforms (lab and development builds)
+    ``expected_sha256`` pins a self-built binary; without it only the version
+    is checked.
     """
     executable = Path(executable)
-    if expected_sha256 is None and _REQUIRE_PIN:
+    if _REQUIRE_PIN:
         if not LINK_WINDOWS_X64_SHA256:
             raise LinkError("LINK_NOT_PINNED")
+        if expected_sha256 is not None and expected_sha256 != LINK_WINDOWS_X64_SHA256:
+            raise LinkError("LINK_PIN_OVERRIDE_REFUSED")
         expected_sha256 = LINK_WINDOWS_X64_SHA256
     try:
         digest = sha256_file(executable)

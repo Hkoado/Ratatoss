@@ -219,8 +219,8 @@ def pin_derp_home_region(data_dir: Path, region_id: int) -> DeviceIdentity:
 
     The region is the rendezvous paired devices use to find this listener
     (ADR 0004 §1), so a region already in the file wins and is returned as is.
-    A lock file serializes pinning across processes; the new file replaces the
-    old one atomically and is read back before use.
+    An OS file lock serializes pinning across processes; the new file replaces
+    the old one atomically and is read back before use.
     """
     if type(region_id) is not int or region_id <= 0:
         raise ValueError("DERP home region must be a positive integer")
@@ -251,28 +251,52 @@ def pin_derp_home_region(data_dir: Path, region_id: int) -> DeviceIdentity:
 
 @contextmanager
 def _pin_lock(data_dir: Path):
-    """Exclusive lock file next to the identity. A holder keeps it for milliseconds,
-    so a lock older than STALE_PART_AGE_S was left by a crash and is removed."""
-    lock = data_dir / f".{IDENTITY_NAME}.lock"
-    deadline = time.monotonic() + PIN_LOCK_TIMEOUT_S
-    while True:
-        try:
-            os.close(os.open(lock, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-            break
-        except FileExistsError:
-            try:
-                if time.time() - lock.stat().st_mtime > STALE_PART_AGE_S:
-                    lock.unlink(missing_ok=True)
-                    continue
-            except FileNotFoundError:
-                continue
+    """Hold an OS lock on a lock file next to the identity.
+
+    The lock belongs to the open handle, so the system drops it when the holder
+    exits or crashes; the lock file itself is never removed.
+    """
+    descriptor = os.open(data_dir / f".{IDENTITY_NAME}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + PIN_LOCK_TIMEOUT_S
+        while not _try_lock(descriptor):
             if time.monotonic() > deadline:
                 raise TimeoutError(f"Device identity at {data_dir / IDENTITY_NAME} is locked by another process")
             time.sleep(0.02)
-    try:
-        yield
+        try:
+            yield
+        finally:
+            _unlock(descriptor)
     finally:
-        lock.unlink(missing_ok=True)
+        os.close(descriptor)
+
+
+if sys.platform == "win32":
+    import msvcrt
+
+    def _try_lock(descriptor: int) -> bool:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+
+    def _unlock(descriptor: int) -> None:
+        os.lseek(descriptor, 0, os.SEEK_SET)
+        msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+else:
+    import fcntl
+
+    def _try_lock(descriptor: int) -> bool:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return False
+        return True
+
+    def _unlock(descriptor: int) -> None:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
 
 
 def _replace(source: Path, target: Path) -> None:
