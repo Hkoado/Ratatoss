@@ -5,29 +5,62 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Ratatoss</title>
   <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/transfer-ui.css">
+  <script src="/transfer-ui.js" defer></script>
+  <script src="/app.js" defer></script>
 </head>
 <body>
   <header>
     <h1>Ratatoss</h1>
     <nav aria-label="Điều hướng">
-      <a href="#gui">Gửi</a>
-      <a href="#hoat-dong">Hoạt động</a>
       <a href="#thiet-bi">Thiết bị</a>
+      <a href="#gui">Gửi</a>
+      <a href="#nhan">Nhận</a>
+      <a href="#tien-do">Tiến độ</a>
     </nav>
   </header>
   <main>
-    <section id="gui">
-      <h2>Gửi</h2>
-      <p>Bản khởi đầu hỗ trợ tạo manifest từ dòng lệnh.</p>
-      <code>python -m ratatoss manifest "tep.bin"</code>
+    <p id="trang-thai" class="status" role="status" aria-live="polite">Đang kết nối Node.</p>
+    <section id="thiet-bi" aria-labelledby="thiet-bi-tieu-de">
+      <h2 id="thiet-bi-tieu-de">Thiết bị</h2>
+      <div id="thiet-bi-thong-tin"></div>
+      <form id="ghi-danh" hidden>
+        <p>Nhập mã ghi danh quản trị viên gửi cho máy này.</p>
+        <label>Tên thiết bị <input name="display_name" required maxlength="64" autocomplete="off"></label>
+        <label>Mã ghi danh <input name="enrollment_code" required autocomplete="off" spellcheck="false"></label>
+        <button type="submit">Ghi danh</button>
+      </form>
+      <div id="ghep" hidden>
+        <h3>Ghép thiết bị</h3>
+        <p>Mở phiên ghép rồi gửi mã cho máy kia. Hai máy so cùng mã đối chiếu trước khi xác nhận.</p>
+        <button type="button" id="mo-ghep">Mở phiên ghép</button>
+        <form id="nhan-ma-ghep">
+          <label>Mã ghép từ máy kia <input name="pair_code" required autocomplete="off" spellcheck="false"></label>
+          <button type="submit">Nhập mã</button>
+        </form>
+        <ul id="danh-sach-ghep" class="list"></ul>
+      </div>
     </section>
-    <section id="hoat-dong">
-      <h2>Hoạt động</h2>
-      <p>Tính năng truyền tệp chưa được bật.</p>
+    <section id="gui" aria-labelledby="gui-tieu-de">
+      <h2 id="gui-tieu-de">Gửi</h2>
+      <form id="tao-luot-gui">
+        <label>Đường dẫn tệp trên máy này <input name="path" required autocomplete="off" spellcheck="false"
+          placeholder="C:\Users\ban\tep.bin"></label>
+        <fieldset id="dich-gui">
+          <legend>Gửi tới thiết bị đã ghép</legend>
+          <p class="hint">Chưa có thiết bị đã ghép.</p>
+        </fieldset>
+        <p class="hint">Thiết bị được phép chuyển tiếp có thể đọc dữ liệu của lượt gửi.</p>
+        <button type="submit">Gửi</button>
+      </form>
     </section>
-    <section id="thiet-bi">
-      <h2>Thiết bị</h2>
-      <p>Ứng dụng đang chạy trên máy này.</p>
+    <section id="nhan" aria-labelledby="nhan-tieu-de">
+      <h2 id="nhan-tieu-de">Nhận</h2>
+      <div id="danh-sach-nhan" class="rt-transfer"><p class="hint">Chưa có lượt gửi đến.</p></div>
+    </section>
+    <section id="tien-do" aria-labelledby="tien-do-tieu-de">
+      <h2 id="tien-do-tieu-de">Tiến độ</h2>
+      <div id="danh-sach-tien-do" class="rt-transfer"><p class="hint">Chưa có lượt truyền.</p></div>
     </section>
   </main>
 </body>

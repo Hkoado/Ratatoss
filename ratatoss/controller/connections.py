@@ -33,7 +33,9 @@ def heartbeat(registry: Registry, device_id: str, boot_id: str, free_rx: int,
     registry.pending_slot_reports[device_id] = SlotReport(
         frozenset(reported), max(0, -free_rx), max(0, -free_tx),
     )
-    return {"server_time": utc(registry.now_ms), "connection": "ONLINE"}
+    # A new connection epoch blocks assignments and ACKs until the Node reconciles.
+    return {"server_time": utc(registry.now_ms), "connection": "ONLINE",
+            "reconcile_required": bool(new_epoch)}
 
 
 def reconcile(registry: Registry, device_id: str, job_id: str, boot_id: str,

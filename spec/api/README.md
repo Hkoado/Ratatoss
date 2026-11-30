@@ -21,14 +21,14 @@ Trong `openapi.json`, mỗi request hoặc mã response có mẫu ở `content.a
 | `GET /v1/pairs` | 200 | `pairs-claimed-response.json`, `pairs-active-response.json` |
 | `POST /v1/pairs/{pair_id}/decision` | 200 | `pair-decision-request.json`, `pair-*-decision-response.json`, `pair-*-active-response.json`, `pair-active-response.json` |
 | `DELETE /v1/pairs/{pair_id}` | 200 | `pair-revoke-response.json` |
-| `POST /v1/jobs` | 201 | `job-create-*` |
+| `POST /v1/jobs` | 201 | `job-create-*`. Body có thể kèm `job_id` UUIDv4 do nguồn đề xuất; ID đã dùng trả `409` |
 | `GET /v1/offers` | 200 | `offers-list-response.json` |
 | `GET /v1/offers/{offer_id}` | 200 | `offer-detail-response.json` |
 | `POST /v1/offers/{offer_id}/decision` | 200 | `offer-accept-*`, `offer-peer-accept-*`, `offer-decline-*` |
 | `POST /v1/offers/{offer_id}/withdraw` | 200 | `offer-withdraw-response.json` |
 | `POST /v1/jobs/{job_id}/cancel` | 200 | `job-cancel-response.json` |
 | `GET /v1/jobs/{job_id}/status` | 200 | `job-source-status-response.json`, `job-target-status-response.json` |
-| `POST /v1/devices/me/heartbeat` | 200 | `heartbeat-*` |
+| `POST /v1/devices/me/heartbeat` | 200 | `heartbeat-*`. `reconcile_required` báo epoch kết nối mới |
 | `POST /v1/jobs/{job_id}/reconcile` | 200 | `reconcile-*` |
 | `GET /v1/devices/me/assignments` | 200 | `assignment-*-offered-response.json`, `assignment-*-running-response.json`, `assignment-clear-response.json` |
 | `POST /v1/assignments/{id}/ready` | 200 | `assignment-ready-response.json`, `assignment-ready-replay-response.json`, `assignment-peer-ready-response.json` |
@@ -94,17 +94,29 @@ Trước khi hiển thị nút xác nhận hoặc gửi quyết định nhận o
 
 DB chỉ giữ SHA-256 của mã ghi danh, token và mã ghép. Mã đối chiếu sáu chữ số chỉ trả qua API đã xác thực cho hai thành viên. Bản ghi idempotency giữ kết quả đã lọc, không chứa mã ghép hay mã đối chiếu. Phát lại tạo cặp trả lại mã khi phiên còn `OPEN`, trả `409` khi đã claim và `410` khi đã hết hạn. Phát lại quyết định trả kết quả đã commit theo quyền hiện tại. Kết quả `CLAIMED` chỉ trả lại mã đối chiếu nếu phiên vẫn `CLAIMED` và còn hạn. Phiên đã hết hạn trả `410`, còn phiên đã chuyển sang trạng thái khác trả `409`. Đọc `GET /v1/pairs` để lấy trạng thái hiện tại. Thao tác ghi đọc đồng hồ sau khi có khóa `BEGIN IMMEDIATE`, nên request phải chờ khóa qua `expires_at` vẫn bị từ chối. Tạo cặp, claim và quyết định cũng kiểm lại token ngay sau khi có khóa, trước tra cứu idempotency. Token bị thu hồi trong lúc request chờ khóa nhận `401`, không ghi thay đổi và không phát lại phản hồi đã lưu. Hạn TTL giữ độ chính xác mili giây trên wire. Yêu cầu tại đúng `expires_at` bị từ chối. Ghi danh với tên chứa NUL trả `400` và giữ mã cho lần thử lại. Router giới hạn tốc độ ghi danh theo nguồn, và giới hạn claim theo cả nguồn lẫn thiết bị, với ngưỡng mặc định 10 và 20 request mỗi phút.
 
-## API loopback của starter hiện tại
+## API loopback của Node
 
-[app.py](../../ratatoss/app.py) phục vụ các route chỉ đọc sau tại `http://127.0.0.1:8765` mặc định.
+[app.py](../../ratatoss/app.py) phục vụ UI và API local tại `http://127.0.0.1:8765` mặc định. Khi chưa có cấu hình Node, ứng dụng chạy chế độ starter: `/api/health` trả `{"status":"ok","mode":"starter","transport_enabled":false}` và các route hành động trả `503 NODE_NOT_CONFIGURED`. Khi có [cấu hình Node](../operations/tech-stack.md#cấu-hình-node-agent), [Agent](../../ratatoss/agent.py) chạy trong vòng đời tiến trình Node, độc lập với tab trình duyệt, và `mode` là `node`.
 
-| Phương thức và đường dẫn | Response thành công |
+| Phương thức và đường dẫn | Mục đích |
 | --- | --- |
-| `GET /` | Trang HTML của starter |
-| `GET /style.css` | Stylesheet CSS |
-| `GET /api/health` | `{"status":"ok","mode":"starter","transport_enabled":false}` |
+| `GET /`, `/style.css`, `/app.js`, `/transfer-ui.css`, `/transfer-ui.js` | Trang và tài nguyên cùng origin. CSP gồm `script-src 'self'` và `connect-src 'self'`, không có script inline. |
+| `GET /api/health` | Trạng thái tiến trình và chế độ chạy. |
+| `GET /api/session` | Cấp cookie phiên `HttpOnly; SameSite=Strict` và `csrf_token` gắn với phiên đó. |
+| `GET /api/state` | Ảnh chụp cho UI: thiết bị, slot RX/TX, cặp, `OfferView` và `ProgressView` theo [hướng dẫn tích hợp UI](../ui-integration.md#view-model-cho-9). Không chứa token thiết bị hay mã Croc. Mã ghép chỉ hiện cho máy mở phiên khi phiên còn `OPEN`. |
+| `POST /api/enroll` | `{"enrollment_code","display_name"}`. Node ghi token vào `controller-credentials.json` quyền `0600` trong thư mục dữ liệu. |
+| `POST /api/pairs`, `POST /api/pairs/claim`, `POST /api/pairs/{pair_id}/decision` | Mở phiên ghép, nhập `{"pair_code"}` của máy kia, gửi `{"decision":"CONFIRM"\|"REJECT"}` sau khi so mã đối chiếu. |
+| `POST /api/jobs`, `POST /api/jobs/{job_id}/cancel` | Nguồn gửi `{"path":"<tuyệt đối>","target_device_ids":[...]}`. Node chụp bản nguồn bền vững dưới một `job_id` mới rồi gọi `POST /v1/jobs` với chính ID đó làm `job_id` và `Idempotency-Key`. Khi mất kết nối, Node giữ yêu cầu và gửi lại cùng khóa. |
+| `POST /api/offers/{offer_id}/decision`, `POST /api/offers/{offer_id}/withdraw` | `{"decision":"ACCEPT"\|"DECLINE","allow_forward":bool}`. Với `ACCEPT`, Node tải chi tiết offer, kiểm manifest bằng `verify_offer_manifest`, lưu consent, `allow_forward` và vị trí lưu trước khi gọi controller. Khi rút, Node chặn RX/TX cục bộ trước rồi mới gọi controller. |
 
-Starter chỉ nhận client loopback và giá trị Host khớp chính xác địa chỉ loopback đã cấu hình. Nếu request có header Origin thì giá trị phải khớp chính xác origin loopback. Request không qua kiểm tra nhận HTTP 403 với plain text `Forbidden`. Các route OpenAPI sinh tự động, Swagger UI và ReDoc của FastAPI đã tắt.
+Mọi request phải từ client loopback với `Host` khớp chính xác địa chỉ đã bind. Request có `Origin` phải khớp origin loopback. Mỗi thao tác không phải `GET` cần thêm `Origin`, cookie phiên hợp lệ và header `X-Ratatoss-CSRF` khớp phiên. Thiếu một điều kiện thì Node trả `403 Forbidden` dạng plain text trước khi chạm vào Agent. Body hành động là JSON đúng tập trường, tối đa 64 KiB. Lỗi trả `{"error":{"code","message"}}`.
+
+### Luồng Agent
+
+1. Heartbeat 5 giây với boot ID của kho, slot trống và ID lần giao đang giữ. `reconcile_required=true` trong response mở epoch mới: Node gửi lại snapshot chưa gửi của boot này, hoặc quét đĩa để tạo snapshot mới cho từng job còn hiệu lực.
+2. Outbox gửi theo thứ tự của kho (phát lại yêu cầu đang dở, reconcile, ACK, receipt) với `request_key` làm `Idempotency-Key`. Lỗi mạng, `429` và `5xx` giữ sự kiện để thử lại. ACK cũ bị từ chối được bỏ và inventory được công bố lại.
+3. Poll assignment khi còn slot hoặc đang chạy. Node chỉ nhận RX/TX cho job đã đối chiếu trong epoch hiện tại, có consent cục bộ, cùng SHA-256 manifest, link có ngân sách và adapter. Trường hợp khác trả `fail` với `NO_SLOT` mà không mở Croc. RX giữ staging qua `begin_receive`, gọi `ready`, rồi kiểm lại lease còn lại theo đồng hồ monotonic từ lúc gửi request trước khi mở adapter. Hết ngân sách thì báo `TRANSPORT_TIMEOUT`. TX giữ slot khi assignment còn `OFFERED` và chỉ chạy khi nhận mã.
+4. Assignment biến khỏi snapshot đầy đủ thì Node hủy lần truyền và bỏ staging. Sau `commit_receive`, Node gửi ACK. Khi đủ batch, Node ghép và công bố tệp ở vị trí đã chọn rồi gửi receipt.
 
 ## Kiểm thử HTTP của control plane
 

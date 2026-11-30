@@ -1,6 +1,7 @@
 """Run the Node or controller, or work with manifests on the command line."""
 
 import argparse
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -15,13 +16,44 @@ from .manifest import (
 )
 from .settings import LOOPBACK, NodeSettings, controller_database, node_data_dir
 
+NODE_CONFIG_NAME = "node.toml"
 
-def prepare_node(settings: NodeSettings, port: int):
+
+def node_config_path(settings: NodeSettings, override: Path | None = None) -> Path | None:
+    """Pick --config, then RATATOSS_NODE_CONFIG, then node.toml in the data directory."""
+    if override is not None:
+        return override
+    configured = os.environ.get("RATATOSS_NODE_CONFIG")
+    if configured:
+        return Path(configured)
+    default = settings.data_dir / NODE_CONFIG_NAME
+    return default if default.is_file() else None
+
+
+def prepare_node(settings: NodeSettings, port: int, config: Path | None = None):
     from .app import create_app
     from .database import NODE_DATABASE_NAME, initialize_database
 
     initialize_database(settings.data_dir / NODE_DATABASE_NAME, "node")
-    return create_app(port)
+    config = node_config_path(settings, config)
+    if config is None:
+        return create_app(port)
+
+    from .agent import NodeAgent
+    from .controller_client import ControllerClient
+    from .node_config import NodeConfig
+    from .store import NodeStore
+
+    node_config = NodeConfig.load(config)
+    store = NodeStore(settings.data_dir)
+    agent = NodeAgent(
+        store, ControllerClient(node_config.controller_url, ca_file=node_config.ca_file),
+        adapters=node_config.croc_adapters(settings.data_dir / "croc-work"),
+        budgets=node_config.budgets(), rx_slots=node_config.rx_slots, tx_slots=node_config.tx_slots,
+        download_dir=node_config.download_dir, max_source_bytes=node_config.max_source_bytes,
+        display_name=node_config.display_name,
+    )
+    return create_app(port, agent)
 
 
 def main() -> int:
@@ -30,6 +62,7 @@ def main() -> int:
     serve = commands.add_parser("serve", help="Run the loopback UI")
     serve.add_argument("--port", type=int)
     serve.add_argument("--data-dir", type=Path)
+    serve.add_argument("--config", type=Path, help="Node controller and transport settings in TOML")
     init = commands.add_parser("init", help="Initialize a local SQLite database")
     roles = init.add_subparsers(dest="role", required=True)
     node = roles.add_parser("node", help="Initialize the Node database")
@@ -77,9 +110,10 @@ def main() -> int:
 
         if args.command in (None, "serve"):
             settings = NodeSettings.load(getattr(args, "port", None), getattr(args, "data_dir", None))
+            config = getattr(args, "config", None)
             import uvicorn
 
-            uvicorn.run(prepare_node(settings, settings.port), host=LOOPBACK, port=settings.port,
+            uvicorn.run(prepare_node(settings, settings.port, config), host=LOOPBACK, port=settings.port,
                         proxy_headers=False)
             return 0
 

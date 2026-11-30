@@ -63,5 +63,9 @@ trong snapshot mới nếu muốn khôi phục lựa chọn đó.
   và lý do dưới dạng văn bản. Hai renderer chỉ hiển thị snapshot và phát sự kiện.
 - Wheel lấy hai asset dùng thật từ glob `static/*`. Hai tệp dưới
   `static/preview/` nằm ngoài glob này. PyInstaller của macOS chép cả
-  thư mục `ratatoss/static/`, gồm preview **DEMO**. Các route hiện tại của
-  starter phục vụ `/` và `/style.css`.
+  thư mục `ratatoss/static/`, gồm preview **DEMO**. Node phục vụ `/`,
+  `/style.css`, `/app.js`, `/transfer-ui.css` và `/transfer-ui.js` cùng origin.
+  [`app.js`](../ratatoss/static/app.js) đọc `GET /api/state` mỗi giây, giữ một
+  vùng DOM riêng cho từng `offer_id` và `job_id`, rồi chuyển hai sự kiện của
+  renderer thành `POST /api/offers/{offer_id}/decision` và
+  `POST /api/offers/{offer_id}/withdraw` theo [API loopback](api/README.md#api-loopback-của-node).

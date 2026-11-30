@@ -179,8 +179,8 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
     @router.post("/jobs")
     async def create_job(request: Request):
         def apply(registry, device_id, body, _replay):
-            manifest, targets = validate_job(body, max_targets=runtime.config.max_targets)
-            return registry.create_job(device_id, manifest, targets, active_pair_id)
+            manifest, targets, job_id = validate_job(body, max_targets=runtime.config.max_targets)
+            return registry.create_job(device_id, manifest, targets, active_pair_id, job_id)
         return await run(request, apply, json_body=True, durable=True, status=201)
 
     @router.get("/offers")

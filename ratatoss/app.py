@@ -1,20 +1,77 @@
-"""Read-only HTTP surface for the loopback node starter."""
+"""Loopback HTTP surface for the Node: static UI, read-only state and guarded actions."""
 
+import hashlib
+import hmac
+import json
+import secrets
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 
 from .settings import DEFAULT_NODE_PORT, LOOPBACK
 
 STATIC = Path(__file__).with_name("static")
+SESSION_COOKIE = "ratatoss_session"
+CSRF_HEADER = "x-ratatoss-csrf"
+MAX_SESSIONS = 32
+MAX_BODY_BYTES = 64 * 1024
+ASSETS = {
+    "/style.css": ("style.css", "text/css; charset=utf-8"),
+    "/transfer-ui.css": ("transfer-ui.css", "text/css; charset=utf-8"),
+    "/transfer-ui.js": ("transfer-ui.js", "text/javascript; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+}
+CSP = ("default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; "
+       "img-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")
 
 
-def create_app(port: int = DEFAULT_NODE_PORT) -> FastAPI:
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+def _error(status: int, code: str, message: str = "") -> JSONResponse:
+    return JSONResponse({"error": {"code": code, "message": message}}, status_code=status)
+
+
+class LocalSessions:
+    """Bind a CSRF token to an HttpOnly cookie that only this Node process issued."""
+
+    def __init__(self):
+        self._key = secrets.token_bytes(32)
+        self._sessions: OrderedDict[str, None] = OrderedDict()
+
+    def issue(self) -> tuple[str, str]:
+        session = secrets.token_urlsafe(32)
+        self._sessions[session] = None
+        while len(self._sessions) > MAX_SESSIONS:
+            self._sessions.popitem(last=False)
+        return session, self.token(session)
+
+    def token(self, session: str) -> str:
+        return hmac.new(self._key, session.encode("ascii"), hashlib.sha256).hexdigest()
+
+    def valid(self, session: str | None, token: str | None) -> bool:
+        if not session or not token or session not in self._sessions:
+            return False
+        return hmac.compare_digest(self.token(session), token)
+
+
+def create_app(port: int = DEFAULT_NODE_PORT, agent=None) -> FastAPI:
     authority = f"{LOOPBACK}:{port}"
     authorities = {authority, LOOPBACK} if port == 80 else {authority}
     loopback_origins = {f"http://{host}" for host in authorities}
+    sessions = LocalSessions()
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        if agent is not None:
+            await agent.start()
+        try:
+            yield
+        finally:
+            if agent is not None:
+                await agent.stop()
+
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
     @app.middleware("http")
     async def protect_loopback(request: Request, call_next):
@@ -25,25 +82,124 @@ def create_app(port: int = DEFAULT_NODE_PORT) -> FastAPI:
             return PlainTextResponse("Forbidden", status_code=403)
         if origins and (len(origins) != 1 or origins[0] not in loopback_origins):
             return PlainTextResponse("Forbidden", status_code=403)
+        if request.method not in ("GET", "HEAD"):
+            # State changes need the exact loopback origin and the session's CSRF token.
+            tokens = request.headers.getlist(CSRF_HEADER)
+            if (len(origins) != 1 or len(tokens) != 1
+                    or not sessions.valid(request.cookies.get(SESSION_COOKIE), tokens[0])):
+                return PlainTextResponse("Forbidden", status_code=403)
         response = await call_next(request)
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; style-src 'self'; frame-ancestors 'none'; "
-            "base-uri 'none'; form-action 'none'"
-        )
+        response.headers["Content-Security-Policy"] = CSP
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Cache-Control"] = "no-store"
+        response.headers["Referrer-Policy"] = "no-referrer"
         return response
 
     @app.get("/")
     async def home():
         return FileResponse(STATIC / "index.html", media_type="text/html; charset=utf-8")
 
-    @app.get("/style.css")
-    async def stylesheet():
-        return FileResponse(STATIC / "style.css", media_type="text/css; charset=utf-8")
+    for route, (name, media_type) in ASSETS.items():
+        def asset(name=name, media_type=media_type):
+            return FileResponse(STATIC / name, media_type=media_type)
+
+        app.add_api_route(route, asset, methods=["GET"])
 
     @app.get("/api/health")
     async def health():
-        return {"status": "ok", "mode": "starter", "transport_enabled": False}
+        if agent is None:
+            return {"status": "ok", "mode": "starter", "transport_enabled": False}
+        return {"status": "ok", "mode": "node", "transport_enabled": bool(agent.budgets)}
 
+    @app.get("/api/session")
+    async def session():
+        session_id, token = sessions.issue()
+        response = JSONResponse({"csrf_token": token})
+        response.set_cookie(SESSION_COOKIE, session_id, httponly=True, samesite="strict", path="/")
+        return response
+
+    @app.get("/api/state")
+    async def state():
+        if agent is None:
+            return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
+        return await agent.snapshot()
+
+    async def body_of(request: Request, fields: dict[str, type]) -> dict:
+        content_types = request.headers.getlist("content-type")
+        if len(content_types) != 1 or content_types[0].split(";")[0].strip().lower() != "application/json":
+            raise _BadRequest()
+        raw = await request.body()
+        if len(raw) > MAX_BODY_BYTES:
+            raise _BadRequest()
+        try:
+            body = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise _BadRequest() from None
+        if not isinstance(body, dict) or body.keys() != fields.keys() or not all(
+            type(body[name]) is kind for name, kind in fields.items()
+        ):
+            raise _BadRequest()
+        return body
+
+    def action(route: str, fields: dict[str, type] | None, handler):
+        async def endpoint(request: Request):
+            if agent is None:
+                return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
+            try:
+                body = await body_of(request, fields) if fields is not None else {}
+                result = await handler(request.path_params, body)
+            except _BadRequest:
+                return _error(400, "INVALID_REQUEST")
+            except AgentError as exc:
+                return _error(exc.status, exc.code, exc.message)
+            return JSONResponse(result)
+
+        app.add_api_route(route, endpoint, methods=["POST"])
+
+    from .agent import AgentError, is_uuid4
+
+    def uuid_param(params, name):
+        if not is_uuid4(params[name]):
+            raise _BadRequest()
+        return params[name]
+
+    async def enroll(_params, body):
+        name = body["display_name"].strip()
+        if not 1 <= len(name) <= 64:
+            raise _BadRequest()
+        return await agent.enroll(body["enrollment_code"].strip().lower(), name)
+
+    async def create_job(_params, body):
+        targets = body["target_device_ids"]
+        path = Path(body["path"])
+        if not targets or not all(is_uuid4(target) for target in targets) or not path.is_absolute():
+            raise _BadRequest()
+        return await agent.create_job(path, targets)
+
+    async def decide_pair(params, body):
+        if body["decision"] not in ("CONFIRM", "REJECT"):
+            raise _BadRequest()
+        return await agent.decide_pair(uuid_param(params, "pair_id"), body["decision"])
+
+    async def decide_offer(params, body):
+        if body["decision"] not in ("ACCEPT", "DECLINE"):
+            raise _BadRequest()
+        return await agent.decide_offer(uuid_param(params, "offer_id"), body["decision"],
+                                        body["allow_forward"])
+
+    action("/api/enroll", {"enrollment_code": str, "display_name": str}, enroll)
+    action("/api/pairs", None, lambda _p, _b: agent.open_pair())
+    action("/api/pairs/claim", {"pair_code": str},
+           lambda _p, body: agent.claim_pair(body["pair_code"].strip().lower()))
+    action("/api/pairs/{pair_id}/decision", {"decision": str}, decide_pair)
+    action("/api/jobs", {"path": str, "target_device_ids": list}, create_job)
+    action("/api/jobs/{job_id}/cancel", None,
+           lambda params, _b: agent.cancel_job(uuid_param(params, "job_id")))
+    action("/api/offers/{offer_id}/decision", {"decision": str, "allow_forward": bool}, decide_offer)
+    action("/api/offers/{offer_id}/withdraw", None,
+           lambda params, _b: agent.withdraw_offer(uuid_param(params, "offer_id")))
     return app
+
+
+class _BadRequest(Exception):
+    pass

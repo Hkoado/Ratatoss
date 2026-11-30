@@ -773,6 +773,112 @@ class NodeStore:
                 (self.boot_id, _now(), head["event_id"]),
             )
 
+    def complete_event(self, job_id: str, request_key: str) -> bool:
+        """Remove an event after the controller accepted it or rejected it for good."""
+        job_id, request_key = map(_uuid, (job_id, request_key))
+        with self._db(write=True) as db:
+            removed = db.execute("DELETE FROM outbox WHERE job_id = ? AND request_key = ?",
+                                 (job_id, request_key))
+            return removed.rowcount == 1
+
+    def announce(self, job_id: str) -> tuple[int, ...]:
+        """Queue a reconcile snapshot of the committed inventory without a rescan."""
+        job_id = _uuid(job_id)
+        with self._job_lock(job_id), self._db(write=True) as db:
+            job = self._job(db, job_id)
+            if job["role"] == "TARGET":
+                self._target(job)
+            self._snapshot(db, job_id)
+            return self._inventory(db, job_id)
+
+    def local_job(self, job_id: str) -> dict | None:
+        """Return the stored job fields and its delivery plan, or None."""
+        job_id = _uuid(job_id)
+        with self._db() as db:
+            job = db.execute("SELECT * FROM local_jobs WHERE job_id = ?", (job_id,)).fetchone()
+            if job is None:
+                return None
+            return self._job_view(db, job)
+
+    def list_jobs(self, *, limit: int = 50) -> tuple[dict, ...]:
+        """List local jobs, open ones first and then the most recent."""
+        with self._db() as db:
+            rows = db.execute(
+                "SELECT * FROM local_jobs ORDER BY closed_at_ms IS NOT NULL, created_at_ms DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            return tuple(self._job_view(db, job) for job in rows)
+
+    def _job_view(self, db, job):
+        manifest = self._stored_manifest(job)
+        delivery = self._delivery(db, job["job_id"])
+        inventory = self._inventory(db, job["job_id"])
+        return {
+            "job_id": job["job_id"], "role": job["role"], "offer_id": job["offer_id"],
+            "source_device_id": job["source_device_id"], "consent": job["consent"],
+            "consent_request_key": job["consent_request_key"],
+            "allow_forward": bool(job["allow_forward"]), "manifest": manifest,
+            "closed": job["closed_at_ms"] is not None, "inventory": inventory,
+            "verified_bytes": sum(manifest.batches[index].size for index in inventory
+                                  if index < len(manifest.batches)),
+            "delivery_state": delivery["state"] if delivery is not None else None,
+            "delivery_path": delivery["intended_path"] if delivery is not None else None,
+        }
+
+    def withdraw_target(self, job_id: str) -> None:
+        """Record a local withdrawal before the controller call to block RX and TX."""
+        self._stop_job(job_id, withdraw=True)
+
+    def close_job(self, job_id: str) -> None:
+        """Stop local work for a job the controller has closed. Files stay in place."""
+        self._stop_job(job_id, withdraw=False)
+
+    def _stop_job(self, job_id, *, withdraw):
+        job_id = _uuid(job_id)
+        with self._job_lock(job_id, delivery=True), self._job_lock(job_id):
+            with self._db(write=True) as db:
+                job = db.execute("SELECT * FROM local_jobs WHERE job_id = ?", (job_id,)).fetchone()
+                if job is None or job["closed_at_ms"] is not None:
+                    return
+                if withdraw:
+                    if job["role"] != "TARGET" or job["consent"] != "ACCEPT":
+                        raise StoreError("TARGET_NOT_ACCEPTED")
+                    db.execute("UPDATE local_jobs SET consent = 'WITHDRAW', allow_forward = 0 WHERE job_id = ?",
+                               (job_id,))
+                else:
+                    db.execute("UPDATE local_jobs SET closed_at_ms = max(created_at_ms, ?) WHERE job_id = ?",
+                               (_now(), job_id))
+                db.execute(
+                    """UPDATE local_attempts SET state = 'CANCELED', closed_at_ms = max(created_at_ms, ?)
+                       WHERE job_id = ? AND closed_at_ms IS NULL""",
+                    (_now(), job_id),
+                )
+                db.execute("DELETE FROM outbox WHERE job_id = ?", (job_id,))
+            for (active_job, _), events in self._active_tx.items():
+                if active_job == job_id:
+                    for event in events.values():
+                        event.set()
+
+    def abort_receive(self, assignment_id: str, *, state: str = "FAILED") -> None:
+        """Close an RX attempt that will not commit and discard its staging."""
+        assignment_id = _uuid(assignment_id)
+        if state not in ("FAILED", "CANCELED"):
+            raise ValueError("Expected FAILED or CANCELED")
+        with self._db() as db:
+            attempt = db.execute("SELECT * FROM local_attempts WHERE assignment_id = ?",
+                                 (assignment_id,)).fetchone()
+        if attempt is None or attempt["role"] != "RX" or attempt["boot_id"] != self.boot_id:
+            return
+        with self._job_lock(attempt["job_id"]):
+            with self._db(write=True) as db:
+                closed = db.execute(
+                    """UPDATE local_attempts SET state = ?, closed_at_ms = max(created_at_ms, ?)
+                       WHERE assignment_id = ? AND closed_at_ms IS NULL""",
+                    (state, _now(), assignment_id),
+                ).rowcount
+            if closed:
+                discard_staging(self._receive_path(attempt["job_id"], assignment_id))
+
     def _scan_batches(self, job_id, manifest, source):
         snapshot = self._directory(job_id) / "source.bin"
         source_state = self._source_state(snapshot, manifest) if source else None

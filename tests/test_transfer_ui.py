@@ -75,7 +75,7 @@ class TransferUITests(unittest.TestCase):
                                     r"\b(?:innerHTML|insertAdjacentHTML)\b")
 
     def test_wheel_asset_globs_include_renderers_and_exclude_preview_files(self):
-        names = {"transfer-ui.js", "transfer-ui.css"}
+        names = {"transfer-ui.js", "transfer-ui.css", "app.js", "index.html"}
         for name in names:
             with self.subTest(name=name):
                 self.assertTrue(STATIC.joinpath(name).is_file())
@@ -104,8 +104,8 @@ class TransferUITests(unittest.TestCase):
     def test_foundation_static_entry_points_match_the_existing_source(self):
         # Hash text after universal newline conversion for LF and CRLF checkouts.
         expected = {
-            "index.html": "e6b26a364d2e1eb728b9367138e63c13336a79a9e02737a0b8d9338b1899e681",
-            "style.css": "5a7faf0e59a07329c0c4d2824cc1b82755610b0d7c272ecdab006be50b9a5940",
+            "index.html": "277c5ccd1316514a7c0d5df71df4f33ccd09160b1355df29163edb4d0c2770ac",
+            "style.css": "d155c4cace48c1f5ff59d812d2fb4bc38374990053ea8e98972fc249b8e8ea24",
         }
         for name, digest in expected.items():
             with self.subTest(name=name):
