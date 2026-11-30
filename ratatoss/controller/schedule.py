@@ -248,8 +248,6 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
         relays = set()
         for row in batch:
             source = row["device_id"]
-            if schedule.plars_mode == "direct" and source != row["origin"]:
-                continue
             if schedule.plars_mode is None and source not in sources:
                 continue
             direct = schedule.direct_link(source, target)
@@ -258,7 +256,9 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
                 if reason is None:
                     break
             relay = schedule.relay_link(source, target)
-            if chooser.fits(source, target, relay, row["size_bytes"]):
+            if (schedule.plars_mode != "direct" or source == row["origin"]) and chooser.fits(
+                source, target, relay, row["size_bytes"],
+            ):
                 relays.add(relay)
         else:
             # One existing consent suffices for this batch.

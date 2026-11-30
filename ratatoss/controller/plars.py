@@ -11,9 +11,10 @@ from ..plars_selection import (
 )
 from .config import ControllerConfig
 from .leases import maintain_dispatchable_leases
+from .plars_eta import Hold, target_etas
 from .plars_policy import MAX_FORECAST_WORK, Mode, prefer_direct_paths, projected_makespan
 from .registry import Registry, online
-from .schedule import _RouteChooser, relay_confirmed, reserve_assignment
+from .schedule import PREPARE_LEASE_MS, _RouteChooser, relay_confirmed, reserve_assignment
 
 
 class PlarsScheduler:
@@ -35,7 +36,7 @@ class PlarsScheduler:
         live_rows = registry.rows(
             "SELECT * FROM assignments WHERE state IN ('OFFERED','RUNNING') ORDER BY rowid"
         )
-        grants = {}
+        grants, holds = {}, []
         busy_rx, busy_tx, live_by_job = defaultdict(list), defaultdict(list), defaultdict(list)
         for row in live_rows:
             link = row["relay_profile"]
@@ -50,6 +51,7 @@ class PlarsScheduler:
             grants[row["assignment_id"]] = rate
             held_links[link] += 1
             left = row["expires_at_ms"] - registry.now_ms
+            holds.append(Hold(link, resources, rate, left))
             busy_rx[row["target_device_id"]].append(left)
             busy_tx[row["source_device_id"]].append(left)
             live_by_job[row["job_id"]].append(row)
@@ -71,7 +73,8 @@ class PlarsScheduler:
             ))
             leased = frozenset((row["target_device_id"], row["batch_id"]) for row in live)
             routes, rejected, samples = self.routes(chooser, job_id, devices, batches, leased)
-            devices = self.target_etas(devices, routes, batches, live)
+            deadlines = {(row["target_device_id"], row["batch_id"]): row["expires_at_ms"] - registry.now_ms
+                         for row in live}
             snapshot = Snapshot(
                 batches=batches, devices=devices, routes=routes,
                 resources=tuple(SharedResource(key, value) for key, value in sorted(available.items())),
@@ -83,13 +86,16 @@ class PlarsScheduler:
                 max_selections=max(0, self.config.schedule.max_sessions - len(live_rows) - len(issued))
                 if job["state"] == "OPEN" else 0,
             )
+            devices, _ = target_etas(snapshot, holds, deadlines)
+            snapshot = replace(snapshot, devices=devices)
             mode, adopted, mode_decision = self.mode(
-                job_id, monotonic_ms, snapshot, samples, bool(live_rows or issued),
+                job_id, monotonic_ms, snapshot, samples, bool(live),
             )
             if job["state"] == "OPEN":
                 modes[job_id] = mode, adopted
-            snapshot = prefer_direct_paths(mode.snapshot(snapshot), self.config.schedule.relay_links)
-            snapshot = replace(snapshot, devices=self.target_etas(snapshot.devices, snapshot.routes, batches, live))
+            snapshot, overrides = prefer_direct_paths(snapshot, mode, self.config.schedule.relay_links)
+            devices, unknown_eta = target_etas(snapshot, holds, deadlines)
+            snapshot = replace(snapshot, devices=devices)
             result = select_assignments(snapshot)
             result = SelectionRound(result.selections, result.waiting, tuple(dict.fromkeys(
                 (*result.rejected, *rejected),
@@ -104,10 +110,11 @@ class PlarsScheduler:
                 grants[assignment_id] = selection.goodput_bps
                 issued.append(assignment_id)
                 held_links[link] += 1
-                prepare_wait = selection.finish_in_ms
-                busy_tx[source].append(prepare_wait)
-                busy_rx[target].append(prepare_wait)
-                for key in self.path(source, target, link)[1]:
+                busy_tx[source].append(PREPARE_LEASE_MS)
+                busy_rx[target].append(PREPARE_LEASE_MS)
+                resources = self.path(source, target, link)[1]
+                holds.append(Hold(link, resources, selection.goodput_bps, PREPARE_LEASE_MS))
+                for key in resources:
                     available[key] -= selection.goodput_bps
 
             record = tick_record(job_id=job_id, tick=self.tick + 1, now_ms=monotonic_ms,
@@ -124,12 +131,19 @@ class PlarsScheduler:
                 "min_gain_permille": self.policy.cooldown.min_gain_permille,
             }
             record["mode_decision"] = mode_decision
+            mode_decision["direct_path_overrides"] = [
+                {"source_id": item.source_id, "target_id": item.target_id, "link": item.link,
+                 "batch_id": item.batch_id}
+                for item in result.selections if (item.source_id, item.target_id, item.link) in overrides
+            ]
             record["inputs"]["route_samples"] = samples
             record["inputs"]["sample_digest"] = self.policy.sample_digest
             record["inputs"]["bottlenecks_bps"] = dict(capacity)
+            record["inputs"]["unknown_eta_targets"] = sorted(unknown_eta)
             record["inputs"]["held_assignments"] = [
                 {"assignment_id": row["assignment_id"], "rate_bps": grants[row["assignment_id"]],
-                 "link": row["relay_profile"], "state": row["state"]}
+                 "link": row["relay_profile"], "state": row["state"],
+                 "remaining_ms": row["expires_at_ms"] - registry.now_ms}
                 for row in live
             ]
             record["receipts"] = [
@@ -223,36 +237,6 @@ class PlarsScheduler:
                             "setup_samples": setup_count, "goodput_samples": goodput_count})
         return tuple(ready_routes), rejected, samples
 
-    def target_etas(self, devices, routes, batches, live):
-        sources = {device.device_id: device for device in devices}
-        held = {(row["target_device_id"], row["batch_id"]): row for row in live}
-        estimates = []
-        for target in devices:
-            queue_ms = 0
-            wait_ms = 0
-            target_routes = [route for route in routes if route.target_id == target.device_id]
-            slots = target.rx_slot_free_in_ms
-            for batch in batches:
-                if not target.is_target or batch.batch_id in target.verified_batches:
-                    continue
-                running = held.get((target.device_id, batch.batch_id))
-                if running is not None:
-                    wait_ms = max(wait_ms, min((wait for wait in slots if wait), default=0))
-                    continue
-                times = []
-                for route in target_routes:
-                    source = sources[route.source_id]
-                    if batch.batch_id not in source.verified_batches or batch.batch_id not in route.eligible_batches:
-                        continue
-                    rate = min([route.goodput_bps, *(self.policy.bottlenecks[key] for key in route.resources)])
-                    transfer_ms = (batch.size * 8000 + rate - 1) // rate
-                    times.append(route.setup_ms + transfer_ms + route.verify_ms)
-                if times:
-                    queue_ms += min(times)
-            estimates.append(replace(target, eta_ms=max(wait_ms, (queue_ms + max(len(slots), 1) - 1)
-                                                        // max(len(slots), 1))))
-        return tuple(estimates)
-
     def mode(self, job_id, now, snapshot, samples, busy):
         configured = self.policy.mode
         forwarders = [device.device_id for device in snapshot.devices
@@ -276,7 +260,7 @@ class PlarsScheduler:
             len(snapshot.routes) + len(snapshot.devices)
         ) * len(candidates) > MAX_FORECAST_WORK:
             return current, adopted, {"reason": "FORECAST_LIMIT"}
-        scores = {mode: projected_makespan(mode.snapshot(snapshot), self.config.schedule.relay_links)
+        scores = {mode: projected_makespan(snapshot, mode, self.config.schedule.relay_links)
                   for mode in candidates}
         feasible = [mode for mode in candidates if scores[mode] is not None]
         gateway_scores = [eta for mode, eta in scores.items() if mode.name == "gateway" and eta is not None]

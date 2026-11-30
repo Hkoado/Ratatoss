@@ -4,7 +4,7 @@ import json
 from hashlib import sha256
 from unittest.mock import patch
 
-from test_control_state import ControllerFixture
+from test_control_state import ControllerFixture, active_pair_id
 from ratatoss.controller import leases, schedule
 from ratatoss.controller.config import ControllerConfig
 from ratatoss.controller.runtime import ControllerRuntime
@@ -15,7 +15,7 @@ UPLINK_BPS = 8_000_000
 
 
 class ControllerPlarsTests(ControllerFixture):
-    def runtime_with_routes(self, routes, *, mode="swarm", samples=()):
+    def runtime_with_routes(self, routes, *, mode="swarm", samples=(), max_sessions=4):
         route_text = ",\n".join(
             "{ source = " + json.dumps(source)
             + ", target = " + json.dumps(target)
@@ -36,7 +36,7 @@ class ControllerPlarsTests(ControllerFixture):
             )
         evidence_threshold = "min_samples = 1" if mode == "auto" else ""
         config_path.write_text(f"""
-max_sessions = 4
+max_sessions = {max_sessions}
 routes = [
 {route_text}
 ]
@@ -109,6 +109,8 @@ budget = {{ min_goodput_bps = 4000000, setup_budget_ms = 50, verify_commit_ms = 
         self.assertEqual(runtime.tick(), [])
         waiting = [line for line in self.trace() if line["job_id"] == second_job["job_id"]][-1]
         self.assertEqual(waiting["inputs"]["resources"][0]["available_bps"], 0)
+        devices = {item["device_id"]: item for item in waiting["inputs"]["devices"]}
+        self.assertGreater(devices[self.peer]["eta_ms"], 1000)
         self.assertFalse(waiting["policy"]["redundant_replication"])
         self.assertNotIn(ready["croc_code"], self.log_path.read_text(encoding="utf-8"))
         with runtime.transaction() as registry:
@@ -342,7 +344,7 @@ budget = {{ min_goodput_bps = 4000000, setup_budget_ms = 50, verify_commit_ms = 
         self.assertEqual(self.trace()[-1]["job_state"], "COMPLETE")
         self.assertEqual(len(self.trace()[-1]["receipts"]), 2)
 
-    def test_auto_direct_keeps_confirmed_origin_relay_when_peer_path_is_outside_mode(self):
+    def test_auto_direct_uses_verified_peer_direct_before_confirmed_origin_relay(self):
         paths = [
             (self.source, self.target, "relay", ["uplink"]),
             (self.peer, self.target, "lan", []),
@@ -367,10 +369,74 @@ budget = {{ min_goodput_bps = 4000000, setup_budget_ms = 50, verify_commit_ms = 
             leases.fail(registry, self.target, first, "NO_SLOT")
             self.approve(registry, job, 1, forward=True)
             self.reconcile(registry, self.peer, job, [0])
+            self.assertIsNone(schedule.relay_proposal(
+                registry, runtime.config.schedule, runtime.config.lease_profiles, job["job_id"], self.target,
+            ))
         second, = runtime.tick()
         with runtime.transaction() as registry:
-            row = registry.row("SELECT relay_profile FROM assignments WHERE assignment_id = ?", (second,))
-            self.assertEqual(row["relay_profile"], "relay")
+            row = registry.row("SELECT * FROM assignments WHERE assignment_id = ?", (second,))
+            self.assertEqual(row["relay_profile"], "lan")
+            self.assertEqual(row["source_device_id"], self.peer)
+        self.assertEqual(self.trace()[-1]["mode_decision"]["direct_path_overrides"], [
+            {"source_id": self.peer, "target_id": self.target, "link": "lan", "batch_id": 0},
+        ])
+
+    def test_auto_compares_an_independent_job_while_another_job_is_running(self):
+        paths = [
+            (self.source, self.target, "wan", ["uplink"]),
+            (self.peer, self.source, "lan", []),
+        ]
+        samples = [
+            {"source_id": source, "target_id": target, "path_kind": "direct", "verified": True,
+             "payload_bytes": 1000, "start_ms": 0, "first_byte_ms": 10, "last_byte_ms": 11}
+            for source, target, _, _ in paths
+        ]
+        runtime = self.runtime_with_routes(paths, mode="auto", samples=samples)
+        with runtime.transaction() as registry:
+            self.add_job(registry, (self.target,))
+        first, = runtime.tick()
+        with runtime.transaction() as registry:
+            leases.ready(registry, self.target, first, runtime.codes, runtime.config.lease_profiles)
+            second_job = registry.create_job(self.peer, self.manifest, [self.source], active_pair_id)
+            self.approve(registry, second_job)
+            self.connect(registry, self.peer)
+            self.reconcile(registry, self.peer, second_job, [0])
+            self.reconcile(registry, self.source, second_job, [])
+        self.assertEqual(len(runtime.tick()), 1)
+        decision = next(line for line in reversed(self.trace()) if line["job_id"] == second_job["job_id"])
+        self.assertEqual(decision["mode_decision"]["reason"], "INITIAL_FORECAST")
+        self.assertIsNotNone(decision["mode_decision"]["makespan_ms"]["direct"])
+
+    def test_target_eta_accounts_for_each_active_lease_before_preferring_shorter_target(self):
+        parts = tuple(Segment(index, index, 1, sha256(payload).hexdigest())
+                      for index, payload in enumerate((b"a", b"b", b"c")))
+        self.manifest = Manifest("payload.bin", 3, 1, 1, sha256(b"abc").hexdigest(), parts, parts)
+        runtime = self.runtime_with_routes([
+            (self.source, self.target, "lan", []),
+            (self.source, self.peer, "wan", []),
+        ], max_sessions=3)
+        with runtime.transaction() as registry:
+            job = self.add_job(registry, (self.target, self.peer))
+            for device in (self.source, self.target):
+                self.connect(registry, device, slots=3)
+            self.reconcile(registry, self.source, job, [0, 1, 2])
+            self.reconcile(registry, self.peer, job, [0, 1])
+        for batch_id, delay in ((0, 0), (1, 800)):
+            self.now += delay
+            with runtime.transaction() as registry:
+                assignment = schedule.reserve_assignment(
+                    registry, job["job_id"], batch_id, self.source, self.target, "lan", 1, 1,
+                )
+                leases.ready(registry, self.target, assignment, runtime.codes, runtime.config.lease_profiles)
+        self.now += 100
+
+        third, = runtime.tick()
+        with runtime.transaction() as registry:
+            row = registry.row("SELECT target_device_id FROM assignments WHERE assignment_id = ?", (third,))
+            self.assertEqual(row["target_device_id"], self.peer)
+        etas = {device["device_id"]: device["eta_ms"] for device in self.trace()[-1]["inputs"]["devices"]}
+        self.assertGreaterEqual(etas[self.target], 900)
+        self.assertLess(etas[self.peer], etas[self.target])
 
     def test_snapshot_caps_reported_free_slots_and_defers_expensive_forecast(self):
         runtime = self.runtime_with_routes(

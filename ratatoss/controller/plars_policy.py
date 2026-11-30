@@ -3,7 +3,7 @@
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 
-from ..plars_selection import SharedResource, Snapshot, select_assignments
+from ..plars_selection import SharedResource, Snapshot, route_fits, select_assignments
 
 # Bound optional counterfactual work performed in the writer transaction.
 MAX_FORECAST_WORK = 250_000
@@ -24,28 +24,58 @@ class Mode:
                        seed_first=self.gateway is not None)
 
 
-def prefer_direct_paths(snapshot: Snapshot, relay_links: frozenset[str]) -> Snapshot:
-    """Keep a consented relay only for batches with no viable direct sender."""
-    covered = defaultdict(set)
-    inventory = {device.device_id: device.verified_batches for device in snapshot.devices}
+def prefer_direct_paths(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str]
+                        ) -> tuple[Snapshot, set[tuple[str, str, str]]]:
+    """Apply the mode after checking direct coverage across every authorized path."""
+    allowed = mode.snapshot(snapshot)
+    covered, dispatchable = defaultdict(set), defaultdict(set)
+    devices = {device.device_id: device for device in snapshot.devices}
+    sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
+    available = {item.resource_id: item.available_bps for item in snapshot.resources}
+    link_slots = dict(snapshot.link_slots)
     for route in snapshot.routes:
         if route.link not in relay_links:
-            covered[route.target_id].update(route.eligible_batches & inventory[route.source_id])
-    routes = []
+            covered[route.target_id].update(route.eligible_batches & devices[route.source_id].verified_batches)
+    if len(allowed.routes) < len(snapshot.routes):
+        for route in allowed.routes:
+            sender = devices[route.source_id]
+            if route.link in relay_links or not link_slots[route.link] or 0 not in sender.tx_slot_free_in_ms:
+                continue
+            rate = min([route.goodput_bps, *(available[key] for key in route.resources)])
+            if rate:
+                dispatchable[route.target_id].update(
+                    batch for batch in route.eligible_batches & sender.verified_batches
+                    if route_fits(route, sizes[batch], rate)
+                )
+
+    allowed_keys = {(route.source_id, route.target_id, route.link) for route in allowed.routes}
+    routes, overrides = [], set()
     for route in snapshot.routes:
-        if route.link in relay_links:
-            route = replace(route, eligible_batches=route.eligible_batches - covered[route.target_id])
-        if route.eligible_batches:
-            routes.append(route)
-    return replace(snapshot, routes=tuple(routes))
+        key = route.source_id, route.target_id, route.link
+        batches = route.eligible_batches
+        if key not in allowed_keys:
+            if route.link in relay_links:
+                continue
+            batches = (batches & devices[route.source_id].verified_batches) - dispatchable[route.target_id]
+            if batches:
+                overrides.add(key)
+        elif route.link in relay_links:
+            batches = batches - covered[route.target_id]
+        if batches:
+            routes.append(replace(route, eligible_batches=batches))
+    return replace(allowed, routes=tuple(routes)), overrides
 
 
-def projected_makespan(snapshot: Snapshot, relay_links: frozenset[str]) -> int | None:
+def projected_makespan(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str]) -> int | None:
     """Simulate dispatch and verified arrival from an idle snapshot.
 
-    Reuse the actual selector at each projected completion. Bandwidth and
-    slots remain held until estimated arrival, including verification.
+    Foreign reservations stay unavailable across the comparison. This job's
+    projected reservations release on estimated arrival, including verification.
     """
+    snapshot = replace(snapshot, devices=tuple(replace(
+        device, rx_slot_free_in_ms=tuple(wait for wait in device.rx_slot_free_in_ms if wait == 0),
+        tx_slot_free_in_ms=tuple(wait for wait in device.tx_slot_free_in_ms if wait == 0),
+    ) for device in snapshot.devices))
     profiles = {(route.source_id, route.target_id, route.link): route for route in snapshot.routes}
     all_batches = frozenset(batch.batch_id for batch in snapshot.batches)
     running = []
@@ -77,7 +107,8 @@ def projected_makespan(snapshot: Snapshot, relay_links: frozenset[str]) -> int |
                             for item in snapshot.resources),
             link_slots=tuple((link, count - links[link]) for link, count in snapshot.link_slots),
         )
-        result = select_assignments(prefer_direct_paths(current, relay_links))
+        selection_snapshot, _ = prefer_direct_paths(current, mode, relay_links)
+        result = select_assignments(selection_snapshot)
         running.extend((now + selection.finish_in_ms, selection) for selection in result.selections)
         if not running:
             return None
