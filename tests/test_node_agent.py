@@ -620,7 +620,7 @@ class EndToEndTests(Lab):
 
         wait(lambda: active_peers() == {ids["b"], ids["c"]})
 
-        for source, target in (("a", "b"), ("a", "c"), ("b", "c"), ("c", "b")):
+        for source, target in (("a", "b"), ("b", "c"), ("c", "b")):
             self.routes[ids[source], ids[target]] = LINK
         self.runtime.config = self.config(lan_peers=(ids["b"], ids["c"]))
 
@@ -649,6 +649,12 @@ class EndToEndTests(Lab):
             browser.post(f"/api/offers/{offer['offer_id']}/decision",
                          {"decision": "ACCEPT", "allow_forward": forward})
 
+        # Require a real B-to-C hop before enabling the source fallback. Otherwise
+        # the source can finish all four tiny batches while B's TX slot is busy.
+        wait(lambda: self.row("SELECT 1 FROM assignments WHERE job_id = ? AND source_device_id = ? "
+                              "AND target_device_id = ? AND state = 'ACKED'", (job_id, ids["b"], ids["c"])))
+        self.routes[ids["a"], ids["c"]] = LINK
+
         def done(browser):
             jobs = [job for job in browser.state()["jobs"] if job["job_id"] == job_id]
             return jobs and jobs[0]["progress"]["file_verified"] and jobs[0]["progress"]["receipt"] == "sent"
@@ -668,10 +674,6 @@ class EndToEndTests(Lab):
             self.assertEqual((target["progress"]["verified_bytes"], target["progress"]["outcome"],
                               target["relay"]), (len(payload), "complete", None))
 
-        # B forwarded verified batches to C over the LAN link.
-        forwarded = self.row("SELECT count(*) FROM assignments WHERE source_device_id = ? "
-                             "AND target_device_id = ? AND state = 'ACKED'", (ids["b"], ids["c"]))[0]
-        self.assertGreater(forwarded, 0)
         self.assertEqual(self.row("SELECT count(*) FROM assignments WHERE source_device_id = ? "
                                   "AND state = 'ACKED'", (ids["c"],))[0], 0)
         for name in "abc":
