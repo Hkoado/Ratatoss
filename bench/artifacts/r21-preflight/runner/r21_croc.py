@@ -9,7 +9,8 @@ once on the console for the operator to hand over out of band.
     python r21_croc.py receive --croc PATH --route A-D --mode relay
 
 With ``--repeat N`` on both ends, the route runs N batches back to back from
-one shared code; batch k uses ``<code>-k``. Concurrent routes then stay busy
+one shared code; batch k uses ``batch_code(code, route, k)``, whose first
+four characters (Croc's relay room) differ per route and batch. Concurrent routes then stay busy
 long enough to overlap without hand timing.
 
 Each run appends one JSON line to ``runs/<route>-<role>.jsonl`` with the Croc
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -75,7 +77,8 @@ def run_croc(croc: Path, args: list[str], code: str, cwd: Path, timeout_s: int) 
     last_percent = -1
     errors: list[str] = []
     proc = subprocess.Popen([str(croc), *args], cwd=cwd, env=env,
-                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT)
     buffer = b""
     assert proc.stdout is not None
     deadline = started + timeout_s
@@ -111,6 +114,18 @@ def run_croc(croc: Path, args: list[str], code: str, cwd: Path, timeout_s: int) 
     }
 
 
+def batch_code(base: str, route: str, index: int) -> str:
+    """Derive the code of one batch in repeat mode.
+
+    Croc 11.6.5 picks the relay room from the first four characters of a
+    legacy code, so every batch and route needs its own prefix. The prefix is
+    the first four hex digits of an HMAC over the route and batch index keyed
+    by the shared base code, so both ends derive the same code independently.
+    """
+    digest = hmac.new(base.encode(), f"{route}|{index}".encode(), hashlib.sha256).hexdigest()
+    return f"{digest[:4]}-{base}-{index}"
+
+
 def croc_version(croc: Path) -> str:
     out = subprocess.run([str(croc), "--version"], capture_output=True, text=True, timeout=15)
     return out.stdout.strip().splitlines()[0] if out.stdout.strip() else "unknown"
@@ -135,13 +150,13 @@ def main() -> int:
     croc = args.croc.resolve()
     version, croc_hash = croc_version(croc), sha256(croc)
     if args.role == "send":
-        base = os.environ.get("CROC_SECRET") or f"r21-{secrets.token_hex(12)}"
+        base = os.environ.get("CROC_SECRET") or f"{secrets.token_hex(2)}-r21-{secrets.token_hex(12)}"
         print(f"\nCroc code (share out of band, do not paste in GitHub): {base}\n", flush=True)
     else:
         base = os.environ.get("CROC_SECRET") or input("Croc code from sender: ").strip()
     failed = 0
     for index in range(1, args.repeat + 1):
-        code = base if args.repeat == 1 else f"{base}-{index}"
+        code = base if args.repeat == 1 else batch_code(base, args.route, index)
         record = run_batch(args, croc, version, croc_hash, code, index)
         failed += record["status"] != "ok"
     return 1 if failed else 0
