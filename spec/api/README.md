@@ -118,7 +118,7 @@ Mọi request phải từ client loopback với `Host` khớp chính xác địa
 
 | Route controller | Hợp đồng |
 | --- | --- |
-| `POST /v1/offers/{offer_id}/relay-consent` | Đích của offer `ACCEPTED` trong job `OPEN` gửi `{"relay_profile":"<link>"}` với `Idempotency-Key`. Link phải là relay có route tới chính thiết bị đó, nếu không trả `409`. Thiết bị khác nhận `404`. Gửi lặp trả cùng `confirmed_at`. Kết quả `{"offer_id","job_id","relay_profile","state":"CONFIRMED","confirmed_at"}`. Xác nhận gắn với offer và profile, nên rút, hủy job hay đổi profile đều cần xác nhận mới. |
+| `POST /v1/offers/{offer_id}/relay-consent` | Đích của offer `ACCEPTED` trong job `OPEN` gửi `{"relay_profile":"<link>"}` với `Idempotency-Key`. Khi ghi lần đầu, controller tính lại đề nghị trong cùng giao dịch. Nếu thiếu đề nghị hoặc profile đã đổi, trả `409`. Thiết bị khác nhận `404`. Gửi lặp trả cùng `confirmed_at`. Kết quả `{"offer_id","job_id","relay_profile","state":"CONFIRMED","confirmed_at"}`. Xác nhận gắn với offer và profile, nên rút, hủy job hay đổi profile đều cần xác nhận mới. |
 | `GET /v1/jobs/{job_id}/status` | View của đích thêm `relay_proposal` (`null` hoặc `{"relay_profile","reason","confirmed"}`) và `relay_confirmations`. `reason` là `NO_DIRECT_ROUTE` hoặc lý do lần thử trực tiếp cuối, ví dụ `DIRECT_PATH_UNAVAILABLE`, `TRANSPORT_TIMEOUT`, `LEASE_EXPIRED`. View của nguồn thêm `relay` cho từng đích: `null`, `WAITING_CONFIRMATION` hoặc `CONFIRMED`. Chỉ đích bị ảnh hưởng thấy chi tiết. |
 | `POST /v1/assignments/{id}/fail` | Thêm mã `DIRECT_PATH_UNAVAILABLE` cho lý do quan sát ở tầng truyền. Agent ánh xạ `DIRECT_ONLY_UNSUPPORTED`, `DIRECT_PATH_LOST` và `RELAY_PAYLOAD_DETECTED` của adapter #89 sang mã này và giữ mã chi tiết trong lỗi của job. |
 

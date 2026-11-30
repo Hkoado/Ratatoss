@@ -18,9 +18,10 @@ import time
 import unittest
 from collections import Counter
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from urllib.parse import quote
+from unittest.mock import patch
 from uuid import uuid4
 
 import uvicorn
@@ -906,6 +907,36 @@ class HelperTests(unittest.TestCase):
             root = Path(directory)
             (root / "x.bin").write_bytes(b"")
             self.assertEqual(free_destination(root, "x.bin").name, "x (1).bin")
+
+    def test_one_node_selects_a_separate_croc_for_each_profile(self):
+        from ratatoss.transport import RelayProfile
+
+        # The direct-only profile is supplied by the independently reviewed PR #92.
+        @dataclass(frozen=True)
+        class DirectProfile(RelayProfile):
+            direct_only: bool = False
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            regular, patched = root / "croc.exe", root / "croc-direct.exe"
+            path = root / "node.toml"
+            budget = ('endpoint = "localhost:9009"\ntransport = "derp"\nmin_goodput_bps = 8000000\n'
+                      'setup_ms = 20\nverify_commit_ms = 2\nmargin_ms = 5\nadapter_timeout_ms = 1000\n')
+            links = f"[links.relay]\n{budget}[links.direct]\n{budget}direct_only = true\n"
+            header = '[controller]\nurl = "https://controller.lab"\n[croc]\n'
+            path.write_text(header + links, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "separate croc.direct_only_executable"):
+                NodeConfig.load(path, bundled_croc=regular)
+            path.write_text(header + f"direct_only_executable = '{patched}'\n" + links, encoding="utf-8")
+            config = NodeConfig.load(path, bundled_croc=regular)
+            profile = RelayProfile if "direct_only" in RelayProfile.__dataclass_fields__ else DirectProfile
+            with patch("ratatoss.transport.RelayProfile", profile), patch("ratatoss.transport.CrocAdapter") as build:
+                adapter = config.croc_adapters(root / "work")
+                adapter("direct")
+                adapter("relay")
+                adapter("direct")
+                calls = [(call.args[0], call.args[2].direct_only) for call in build.call_args_list]
+                self.assertEqual(calls, [(patched, True), (regular, False)])
 
     def test_node_config_rejects_insecure_controllers_and_resolves_relative_files(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -129,6 +129,103 @@ class ControlStateTests(ControllerFixture):
             self.assert_status(409, self.reconcile, registry, self.target, job, [])
             self.assertEqual(schedule.issue_assignments(registry, self.schedule, {"relay": self.profile}), [])
 
+    def test_relay_consent_tracks_the_current_senders_of_the_missing_batch(self):
+        routes = {(self.source, self.target): "relay", (self.peer, self.target): "direct"}
+        fixed = schedule.FixedSchedule(routes, {"direct": 2, "relay": 2}, 4,
+                                      fallbacks={self.target: (self.peer,)}, relay_links={"relay"})
+        profiles = {link: self.profile for link in fixed.link_slots}
+        with self.transaction() as registry:
+            job = self.create(registry, self.target, self.peer)
+            self.approve(registry, job, 0)
+            self.approve(registry, job, 1, forward=True)
+            for device in self.boots:
+                self.connect(registry, device)
+                self.reconcile(registry, device, job, [0] if device == self.source else [])
+            args = (registry, fixed, profiles)
+            consent = (*args, self.target, job["offers"][0]["offer_id"], "relay")
+
+            def proposal():
+                return schedule.relay_proposal(*args, job["job_id"], self.target)
+
+            self.assertEqual(proposal(), {"relay_profile": "relay", "reason": "NO_DIRECT_ROUTE", "confirmed": False})
+            self.assertEqual(schedule.issue_assignments(*args), [])
+            self.reconcile(registry, self.peer, job, [0])
+            self.assertIsNone(proposal())
+            self.assert_status(409, schedule.confirm_relay, *consent)
+            self.assertIsNone(registry.row("SELECT 1 FROM relay_consents"))
+
+            self.reconcile(registry, self.peer, job, [])
+            recorded = schedule.confirm_relay(*consent)
+            self.reconcile(registry, self.peer, job, [0])
+            self.assertIsNone(proposal())
+            self.assertEqual(schedule.confirm_relay(*consent), recorded)
+            assignment, = schedule.issue_assignments(*args)
+            row = registry.row("SELECT source_device_id, relay_profile FROM assignments WHERE assignment_id = ?",
+                               (assignment,))
+            self.assertEqual(tuple(row), (self.peer, "direct"))
+
+    def test_first_consent_must_match_the_specific_profile_in_status(self):
+        fixed = schedule.FixedSchedule({(self.source, self.target): "relay-a", (self.peer, self.target): "relay-b"},
+                                      {"relay-a": 2, "relay-b": 2}, 4, fallbacks={self.target: (self.peer,)},
+                                      relay_links={"relay-a", "relay-b"})
+        profiles = {link: self.profile for link in fixed.link_slots}
+        with self.transaction() as registry:
+            job = self.create(registry, self.target, self.peer)
+            self.approve(registry, job, 0)
+            self.approve(registry, job, 1, forward=True)
+            for device in self.boots:
+                self.connect(registry, device)
+                self.reconcile(registry, device, job, [] if device == self.target else [0])
+            args = (registry, fixed, profiles)
+            consent = (*args, self.target, job["offers"][0]["offer_id"])
+            proposal = schedule.relay_proposal(*args, job["job_id"], self.target)
+            self.assertEqual(proposal["relay_profile"], "relay-a")
+            self.assert_status(409, schedule.confirm_relay, *consent, "relay-b")
+            recorded = schedule.confirm_relay(*consent, "relay-a")
+            self.reconcile(registry, self.source, job, [])
+            self.assertEqual(schedule.relay_proposal(*args, job["job_id"], self.target)["relay_profile"], "relay-b")
+            self.assertEqual(schedule.confirm_relay(*consent, "relay-a"), recorded)
+
+    def test_direct_pause_counts_only_path_failures_on_the_same_route(self):
+        routes = {(self.source, self.target): "direct", (self.peer, self.target): "direct"}
+        fixed = schedule.FixedSchedule(routes, {"direct": 2, "relay": 2}, 4,
+                                      fallbacks={self.target: (self.peer,)}, relay_links={"relay"},
+                                      relay_routes={(self.source, self.target): "relay"})
+        profiles = {link: self.profile for link in fixed.link_slots}
+        with self.transaction() as registry:
+            job = self.create(registry, self.target, self.peer)
+            self.approve(registry, job, 0)
+            self.approve(registry, job, 1, forward=True)
+            for device in self.boots:
+                self.connect(registry, device)
+                self.reconcile(registry, device, job, [0] if device == self.source else [])
+            args = (registry, fixed, profiles)
+
+            def proposal():
+                return schedule.relay_proposal(*args, job["job_id"], self.target)
+
+            for code in ("NO_SPACE", "NO_SLOT", "CORRUPT", "DIRECT_PATH_UNAVAILABLE"):
+                for _ in range(schedule.DIRECT_ATTEMPTS):
+                    self.assertIsNone(proposal())
+                    assignment, = schedule.issue_assignments(*args)
+                    leases.fail(registry, self.target, assignment, code)
+            self.assertEqual(proposal()["reason"], "DIRECT_PATH_UNAVAILABLE")
+            self.assertEqual(schedule.issue_assignments(*args), [])
+            self.reconcile(registry, self.peer, job, [0])
+            self.assertIsNone(proposal())
+            assignment, = schedule.issue_assignments(*args)
+            self.assertEqual(registry.row("SELECT source_device_id FROM assignments WHERE assignment_id = ?",
+                                          (assignment,))[0], self.peer)
+            self.reconcile(registry, self.peer, job, [])
+            registry.now_ms += schedule.DIRECT_RETRY_MS
+            for device in self.boots:
+                self.connect(registry, device)
+                self.reconcile(registry, device, job, [0] if device == self.source else [])
+            self.assertIsNone(proposal())
+            self.assert_status(409, schedule.confirm_relay, *args, self.target,
+                               job["offers"][0]["offer_id"], "relay")
+            self.assertEqual(len(schedule.issue_assignments(*args)), 1)
+
     def test_wrong_digest_and_expiry_are_distinct(self):
         with self.transaction() as registry:
             job = self.create(registry, self.target)

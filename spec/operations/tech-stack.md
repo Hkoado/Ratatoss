@@ -66,6 +66,7 @@ max_source_bytes = 68719476736
 
 [croc]
 executable = "C:\\Program Files\\Ratatoss\\croc.exe"
+direct_only_executable = "C:\\Program Files\\Ratatoss\\croc-direct.exe"
 
 [links.lab-lan]
 endpoint = "192.168.1.10:9009"         # Relay croc của lab
@@ -87,7 +88,7 @@ margin_ms = 500
 adapter_timeout_ms = 180000
 ```
 
-Trong bộ cài Windows, có thể bỏ `[croc]` để launcher dùng `croc.exe` đi kèm. Lệnh CLI chạy từ mã nguồn cần khai báo đường dẫn tuyệt đối của executable khi có link. Agent dùng ngân sách của link để kiểm lease còn lại ngay trước khi mở Croc, cùng cách tính với [preflight lease](../../ratatoss/lease_profile.py). Adapter Croc được dựng khi link được dùng lần đầu và tự kiểm binary ghim. Token thiết bị nằm trong `controller-credentials.json` quyền `0600` cạnh `node.sqlite3`. UI không bao giờ nhận token, mật khẩu relay hay mã Croc.
+Trong bộ cài Windows, có thể bỏ `croc.executable` để launcher dùng Croc upstream đi kèm cho relay. Node dùng cả hai loại link cần khai thêm `croc.direct_only_executable` trỏ đến binary đã vá. Với Node chỉ có link direct-only, cấu hình cũ trỏ `croc.executable` đến binary đã vá vẫn dùng được. Lệnh CLI chạy từ mã nguồn cần khai báo đường dẫn tuyệt đối của executable khi có link. Agent dùng ngân sách của link để kiểm lease còn lại ngay trước khi mở Croc, cùng cách tính với [preflight lease](../../ratatoss/lease_profile.py). Adapter Croc được dựng khi link được dùng lần đầu và tự kiểm binary ghim. Token thiết bị nằm trong `controller-credentials.json` quyền `0600` cạnh `node.sqlite3`. UI không bao giờ nhận token, mật khẩu relay hay mã Croc.
 
 ## Topology và ngân sách lease của controller
 
@@ -106,7 +107,7 @@ target = "b0000000-0000-4000-8000-000000000002"
 link = "lab-windows-loopback"
 ```
 
-Mọi link là relay theo mặc định: bộ lập lịch chỉ cấp lượt trên link đó cho đích đã gọi `POST /v1/offers/{offer_id}/relay-consent`, `GET /v1/devices/me/assignments` ẩn lượt relay chưa được xác nhận, và `ready` trả `409`. Khai `direct_only = true` trên link mà cả hai Node dùng profile chỉ truyền trực tiếp. Một route có thể thêm `relay_link = "<link relay>"` làm đường dự phòng cho cùng cặp. Sau 3 lần thử trực tiếp liên tiếp thất bại tới một đích, bộ lập lịch tạm dừng đường trực tiếp 60 giây, đề nghị relay cho riêng đích đó và chỉ dùng relay sau khi đích xác nhận. `relay_link` không được trỏ tới link `direct_only`. Schema controller 2 thêm bảng `relay_consents`, DB phiên bản 1 được nâng cấp khi mở.
+Mọi link là relay theo mặc định: bộ lập lịch chỉ cấp lượt trên link đó cho đích đã gọi `POST /v1/offers/{offer_id}/relay-consent`, `GET /v1/devices/me/assignments` ẩn lượt relay chưa được xác nhận, và `ready` trả `409`. Khai `direct_only = true` trên link mà cả hai Node dùng profile chỉ truyền trực tiếp. Một route có thể thêm `relay_link = "<link relay>"` làm đường dự phòng cho cùng cặp. Sau 3 lần liên tiếp mất đường, timeout truyền hoặc hết lease trên cùng cặp và profile, bộ lập lịch tạm dừng tuyến đó 60 giây. Hết dung lượng, hết slot hoặc sai hash không kích hoạt chuyển tuyến. Với mỗi batch còn thiếu, controller chỉ xét những nguồn trong lịch đang online, đã đối chiếu và có batch cùng quyền gửi. Khi các nguồn này hết đường trực tiếp khả thi, đích có thể xác nhận profile relay đang được đề nghị. `relay_link` không được trỏ tới link `direct_only`. Schema controller 2 thêm bảng `relay_consents`, DB phiên bản 1 được nâng cấp khi mở.
 
 Thay UUID trong ví dụ bằng ID thiết bị đã ghi danh. Có thể dùng bảng `budget` thay `benchmark` trên một link với sáu trường `min_goodput_bps`, `setup_budget_ms`, `verify_commit_ms`, `margin_ms`, `lease_ms` và `adapter_timeout_ms`. Bộ lập lịch chỉ giữ slot trên link có ngân sách đủ cho batch. Controller kiểm lại ngân sách khi nhận `ready` và trả `409` nếu cấu hình hiện tại thiếu ngân sách hoặc batch vượt thời gian khả dụng. Dùng số đo phù hợp với tuyến đang chạy. [Hồ sơ ngân sách R0.2](../../bench/artifacts/r02/batch-profiles.json)
 
