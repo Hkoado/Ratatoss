@@ -34,7 +34,7 @@ Số liệu sinh bằng [runner/summarize.py](runner/summarize.py) từ log thô
 | C→B | 3 | 559 ms | 4,18 Gbit/s | `same-host-docker` |
 
 - A→C và B↔C chạy trên cùng Mac với B. Số B↔C không đại diện LAN hai máy, phần đó thuộc #104.
-- **A→D trực tiếp**: 3/3 lượt `--direct-only` kết thúc với `DIRECT_PATH_UNAVAILABLE`. A và D không lập được đường UDP trực tiếp trong mạng của ca này, và bản dựng đã chặn việc lùi về relay. Các lượt này không có setup hay goodput.
+- **Đường trực tiếp từ A**: 3/3 lượt A→D và 3/3 lượt A→B chạy `--direct-only` đều kết thúc với `DIRECT_PATH_UNAVAILABLE`. B dùng bản `croc-direct` darwin-arm64 tự dựng (SHA-256 `a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747`, chưa ghim). Hai tuyến cùng hỏng, nên trong ca này A không xuyên được NAT. Bản dựng đã chặn đúng việc lùi về relay. Các lượt này không có setup hay goodput. Trong sản phẩm, relay vẫn là đường dự phòng sau khi chính đích xác nhận, theo [ADR 0003](../../../spec/governance/adr/0003-direct-transfer-preference.md#xác-nhận-khi-chuyển-qua-relay).
 - Lượt ghi `failed` hoặc thiếu log RX vẫn nằm trong log thô và trong `rows` của từng tuyến, không được tính vào trung vị.
 
 ## Lượt loại bỏ

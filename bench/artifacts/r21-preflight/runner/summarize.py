@@ -211,8 +211,8 @@ def main() -> None:
                 "evidence": {"goodput-samples.json": lf_sha256(ROOT / "goodput-samples.json"), **evidence},
                 "scope": ("Measured setup and goodput for A->B, A->C, A->D over the default Croc relay and "
                           "B<->C as same-host-docker, with Croc pins per platform, profile, batch size and "
-                          "timestamps. Three direct-only A->D attempts ended with DIRECT_PATH_UNAVAILABLE "
-                          "and carry no setup or goodput."),
+                          "timestamps. Direct-only attempts from A (3 to D, 3 to B) all ended with "
+                          "DIRECT_PATH_UNAVAILABLE and carry no setup or goodput."),
             },
             "bottleneck-groups": {
                 "status": "blocked",
