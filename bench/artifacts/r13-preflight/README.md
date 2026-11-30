@@ -6,17 +6,17 @@ Hồ sơ này tổng hợp hiện vật preflight cho [issue #69](https://github
 
 | Khóa kiểm tra | Trạng thái | Hiện vật | Ghi chú / Lý do còn thiếu |
 | --- | --- | --- | --- |
-| `test-nodes` | `blocked` | [`test-nodes.json`](test-nodes.json) | Đã soạn đầy đủ phương án máy A (Windows 11 Pro 23H2 `22631.6199` x64) chạy 3 workspace Node `A/B/C` và 1 controller tách biệt trên loopback. Còn chờ `@Hkoado` xác nhận trực tiếp trên `#69` về máy, quyền cài/chạy 4 tiến trình và khung giờ `UTC+07:00` để gắn `evidence_ref` trước khi chuyển `pass`. |
-| `integration-config` | `blocked` | [`integration-config.json`](integration-config.json) | Đã khóa đặc tả controller (`routes` `A->B`, `A->C`, `B->C`; `lan_peers = [B, C]`; `fallbacks = {}`; link `loopback`), Croc v11.6.5 Windows x64, relay `127.0.0.1:19009–19010`, fixture `a-128mib.bin` / `a-64mib.bin`, `1 RX / 1 TX` và ngân sách R0.2 `64 MiB`. Còn chờ `@Hkoado` xác nhận trên `#69` và gắn `confirmation_ref` trước khi chuyển `pass`. |
+| `test-nodes` | `pass` | [`test-nodes.json`](test-nodes.json) | Máy A đã chạy controller và ba Node với kho riêng. Node B dùng bản cài. Khung giờ thực tế 14:53:13–14:54:40 UTC+07:00 ngày 30/11/2026. |
+| `integration-config` | `pass` | [`integration-config.json`](integration-config.json) | Cấu hình FixedSchedule, Croc v11.6.5, fixture 128 MiB, relay loopback và giới hạn RX/TX đã được xác nhận trong ca chạy. |
 
 Tệp tổng hợp trạng thái: [`readiness.json`](readiness.json).
 
-## Cấu hình và lịch smoke R1.3 đề xuất (chờ `@Hkoado` xác nhận trên `#69`)
+## Cấu hình và lịch smoke R1.3 đã xác nhận
 
 | Hạng mục | Cấu hình đề xuất cho smoke R1.3 (`#9`) | Căn cứ trên `main` |
 | --- | --- | --- |
 | Máy thử & 4 vai trò tách biệt | Máy vật lý **A (Khoa / `@Hkoado`)** chạy 4 tiến trình tách biệt: `controller` (`127.0.0.1:9443`, `controller.sqlite3`), `node-A` (nguồn, `8765`), `node-B` (đích/forwarder `allow_forward: true`, `8766`), `node-C` (đích cuối `allow_forward: false`, `8767`). | [Kiến trúc](../../../docs/architecture.md), [Hồ sơ lab #60](../r14-preflight/README.md), [Preflight loopback](../r14-preflight/windows-loopback/report.json) |
-| Quyền cài/chạy & lịch (`UTC+07:00`) | Đề xuất khung giờ `2026-11-29 09:00–22:00 UTC+07:00`; trạng thái `pending` chờ `@Hkoado` xác nhận quyền chạy 4 tiến trình, CA cục bộ và giờ chạy trực tiếp trên `#69`. | [Phiếu lab #60](../r14-preflight/lab-session.md), [`test-nodes.json`](test-nodes.json) |
+| Quyền cài/chạy và lịch | Chủ dự án đã xác nhận quyền cài ứng viên và chạy các tiến trình lab trên máy A. Ca chạy 14:53:13–14:54:40 UTC+07:00 ngày 30/11/2026. | [Xác nhận trên #69](https://github.com/Hkoado/Ratatoss/issues/69#issuecomment-7273616997) |
 | Controller & lịch cố định (`FixedSchedule`) | `ratatoss controller serve` trên `127.0.0.1:9443` (HTTPS, SAN `IP:127.0.0.1`, CA riêng; bí mật sinh ngoài repo); Node giữ UI/API `127.0.0.1`. Cấu hình TOML: `max_sessions = 2`, `lan_peers = ["B", "C"]`, link `loopback` (`max_sessions = 2`, benchmark `../r02/batch-profiles.json` profile `"64"`), `routes`: `A->B`, `A->C`, `B->C`, `fallbacks = {}` (`origin A` là fallback mặc định trong `FixedSchedule.sources()`). | [CLI controller](../../../ratatoss/__main__.py), [Config controller](../../../ratatoss/controller/config.py), [Schedule](../../../ratatoss/controller/schedule.py) |
 | Profile mạng, Relay & Croc | Profile **`windows-ipv4-loopback`**: Croc `v11.6.5` Windows x64 SHA-256 `1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e`, cờ khóa `--disable-clipboard --no-update-check`, relay `127.0.0.1:19009–19010`, truyền mã qua `CROC_SECRET` riêng của child process. | [Transport adapter](../../../ratatoss/transport.py), [Relay loopback](../r14-preflight/windows-loopback/relay.json) |
 | Fixture, cỡ batch & giới hạn RX/TX | Ca chính: `fixture/a-128mib.bin` (`134217728` byte, SHA-256 `cdf2287f…`, `2 × 64 MiB` batch, `4 MiB` piece); ca phụ: `fixture/a-64mib.bin` (`67108864` byte, SHA-256 `545a0e71…`). Giới hạn **`1 RX / 1 TX`** mỗi node, `max_sessions = 2`, ngân sách R0.2 profile `"64"` (`min_goodput_bps = 100000000`, `lease_ms = 75000`, `adapter_timeout_ms = 75000`). | [Batch profiles R0.2](../r02/batch-profiles.json), [Bảng hash R2.2](../r22-preflight/fixture-hashes.json) |
@@ -30,16 +30,15 @@ Tệp tổng hợp trạng thái: [`readiness.json`](readiness.json).
 
 > **Điều kiện thứ tự cho ca chính (`#9`):** Để kiểm chứng được chặng chuyển tiếp `B->C` với `FixedSchedule` và SQLite registry, thực hiện `ACCEPT` (`allow_forward = true`) và `reconcile` cho **B trước C**; khi B chưa sẵn sàng, controller cấp `A->C` theo đúng fallback hợp lệ.
 
-## Các đầu mục chờ `@Hkoado` xác nhận trên `#69` để chuyển sang `pass`
+## Bàn giao đầu vào
 
-1. **Xác nhận máy A, quyền cài/chạy 4 tiến trình và khung giờ `UTC+07:00` (`test-nodes`)**: comment xác nhận trực tiếp trên [issue #69](https://github.com/Hkoado/Ratatoss/issues/69) để gắn link làm `evidence_ref` và cập nhật `install_run_permission_for_r13`.
-2. **Xác nhận cấu hình controller/lịch `FixedSchedule`, profile `windows-ipv4-loopback`, fixture và `1 RX / 1 TX` (`integration-config`)**: gắn link comment xác nhận của `@Hkoado` vào `confirmation_ref` của 3 khối cấu hình.
+[Chủ dự án xác nhận trên #69](https://github.com/Hkoado/Ratatoss/issues/69#issuecomment-7273616997). [Báo cáo chạy](2026-11-30-r13-loopback.json) ghi bốn ACK, SHA-256 ở B/C và kiểm tra không có lượt relay trước xác nhận. Ca dùng Node B từ bộ cài, với A/C và controller chạy từ CLI cùng cây mã. Readiness xác nhận đầu vào cho smoke lịch cố định R1.3.
 
 ## Lý do chọn phương án đề xuất và phạm vi bàn giao
 
 - **Tương thích trực tiếp với `main`:** [Transport adapter](../../../ratatoss/transport.py) hiện sử dụng `RelayProfile` IPv4 và pin `WINDOWS_X64_SHA256`, khớp hoàn toàn với `windows-ipv4-loopback` và bộ ngân sách R0.2 trong [`batch-profiles.json`](../r02/batch-profiles.json) (trong khi hỗ trợ Tailcat ở PR `#80` chưa merge và đầu mút D chưa có SHA-256 `croc.exe`).
 - **Tách biệt ca smoke phát triển và ca demo đa máy:** Theo [ADR 0002](../../../spec/governance/adr/0002-plars-integration-order.md), `#9` chạy ca smoke lịch cố định để kiểm quyền, consent, ACK, lease và lưu bền; lab đa máy `B/C/D` từ `#60` tiếp tục phục vụ ca demo nghiệm thu `#11` sau khi tích hợp PLARS (`#10`).
-- **Trạng thái chạy thực tế:** Ca smoke R1.3 **chưa chạy** trong phạm vi `#69` và chỉ mở khóa `#9` sau khi có xác nhận của `@Hkoado` để chuyển `readiness.json` sang `pass`.
+- **Trạng thái chạy thực tế:** Ca smoke loopback đạt. B/C xác nhận relay riêng, có đủ bốn ACK và khớp SHA-256. [Báo cáo chạy](2026-11-30-r13-loopback.json)
 
 ## Thao tác kiểm tra và quy tắc lược bí mật
 

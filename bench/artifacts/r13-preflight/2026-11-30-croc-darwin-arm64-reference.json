@@ -1,0 +1,16 @@
+{
+  "croc_commit": "b97d50e03ed0afd54226052365fe9f5d4f96f5ad",
+  "go": "go1.27.3",
+  "version": "11.6.5-ratatoss.direct.1",
+  "patches": {
+    "croc-direct-only.patch": "98990d22707de140296481e9dfa221565cd58e0123917ab32fddde9c3a77a6d8",
+    "magicsock-direct-only.patch": "873cf7097c71781e69d283f8408a43198d0b545ffabda395f95c487e445576e4"
+  },
+  "binaries": {
+    "darwin-arm64": {
+      "file": "darwin-arm64/croc",
+      "sha256": "a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747",
+      "size": 22224498
+    }
+  }
+}

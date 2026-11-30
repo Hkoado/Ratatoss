@@ -1,0 +1,31 @@
+{
+  "exit_code": 0,
+  "summary": {
+    "path": "direct",
+    "streams": 8,
+    "sent": 0,
+    "received": 33599488,
+    "derp_data_bytes": 0,
+    "relay_blocked_packets": 8,
+    "direct_only": true
+  },
+  "counters": {
+    "derp_data_bytes": 0,
+    "relay_blocked_packets": 8,
+    "direct_only": true
+  },
+  "markers": [
+    "pake_confirmed"
+  ],
+  "role": "rx",
+  "croc_version": "11.6.5-ratatoss.direct.1",
+  "croc_sha256": "a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747",
+  "rendezvous": "1.getcroc.com:9009",
+  "started_at": "2026-11-30T08:55:02.002+00:00",
+  "finished_at": "2026-11-30T08:55:27.724+00:00",
+  "elapsed_ms": 25722,
+  "fixture_name": "a-32mib.bin",
+  "fixture_bytes": 33554432,
+  "fixture_sha256": "25716462de562377f7c3b37dc26507d5cce2d66338af3cc3b415b956b4c2ec8a",
+  "status": "pass"
+}
