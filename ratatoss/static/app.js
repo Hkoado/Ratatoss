@@ -419,7 +419,7 @@
           const control = element("button", decision === "CONFIRM" ? "rt-button rt-button-primary" : "rt-button", label);
           control.type = "button";
           control.addEventListener("click", () => act(
-            () => post("/api/device-pairing/decision", { decision }).then(renderDirect),
+            () => post("/api/device-pairing/decision", { session: session.id, decision }).then(renderDirect),
             decision === "CONFIRM" ? "Đã xác nhận. Chờ máy kia." : "Đã từ chối ghép.",
           ));
           box.append(control);
@@ -432,7 +432,8 @@
     if (!directTerminal.includes(session.status)) {
       const cancel = element("button", "rt-button", "Hủy phiên ghép");
       cancel.type = "button";
-      cancel.addEventListener("click", () => act(() => post("/api/device-pairing/cancel").then(renderDirect),
+      cancel.addEventListener("click", () => act(
+        () => post("/api/device-pairing/cancel", { session: session.id }).then(renderDirect),
         "Đã hủy phiên ghép."));
       box.append(cancel);
     }

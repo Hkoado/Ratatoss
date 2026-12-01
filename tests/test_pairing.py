@@ -181,14 +181,17 @@ class Fixture(unittest.TestCase):
         self.channel = Rendezvous()
         self.clock = Clock()
         self.a = self.node("A", 11)
-        self.b = self.node("B", 12)
+        # Each Node runs on its own clock, so one side can expire before the other.
+        self.b_clock = Clock()
+        self.b = self.node("B", 12, clock=self.b_clock)
 
-    def node(self, name, region, data=None):
+    def node(self, name, region, data=None, clock=None):
         data = data or self.root / name
         load_or_create_identity(data)
         identity = pin_derp_home_region(data, region)
         initialize_database(data / NODE_DATABASE_NAME, "node")
-        manager = PairingManager(data, self.channel, FakeLinkHost(self.network, identity), clock_ms=self.clock)
+        manager = PairingManager(data, self.channel, FakeLinkHost(self.network, identity),
+                                 clock_ms=clock or self.clock)
         self.addCleanup(manager.close)
         return manager
 
@@ -204,6 +207,12 @@ class Fixture(unittest.TestCase):
 
     def until(self, manager, status):
         return wait_for(lambda: (self.session(manager) or {}).get("status") == status and self.session(manager))
+
+    def decide(self, manager, decision):
+        return manager.decide(self.session(manager)["id"], decision)
+
+    def cancel(self, manager):
+        return manager.cancel(self.session(manager)["id"])
 
     def exchange(self):
         code = self.a.open("Máy A")["session"]["code"]
@@ -263,10 +272,10 @@ class PairingFlowTests(Fixture):
         self.assertIn(self.b.identity.dial_public, self.a.link_host.link.allowed)
         self.assertEqual(self.a.link_host.link.services, {PAIRING_PORT: self.a._server.port})
 
-        self.b.decide("CONFIRM")
+        self.decide(self.b, "CONFIRM")
         time.sleep(0.3)
         self.assertEqual(self.session(self.b)["status"], "CONFIRM")  # waits for A
-        self.a.decide("CONFIRM")
+        self.decide(self.a, "CONFIRM")
         self.until(self.a, "ACTIVE")
         self.until(self.b, "ACTIVE")
         a_pair, = self.pairs(self.a)
@@ -281,8 +290,8 @@ class PairingFlowTests(Fixture):
 
     def test_opener_confirming_first_also_activates(self):
         self.exchange()
-        self.a.decide("CONFIRM")
-        self.b.decide("CONFIRM")
+        self.decide(self.a, "CONFIRM")
+        self.decide(self.b, "CONFIRM")
         self.until(self.a, "ACTIVE")
         self.until(self.b, "ACTIVE")
 
@@ -296,8 +305,8 @@ class PairingFlowTests(Fixture):
         def ask(session, host, port, decision):
             if decision == "PENDING" and not raced:
                 raced.append(True)
-                self.b.decide("CONFIRM")
-                self.a.decide("CONFIRM")
+                self.decide(self.b, "CONFIRM")
+                self.decide(self.a, "CONFIRM")
             return original(session, host, port, decision)
 
         self.b._ask_opener = ask
@@ -306,16 +315,94 @@ class PairingFlowTests(Fixture):
         self.assertTrue(raced)
         self.assertEqual([pair.state for pair in self.pairs(self.a)], ["ACTIVE"])
 
+    def test_opener_that_expired_never_lets_the_joiner_activate(self):
+        # A confirmed, then expired before B confirmed. A's answer must report the expiry,
+        # not its old CONFIRM, or B would store a pair A never stored.
+        self.exchange()
+        self.decide(self.a, "CONFIRM")
+        self.clock.now += PAIRING_TTL_MS
+        self.until(self.a, "EXPIRED")
+        session = self.a._current
+        sid = session.sid
+        answer = self.a.peer_decision({"session": sid, "decision": "CONFIRM",
+                                       "mac": pairing._mac(session.secret, "decision", sid, "CONFIRM")})
+        self.assertEqual(answer["opener_state"], "EXPIRED")
+        self.decide(self.b, "CONFIRM")
+        time.sleep(1.5)
+        self.assertEqual(self.session(self.b)["status"], "CONFIRM")  # never ACTIVE
+        self.b_clock.now += PAIRING_TTL_MS
+        self.until(self.b, "EXPIRED")
+        self.assertEqual(self.pairs(self.a), [])
+        self.assertEqual(self.pairs(self.b), [])
+
+    def test_joiner_fails_when_the_opener_cannot_store_the_pair(self):
+        connection = open_database(self.a.data_dir / NODE_DATABASE_NAME, "node")
+        with connection:  # another device already holds B's dial key on A
+            connection.execute(
+                "INSERT INTO pairs (device_id, display_name, listen_public_key, dial_public_key, derp_home_region, "
+                "state, paired_at_ms, revoked_at_ms) VALUES (?, 'Khác', ?, ?, 1, 'ACTIVE', 1, NULL)",
+                ("0b5f4d4e-1f35-4c1e-9a52-3d9e1f7c2a11", "nodekey:" + "c" * 64, self.b.identity.dial_public),
+            )
+        connection.close()
+        self.exchange()
+        self.decide(self.a, "CONFIRM")
+        self.decide(self.b, "CONFIRM")
+        self.assertEqual(self.until(self.a, "FAILED")["error"]["code"], "KEY_CONFLICT")
+        self.assertEqual(self.until(self.b, "FAILED")["error"]["code"], "PAIRING_PEER_FAILED")
+        self.assertEqual(self.pairs(self.b), [])
+
+    def test_a_late_action_from_an_old_view_never_touches_a_newer_session(self):
+        old = self.a.open("Máy A")["session"]["id"]
+        self.a.cancel(old)
+        self.exchange()
+        for action in (lambda: self.a.decide(old, "CONFIRM"), lambda: self.a.cancel(old)):
+            with self.assertRaises(PairingError) as error:
+                action()
+            self.assertEqual(error.exception.code, "PAIRING_NOT_FOUND")
+        current = self.session(self.a)
+        self.assertNotEqual(current["id"], old)
+        self.assertEqual((current["status"], current["local_decision"]), ("CONFIRM", "PENDING"))
+
+    def test_allow_list_updates_apply_in_order(self):
+        # A stale update reads the pairs while B is still ACTIVE, then stalls before writing.
+        # The unpair that follows must not be overwritten by that stale list.
+        self.exchange()
+        self.decide(self.a, "CONFIRM")
+        self.decide(self.b, "CONFIRM")
+        self.until(self.a, "ACTIVE")
+        self.until(self.b, "ACTIVE")
+        link = self.a.link_host.link
+        original, entered, release = link.set_allowed, threading.Event(), threading.Event()
+
+        def stalled(keys):
+            if threading.current_thread().name == "stale-sync":
+                entered.set()
+                release.wait(5)
+            original(keys)
+
+        link.set_allowed = stalled
+        stale = threading.Thread(target=self.a._sync_allowed, name="stale-sync")
+        stale.start()
+        self.assertTrue(entered.wait(5))
+        unpair = threading.Thread(target=self.a.revoke, args=(self.b.identity.device_id,))
+        unpair.start()
+        time.sleep(0.3)
+        release.set()
+        stale.join(5)
+        unpair.join(5)
+        self.assertEqual([pair.state for pair in self.pairs(self.a)], ["REVOKED"])
+        self.assertNotIn(self.b.identity.dial_public, link.allowed)
+
     def test_either_side_rejecting_ends_the_session_on_both(self):
         for rejecter in ("opener", "joiner"):
             with self.subTest(rejecter=rejecter):
                 self.exchange()
                 if rejecter == "opener":
-                    self.b.decide("CONFIRM")
-                    self.a.decide("REJECT")
+                    self.decide(self.b, "CONFIRM")
+                    self.decide(self.a, "REJECT")
                 else:
-                    self.a.decide("CONFIRM")
-                    self.b.decide("REJECT")
+                    self.decide(self.a, "CONFIRM")
+                    self.decide(self.b, "REJECT")
                 self.until(self.a, "REJECTED")
                 self.until(self.b, "REJECTED")
                 self.assertEqual(self.pairs(self.a), [])
@@ -356,7 +443,7 @@ class PairingFlowTests(Fixture):
 
     def test_confirmation_must_happen_within_the_ttl(self):
         self.exchange()
-        self.b.decide("CONFIRM")
+        self.decide(self.b, "CONFIRM")
         self.clock.now += PAIRING_TTL_MS
         self.until(self.a, "EXPIRED")
         wait_for(lambda: self.session(self.b)["status"] in ("EXPIRED", "REJECTED"))
@@ -372,14 +459,14 @@ class PairingFlowTests(Fixture):
 
     def test_already_paired_devices_cannot_pair_again_until_revoked(self):
         self.exchange()
-        self.a.decide("CONFIRM")
-        self.b.decide("CONFIRM")
+        self.decide(self.a, "CONFIRM")
+        self.decide(self.b, "CONFIRM")
         self.until(self.b, "ACTIVE")
         code = self.a.open("Máy A")["session"]["code"]
         self.b.join(code, "Máy B")
         self.assertEqual(self.until(self.b, "FAILED")["error"]["code"], "ALREADY_PAIRED")
 
-        self.a.cancel()
+        self.cancel(self.a)
         device = self.b.identity.device_id
         state = self.a.revoke(device)
         self.assertEqual(state["pairs"][0]["state"], "REVOKED")
@@ -391,8 +478,8 @@ class PairingFlowTests(Fixture):
 
         self.b.revoke(self.a.identity.device_id)
         self.exchange()
-        self.a.decide("CONFIRM")
-        self.b.decide("CONFIRM")
+        self.decide(self.a, "CONFIRM")
+        self.decide(self.b, "CONFIRM")
         self.until(self.a, "ACTIVE")
         self.assertEqual([pair.state for pair in self.pairs(self.a)], ["ACTIVE"])
 
@@ -423,7 +510,7 @@ class PairingFlowTests(Fixture):
     def test_cancel_before_a_joiner_arrives(self):
         code = self.a.open("Máy A")["session"]["code"]
         wait_for(lambda: code in self.channel.waiting)
-        self.assertEqual(self.a.cancel()["session"]["status"], "CANCELED")
+        self.assertEqual(self.cancel(self.a)["session"]["status"], "CANCELED")
         wait_for(lambda: code not in self.channel.waiting)
         self.b.join(code, "Máy B")
         self.until(self.b, "FAILED")
@@ -434,9 +521,9 @@ class PairingFlowTests(Fixture):
                 self.a.open(name)
             self.assertEqual(error.exception.code, "INVALID_NAME")
         with self.assertRaises(PairingError):
-            self.a.decide("CONFIRM")
+            self.a.decide("0" * 16, "CONFIRM")
         with self.assertRaises(PairingError):
-            self.a.decide("MAYBE")
+            self.a.decide("0" * 16, "MAYBE")
 
 
 class NodeApiTests(Fixture):
@@ -469,8 +556,9 @@ class NodeApiTests(Fixture):
         for browser in (a, b):
             wait_for(lambda browser=browser: browser.request("GET", "/api/device-pairing")[1]["session"]["status"]
                      == "CONFIRM")
-        b.post("/api/device-pairing/decision", {"decision": "CONFIRM"})
-        a.post("/api/device-pairing/decision", {"decision": "CONFIRM"})
+        for browser in (b, a):
+            shown = browser.request("GET", "/api/device-pairing")[1]["session"]["id"]
+            browser.post("/api/device-pairing/decision", {"session": shown, "decision": "CONFIRM"})
         status = wait_for(lambda: a.request("GET", "/api/device-pairing")[1]["pairs"])
         self.assertEqual(status[0]["state"], "ACTIVE")
         device = status[0]["device_id"]
@@ -487,7 +575,8 @@ class NodeApiTests(Fixture):
         error = a.post("/api/device-pairing/join", {"code": "nope", "display_name": "Máy A"}, want=400)["error"]
         self.assertEqual(error["code"], "PAIRING_INVALID_CODE")
         self.assertTrue(error["message"])
-        a.post("/api/device-pairing/decision", {"decision": "CONFIRM"}, want=409)
+        a.post("/api/device-pairing/decision", {"session": "0" * 16, "decision": "CONFIRM"}, want=409)
+        a.post("/api/device-pairing/decision", {"decision": "CONFIRM"}, want=400)
 
         missing = self.serve(None)
         status, body, _ = missing.request("GET", "/api/device-pairing")

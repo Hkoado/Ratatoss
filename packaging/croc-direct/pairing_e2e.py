@@ -47,6 +47,14 @@ def wait(manager, statuses, timeout=WAIT_S):
     raise TimeoutError(f"pairing did not reach {statuses}")
 
 
+def decide(manager, decision):
+    return manager.decide(manager.state()["session"]["id"], decision)
+
+
+def cancel(manager):
+    return manager.cancel(manager.state()["session"]["id"])
+
+
 def stored(manager):
     connection = open_database(manager.data_dir / NODE_DATABASE_NAME, "node")
     try:
@@ -72,8 +80,8 @@ def pair(a, b, decide_a="CONFIRM"):
     b.join(shown, "Máy B")
     a_view, b_view = wait(a, {"CONFIRM"}), wait(b, {"CONFIRM"})
     exchanged_ms = round((time.monotonic() - started) * 1000)
-    b.decide("CONFIRM")
-    a.decide(decide_a)
+    decide(b, "CONFIRM")
+    decide(a, decide_a)
     final = {"ACTIVE", "REJECTED", "FAILED", "EXPIRED"}
     return (a_view["digits"] == b_view["digits"], wait(a, final), wait(b, final), exchanged_ms,
             round((time.monotonic() - started) * 1000))
@@ -132,7 +140,7 @@ def run(croc: Path, link: Path, work: Path, relay: str) -> dict:
         b.join(same_room, "Máy B")
         a_fail, b_fail = wait(a, {"FAILED"}), wait(b, {"FAILED"})
         next_code = a.open("Máy A")["session"]["code"]
-        a.cancel()
+        cancel(a)
         cases["wrong-code"] = {
             "ok": b_other["error"]["code"] == "PAIRING_CODE_FAILED"
             and (a_waiting["status"], a_waiting.get("code")) == ("WAITING_PEER", shown)

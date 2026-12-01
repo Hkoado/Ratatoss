@@ -53,6 +53,9 @@ PEER_REQUEST_TIMEOUT_S = 10.0
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _CODE_ALIASES = str.maketrans({"O": "0", "I": "1", "L": "1"})
 _DECISIONS = ("PENDING", "CONFIRM", "REJECT")
+# What the opener reports back: its own pending decision, or the session's outcome.
+# ACTIVE means the opener has stored the pair.
+_OPENER_STATES = ("PENDING", "CONFIRM", "REJECT", "ACTIVE", "EXPIRED", "FAILED")
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 TERMINAL = frozenset({"ACTIVE", "REJECTED", "EXPIRED", "FAILED", "CANCELED"})
 
@@ -71,6 +74,7 @@ MESSAGES = {
     "NOT_ACTIVE": "Cặp ghép này không còn hiệu lực.",
     "INVALID_NAME": "Tên thiết bị cần 1–64 ký tự in được.",
     "PAIRING_INVALID_DECISION": "Quyết định phải là xác nhận hoặc từ chối.",
+    "PAIRING_PEER_FAILED": "Máy kia không lưu được cặp ghép. Hãy thử ghép lại.",
 }
 
 
@@ -258,6 +262,9 @@ class Session:
     code: str | None = field(default=None, repr=False)
     secret: bytes | None = field(default=None, repr=False)
     status: str = "WAITING_PEER"
+    # Public handle the UI sends back with a decision or cancel, so a late click from an
+    # old tab never lands on a newer session with another peer and other digits.
+    handle: str = field(default_factory=lambda: secrets.token_hex(8))
     error: str | None = None
     peer: PeerCard | None = None
     digits: str | None = None
@@ -270,7 +277,7 @@ class Session:
         return None if self.secret is None else session_id(self.secret)
 
     def view(self) -> dict:
-        view = {"role": self.role, "status": self.status, "expires_at_ms": self.expires_at_ms,
+        view = {"id": self.handle, "role": self.role, "status": self.status, "expires_at_ms": self.expires_at_ms,
                 "local_decision": self.local_decision, "peer_decision": self.peer_decision}
         if self.status == "WAITING_PEER" and self.role == "opener":
             view["code"] = self.code
@@ -338,6 +345,9 @@ class PairingManager:
         self._recent: dict[str, Session] = {}
         self._operation = threading.Lock()
         self._configured_link = None
+        # Snapshot and write of the allow-list happen together, so an older snapshot
+        # can never overwrite a newer one (for example after an unpair).
+        self._allow_lock = threading.RLock()
         self._server = _PeerServer(self)
         self._closed = False
 
@@ -373,24 +383,25 @@ class PairingManager:
         A finished opener session stays reachable until it expires so the joiner can
         still learn the outcome; the pairing endpoint is the only service it reaches.
         """
-        if link is None:
-            if self._configured_link is None:
-                return
-            link = self._link()
-        connection = self._db()
-        try:
-            keys = {pair.dial_public_key for pair in list_pairs(connection) if pair.state == "ACTIVE"}
-        finally:
-            connection.close()
-        with self._lock:
-            now = self.clock_ms()
-            for session in (self._current, *self._recent.values()):
-                # An ACTIVE pair is admitted through the pair table, so unpairing removes it.
-                if (session is not None and session.role == "opener" and session.peer is not None
-                        and now < session.expires_at_ms and session.status != "ACTIVE"
-                        and session.status in ("CONFIRM", *TERMINAL)):
-                    keys.add(session.peer.dial_public_key)
-        link.set_allowed(keys)
+        with self._allow_lock:
+            if link is None:
+                if self._configured_link is None:
+                    return
+                link = self._link()
+            connection = self._db()
+            try:
+                keys = {pair.dial_public_key for pair in list_pairs(connection) if pair.state == "ACTIVE"}
+            finally:
+                connection.close()
+            with self._lock:
+                now = self.clock_ms()
+                for session in (self._current, *self._recent.values()):
+                    # An ACTIVE pair is admitted through the pair table, so unpairing removes it.
+                    if (session is not None and session.role == "opener" and session.peer is not None
+                            and now < session.expires_at_ms and session.status != "ACTIVE"
+                            and session.status in ("CONFIRM", *TERMINAL)):
+                        keys.add(session.peer.dial_public_key)
+            link.set_allowed(keys)
 
     # -- local API --
     def state(self) -> dict:
@@ -438,13 +449,14 @@ class PairingManager:
         threading.Thread(target=self._run_joiner, args=(session,), daemon=True).start()
         return self.state()
 
-    def decide(self, decision: str) -> dict:
+    def decide(self, handle: str, decision: str) -> dict:
         if decision not in ("CONFIRM", "REJECT"):
             raise PairingError("PAIRING_INVALID_DECISION", 400)
         with self._lock:
             self._expire_locked()
             session = self._current
-            if session is None or session.status != "CONFIRM" or session.local_decision != "PENDING":
+            if (session is None or not hmac.compare_digest(session.handle, str(handle))
+                    or session.status != "CONFIRM" or session.local_decision != "PENDING"):
                 raise PairingError("PAIRING_NOT_FOUND")
             session.local_decision = decision
             if session.role == "opener":
@@ -452,10 +464,12 @@ class PairingManager:
             self._changed.notify_all()
         return self.state()
 
-    def cancel(self) -> dict:
+    def cancel(self, handle: str) -> dict:
         with self._lock:
             session = self._current
-            if session is not None and session.status not in TERMINAL:
+            if session is None or not hmac.compare_digest(session.handle, str(handle)):
+                raise PairingError("PAIRING_NOT_FOUND")
+            if session.status not in TERMINAL:
                 if session.status == "CONFIRM" and session.role == "joiner":
                     # The poll loop tells the opener, then ends the session as REJECTED.
                     session.local_decision = "REJECT"
@@ -658,18 +672,22 @@ class PairingManager:
                 decision = session.local_decision
             answer = self._ask_opener(session, host, port, decision)
             with self._lock:
+                # The TTL is checked again: an answer that arrives after expiry changes nothing.
+                self._expire_locked()
                 if session.status in TERMINAL:
                     return
                 if answer is not None:
-                    session.peer_decision = answer
-                if decision == "REJECT" and answer is not None:
-                    self._finish_locked(session, "REJECTED")
-                elif session.peer_decision == "REJECT":
-                    self._finish_locked(session, "REJECTED")
-                elif decision == "CONFIRM" and answer == "CONFIRM":
-                    # Only the answer to a request that carried our CONFIRM counts: the
-                    # opener recorded it and activated before answering, so both sides agree.
+                    session.peer_decision = "CONFIRM" if answer == "ACTIVE" else (
+                        answer if answer in _DECISIONS else session.peer_decision)
+                if answer == "ACTIVE" and decision == "CONFIRM":
+                    # The opener stored the pair after hearing this very CONFIRM.
                     self._activate_locked(session)
+                elif answer == "EXPIRED":
+                    self._finish_locked(session, "EXPIRED")
+                elif answer == "FAILED":
+                    self._finish_locked(session, "FAILED", "PAIRING_PEER_FAILED")
+                elif answer == "REJECT" or (decision == "REJECT" and answer is not None):
+                    self._finish_locked(session, "REJECTED")
                 if session.status not in TERMINAL:
                     self._changed.wait(timeout=POLL_INTERVAL_S)
 
@@ -686,8 +704,8 @@ class PairingManager:
             if response.status != 200:
                 return None
             answer = json.loads(data)
-            opener = answer["opener_decision"]
-            if opener not in _DECISIONS or not hmac.compare_digest(
+            opener = answer["opener_state"]
+            if opener not in _OPENER_STATES or not hmac.compare_digest(
                 answer["mac"], _mac(session.secret, "answer", sid, decision, opener)
             ):
                 return None
@@ -712,10 +730,10 @@ class PairingManager:
                 session.peer_decision = decision
                 self._settle_opener_locked(session)
                 self._changed.notify_all()
-            opener = session.local_decision
-            if session.status == "EXPIRED" and opener == "PENDING":
-                opener = "REJECT"
-            return {"opener_decision": opener, "mac": _mac(session.secret, "answer", sid, decision, opener)}
+            # Report what is actually stored, never a stale local decision.
+            opener = {"ACTIVE": "ACTIVE", "REJECTED": "REJECT", "CANCELED": "REJECT", "EXPIRED": "EXPIRED",
+                      "FAILED": "FAILED"}.get(session.status, session.local_decision)
+            return {"opener_state": opener, "mac": _mac(session.secret, "answer", sid, decision, opener)}
 
 
 class _PeerServer:

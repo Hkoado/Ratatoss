@@ -285,9 +285,10 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
                   lambda _p, body: pairing.open(body["display_name"]))
     pairing_route("/api/device-pairing/join", "POST", {"code": str, "display_name": str},
                   lambda _p, body: pairing.join(body["code"], body["display_name"]))
-    pairing_route("/api/device-pairing/decision", "POST", {"decision": str},
-                  lambda _p, body: pairing.decide(body["decision"]))
-    pairing_route("/api/device-pairing/cancel", "POST", None, lambda _p, _b: pairing.cancel())
+    pairing_route("/api/device-pairing/decision", "POST", {"session": str, "decision": str},
+                  lambda _p, body: pairing.decide(body["session"], body["decision"]))
+    pairing_route("/api/device-pairing/cancel", "POST", {"session": str},
+                  lambda _p, body: pairing.cancel(body["session"]))
     pairing_route("/api/device-pairs/{device_id}/revoke", "POST", None, revoke_device)
 
     action("/api/enroll", {"enrollment_code": str, "display_name": str}, enroll)
