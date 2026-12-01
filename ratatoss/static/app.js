@@ -378,6 +378,97 @@
     setTimeout(refresh, 1000);
   }
 
+  const directStatus = {
+    WAITING_PEER: "Đang chờ máy kia nhập mã",
+    EXCHANGING: "Đang trao thông tin ghép",
+    CONFIRM: "So sáu chữ số trên hai máy rồi xác nhận",
+    ACTIVE: "Đã ghép",
+    REJECTED: "Đã từ chối",
+    EXPIRED: "Đã hết hạn",
+    FAILED: "Không ghép được",
+    CANCELED: "Đã hủy",
+  };
+  const directTerminal = ["ACTIVE", "REJECTED", "EXPIRED", "FAILED", "CANCELED"];
+
+  function pairingName() {
+    const name = $("ten-ghep").value.trim();
+    if (!name) throw new Error("Nhập tên thiết bị này trước.");
+    return name;
+  }
+
+  function renderDirectSession(session) {
+    const box = $("phien-ghep");
+    box.replaceChildren();
+    if (!session) return;
+    box.append(element("p", null, directStatus[session.status] || session.status));
+    if (session.code) {
+      box.append(element("p", null, "Gửi mã này cho máy kia:"), element("code", "rt-code", session.code));
+    }
+    if (session.peer) {
+      const facts = element("dl", "rt-facts");
+      facts.append(
+        element("dt", null, "Máy kia"), element("dd", null, session.peer.display_name),
+        element("dt", null, "Mã nhận diện"), element("dd", null, session.peer.identity_code),
+      );
+      if (session.digits) facts.append(element("dt", null, "Sáu chữ số đối chiếu"), element("dd", "rt-code", session.digits));
+      box.append(facts);
+    }
+    if (session.status === "CONFIRM") {
+      if (session.local_decision === "PENDING") {
+        for (const [label, decision] of [["Xác nhận", "CONFIRM"], ["Từ chối", "REJECT"]]) {
+          const control = element("button", decision === "CONFIRM" ? "rt-button rt-button-primary" : "rt-button", label);
+          control.type = "button";
+          control.addEventListener("click", () => act(
+            () => post("/api/device-pairing/decision", { session: session.id, decision }).then(renderDirect),
+            decision === "CONFIRM" ? "Đã xác nhận. Chờ máy kia." : "Đã từ chối ghép.",
+          ));
+          box.append(control);
+        }
+      } else if (session.local_decision === "CONFIRM") {
+        box.append(element("p", "rt-hint", "Đã xác nhận trên máy này. Chờ máy kia."));
+      }
+    }
+    if (session.error?.message) box.append(element("p", "rt-hint", session.error.message));
+    if (!directTerminal.includes(session.status)) {
+      const cancel = element("button", "rt-button", "Hủy phiên ghép");
+      cancel.type = "button";
+      cancel.addEventListener("click", () => act(
+        () => post("/api/device-pairing/cancel", { session: session.id }).then(renderDirect),
+        "Đã hủy phiên ghép."));
+      box.append(cancel);
+    }
+  }
+
+  function renderDirect(state) {
+    $("ghep-truc-tiep").hidden = false;
+    renderDirectSession(state.session);
+    const list = $("cap-ghep-truc-tiep");
+    list.replaceChildren();
+    for (const pair of state.pairs.filter((item) => item.state === "ACTIVE")) {
+      const item = element("li");
+      item.append(element("strong", null, pair.display_name), ` · ${pair.identity_code} · Đã ghép `);
+      const revoke = element("button", "rt-button", "Hủy ghép");
+      revoke.type = "button";
+      revoke.addEventListener("click", () => act(
+        () => post(`/api/device-pairs/${pair.device_id}/revoke`).then(renderDirect), "Đã hủy ghép thiết bị.",
+      ));
+      item.append(revoke);
+      list.append(item);
+    }
+    if (!list.children.length) list.append(element("li", "rt-hint", "Chưa ghép trực tiếp với thiết bị nào."));
+  }
+
+  async function refreshDirect() {
+    try {
+      const response = await fetch("/api/device-pairing", { credentials: "same-origin" });
+      if (response.ok) renderDirect(await response.json());
+      else $("ghep-truc-tiep").hidden = true;
+    } catch {
+      // The next poll retries; the main status line reports a stopped Node.
+    }
+    setTimeout(refreshDirect, 1000);
+  }
+
   async function act(operation, done) {
     const status = $("trang-thai");
     status.dataset.sticky = "1";
@@ -404,6 +495,17 @@
       const form = new FormData(event.target);
       act(() => post("/api/pairs/claim", { pair_code: form.get("pair_code") }), "Đã nhập mã ghép.");
       event.target.reset();
+    });
+    $("tao-ma-ghep").addEventListener("click", () => act(
+      () => post("/api/device-pairing/open", { display_name: pairingName() }).then(renderDirect),
+      "Đã tạo mã ghép.",
+    ));
+    $("nhap-ma-ghep").addEventListener("submit", (event) => {
+      event.preventDefault();
+      const form = event.target;
+      act(() => post("/api/device-pairing/join", {
+        code: new FormData(form).get("code"), display_name: pairingName(),
+      }).then((state) => { form.reset(); renderDirect(state); }), "Đang ghép với máy kia.");
     });
     const sendForm = $("tao-luot-gui");
     const input = sendForm.elements.file;
@@ -471,5 +573,6 @@
     session().catch(() => {});
     loadIdentity();
     refresh();
+    refreshDirect();
   });
 })();

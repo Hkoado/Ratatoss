@@ -135,6 +135,24 @@
           </form>
           <ul id="danh-sach-ghep" class="rt-list"></ul>
         </div>
+        <div id="ghep-truc-tiep" class="rt-card rt-stack" hidden>
+          <h2>Ghép trực tiếp</h2>
+          <p class="rt-hint">Không cần máy điều phối chung. Một máy tạo mã, máy kia nhập mã trong 10 phút. Hai người so cùng sáu chữ số rồi mới xác nhận.</p>
+          <label class="rt-field">
+            Tên thiết bị này <input class="rt-input" id="ten-ghep" required maxlength="64" autocomplete="off">
+          </label>
+          <button class="rt-button rt-button-primary" type="button" id="tao-ma-ghep">Tạo mã ghép</button>
+          <form id="nhap-ma-ghep" class="rt-stack">
+            <label class="rt-field">
+              Mã ghép từ máy kia
+              <input class="rt-input" name="code" required autocomplete="off" spellcheck="false" placeholder="ABCD-EFGH-JKMN">
+            </label>
+            <button class="rt-button" type="submit">Ghép với máy kia</button>
+          </form>
+          <div id="phien-ghep" class="rt-stack" aria-live="polite"></div>
+          <h3>Thiết bị đã ghép trực tiếp</h3>
+          <ul id="cap-ghep-truc-tiep" class="rt-list"></ul>
+        </div>
       </section>
 
       <section class="view" id="gui" aria-labelledby="gui-tieu-de" hidden>

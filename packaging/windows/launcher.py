@@ -101,7 +101,8 @@ def run_node(ipc):
             port = bind_loopback(listener, settings.port)
             bundle = Path(sys.executable).parent
             app = prepare_node(settings, port, bundled_croc=bundle / "croc.exe",
-                               bundled_direct_croc=bundle / "croc-direct.exe")
+                               bundled_direct_croc=bundle / "croc-direct.exe",
+                               bundled_link=bundle / "ratatoss-link.exe")
             server = uvicorn.Server(uvicorn.Config(
                 app, loop="asyncio", http="h11", proxy_headers=False, log_config=None, access_log=False,
             ))
