@@ -21,7 +21,10 @@ function Get-NodePort {
     while ((Get-Date) -lt $deadline) {
         $ids = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($inst, 'OrdinalIgnoreCase') } | ForEach-Object Id)
         $l = @(Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -ErrorAction SilentlyContinue | Where-Object { $ids -contains $_.OwningProcess })
-        if ($l.Count -gt 0) { return @{ port = $l[0].LocalPort; listeners = $l.Count } }
+        # Since #118 the Node also listens on loopback for the pairing peer server (POST only).
+        # The web UI is the listener whose health endpoint answers 200.
+        $ui = @($l | Where-Object { (& curl.exe --noproxy '*' -s -o NUL -w '%{http_code}' "http://127.0.0.1:$($_.LocalPort)/api/health") -eq '200' })
+        if ($ui.Count -gt 0) { return @{ port = $ui[0].LocalPort; listeners = $ui.Count; loopback_listeners = $l.Count } }
         Start-Sleep -Milliseconds 500
     }
     throw 'Node did not listen within 40 s'
@@ -45,7 +48,7 @@ $res.elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.Window
 try {
     # 1. Install and shortcuts
     $res.install_exit = Install-Candidate 'setup-1'
-    $res.files = @('Ratatoss.exe', 'Ratatoss-Terminal.exe', 'croc.exe', 'croc-direct.exe') | Where-Object { Test-Path (Join-Path $inst $_) }
+    $res.files = @('Ratatoss.exe', 'Ratatoss-Terminal.exe', 'croc.exe', 'croc-direct.exe', 'ratatoss-link.exe') | Where-Object { Test-Path (Join-Path $inst $_) }
     $shell = New-Object -ComObject WScript.Shell
     $res.shortcuts = @('Ratatoss.lnk', 'Ratatoss Terminal.lnk') | ForEach-Object {
         $lnk = Join-Path $menu $_
