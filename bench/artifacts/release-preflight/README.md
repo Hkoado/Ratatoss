@@ -7,7 +7,7 @@ Hồ sơ đầu vào của [#13](https://github.com/Hkoado/Ratatoss/issues/13). 
 | Phép kiểm | Trạng thái | Còn thiếu |
 | --- | --- | --- |
 | `clean-windows-11-x64` | `pass` | Windows 11 Pro x64 23H2 build 22631.6199, bản Ratatoss cài mới tách biệt và có khôi phục bản cũ. Xem [environment-2026-12-01.json](environment-2026-12-01.json) |
-| `installer-candidate` | `pass` | 6 ca đạt với installer `73b3e86e…30f3`. Ca offline bỏ theo quyết định của chủ dự án. Xem [Ca nghiệm thu](#ca-nghiệm-thu--2026-12-01) |
+| `installer-candidate` | `pass` | 6 ca đạt với installer `86c46856…2b3b` của ứng viên `dc219fa`. Ca offline bỏ theo quyết định của chủ dự án. Xem [Ca nghiệm thu ứng viên `dc219fa`](#ca-nghiệm-thu-ứng-viên-dc219fa--2026-12-01). Kết quả của ứng viên `41e3a36` giữ ở [Ca nghiệm thu](#ca-nghiệm-thu--2026-12-01) |
 
 **Quyết định của chủ dự án ngày 2026-12-01:** môi trường nghiệm thu không cần máy Windows sạch hoàn toàn, chỉ cần một bản Ratatoss cài mới và tách biệt với bản đang có trên máy. Bỏ ca offline. Hai điều kiện dưới đây được áp dụng theo quyết định này.
 
@@ -57,3 +57,46 @@ Máy đã có Python và một bản Ratatoss lab cũ cùng `AppId`. Bộ cài k
 | Chạy offline | Bỏ theo quyết định của chủ dự án |
 
 Ca Terminal đưa phím qua stdin, nên dùng menu đọc số theo dòng. Menu phím mũi tên trong cửa sổ console, bước xác nhận tắt và event dừng được kiểm bằng unit test. Ca cài đè dùng lại cùng bộ cài; chủ dự án chấp nhận cách này vì hai lần cài dùng tệp giống hệt nhau.
+
+## Ứng viên `dc219fa` · #125
+
+Build ngày 2026-12-01 từ `main` tại `dc219fa` (sau #116, #118 và #119), theo [recipe bộ cài](../../../packaging/windows/README.md#build). Ứng viên này thêm sidecar `ratatoss-link.exe` và luồng ghép thiết bị trực tiếp. `croc-direct.exe` và `ratatoss-link.exe` lấy từ artifact `croc-direct-binaries` của workflow Croc direct-only trên cùng commit. Manifest đầy đủ: [candidate-dc219fa.manifest.json](candidate-dc219fa.manifest.json).
+
+| Mục | Giá trị |
+| --- | --- |
+| Installer | `Ratatoss-Setup-0.1.0-win-x64.exe` |
+| SHA-256 installer | `86c468565721ea8129df43c72eb5d5ca2766293259e21fcc21aa0ec0ee322b3b` |
+| Authenticode | `NotSigned` |
+| Croc gốc | 11.6.5, `croc.exe` SHA-256 `1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e` |
+| Croc direct-only | `11.6.5-ratatoss.direct.1`, `croc-direct.exe` SHA-256 `cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944` |
+| `ratatoss-link` | `1.0.0-ratatoss.1`, `ratatoss-link.exe` SHA-256 `52467015b9da8ca49fd6939af95afa517cde438c5705148bfd1a4b018540cb58` |
+| Công cụ build | Python 3.14.2, Inno Setup 6.7.4, Windows 11 x64 build 22631 |
+
+Recipe đã so digest của archive Croc, `croc-direct.exe` và `ratatoss-link.exe` với pin, rồi đọc phiên bản của từng binary. Trên máy build, chạy `Ratatoss.exe` từ bản `onedir` với thư mục dữ liệu tạm: trang chính trả 200 và `GET /api/device-pairing` trả `{"session":null,"pairs":[]}`, tức bản đóng gói đã có đủ Croc và `ratatoss-link` để ghép thiết bị.
+
+`readiness.json` trỏ tới ứng viên này: `installer-candidate` dùng manifest và kết quả ca cài của `dc219fa`.
+
+### Ca nghiệm thu ứng viên `dc219fa` · 2026-12-01
+
+Chạy [host-cases.ps1](host-cases.ps1) với đúng installer `86c46856…2b3b` trên cùng máy build Windows 11 Pro x64 (build 22631), bằng tài khoản không nâng quyền. Script cất rồi khôi phục dữ liệu, mục gỡ cài đặt và shortcut của bản Ratatoss sẵn có như lần trước. Kết quả gốc: [host-cases-dc219fa.json](host-cases-dc219fa.json).
+
+Script đo SHA-256 của tệp được truyền vào bằng `Get-FileHash`, đối chiếu với [manifest ứng viên](candidate-dc219fa.manifest.json) trước lần cài đầu và dừng nếu lệch. Digest đo được nằm ở mục `installer` trong kết quả gốc, khớp manifest. Mỗi lần dò `/api/health` có `--max-time 2`, để một listener nhận kết nối mà không trả lời không giữ vòng dò quá hạn 40 giây. Kết quả trong bảng là lần chạy lại sau hai thay đổi này.
+
+Script được sửa hai chỗ. Từ #118, Node mở thêm một listener loopback cho server ghép thiết bị; server này chỉ nhận POST nên `GET /api/health` trả 501. Lần chạy đầu với script cũ chọn nhầm listener đó và dừng ở ca cổng bận. Script giờ chọn listener có `/api/health` trả 200 làm cổng UI, và ghi số listener loopback riêng. Danh sách tệp sau khi cài có thêm `ratatoss-link.exe`.
+
+| Ca | Kết quả |
+| --- | --- |
+| Cài silent, không nâng quyền | Đạt. Setup trả 0. Có `Ratatoss.exe`, `Ratatoss-Terminal.exe`, `croc.exe`, `croc-direct.exe`, `ratatoss-link.exe`. Hai shortcut Start Menu trỏ vào thư mục cài |
+| Cổng 8765 bận, mở shortcut **Ratatoss** hai lần | Đạt. Node chọn cổng khác, lần mở thứ hai tới cùng cổng, một listener UI. Health trả 200. Host hoặc Origin cổng 8765 trả 403 |
+| **Ratatoss Terminal** khi Node đang tắt: 1 → 2 → y → 3 | Đạt. Bật Node và hiện địa chỉ, tắt hẳn không còn tiến trình, cổng đóng, Terminal thoát mã 0. Mở lại giữ cùng mã nhận diện |
+| Cài đè khi đã có dữ liệu | Đạt. Setup trả 0, mã nhận diện giữ nguyên |
+| Gỡ cài | Đạt. Binary và shortcut bị xóa, thư mục dữ liệu và `device-identity.json` còn |
+| Cài lại sau khi gỡ | Đạt. Setup trả 0, giữ cùng mã nhận diện |
+| Chạy offline | Bỏ theo quyết định của chủ dự án |
+
+Sau ca, dữ liệu, mục đăng ký và hai shortcut của bản cũ đều được khôi phục.
+
+| Ca còn lại của #125 | Trạng thái |
+| --- | --- |
+| Hai máy cài cùng ứng viên, mở thấy mã nhận diện, ghép bằng mã một lần, đối chiếu sáu chữ số, hủy ghép rồi ghép lại | `not_run`: cần máy thứ hai |
+| A gửi B và B gửi A qua UI, SHA-256 khớp | `blocked`: chờ #123 và #124, sau đó build lại ứng viên |
