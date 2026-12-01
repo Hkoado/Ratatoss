@@ -521,7 +521,9 @@
   };
 
   function friendlyError(code, fallback = "Thao tác chưa hoàn tất. Hãy thử lại.") {
-    return Object.hasOwn(errorMessages, code) ? errorMessages[code] : fallback;
+    if (Object.hasOwn(errorMessages, code)) return errorMessages[code];
+    return typeof code === "string" && /^[A-Z][A-Z0-9_]{0,63}$/.test(code)
+      ? `${fallback} (mã ${code})` : fallback;
   }
 
   async function act(operation, done) {
@@ -664,6 +666,18 @@
         demo = window.RatatossPairedTransferDemo.start({
           render, renderDirect, say, fileInput: $("tao-luot-gui").elements.file,
         });
+        if (new URLSearchParams(location.search).get("flow") === "1") {
+          const stylesheet = element("link");
+          stylesheet.rel = "stylesheet";
+          stylesheet.href = "/preview/transfer-flow.css";
+          const ready = new Promise((resolve, reject) => {
+            stylesheet.addEventListener("load", resolve, { once: true });
+            stylesheet.addEventListener("error", reject, { once: true });
+          });
+          document.head.append(stylesheet);
+          const [{ mountTransferFlow }] = await Promise.all([import("/preview/transfer-flow.js"), ready]);
+          mountTransferFlow();
+        }
       } catch {
         say("Không mở được bản mô phỏng. Hãy dùng máy chủ tĩnh của bản mã nguồn.");
         return;
