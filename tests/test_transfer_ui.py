@@ -73,7 +73,8 @@ class TransferUITests(unittest.TestCase):
     def test_javascript_uses_no_markup_insertion_sinks(self):
         sources = [STATIC.joinpath("transfer-ui.js")]
         if IN_CHECKOUT:
-            sources.append(PREVIEW.joinpath("demo-data.js"))
+            sources.extend(PREVIEW.joinpath(name) for name in
+                           ("demo-data.js", "paired-transfer-demo.js"))
         for path in sources:
             with self.subTest(path=path.name):
                 self.assertNotRegex(path.read_text(encoding="utf-8"),
@@ -109,13 +110,25 @@ class TransferUITests(unittest.TestCase):
             "rechecking", "receipt_pending", "verified", "partial",
         } <= cases)
 
+    @unittest.skipUnless(IN_CHECKOUT, "The demo files only ship in the checkout")
+    def test_paired_demo_is_opt_in_and_does_not_call_real_endpoints(self):
+        app = STATIC.joinpath("app.js").read_text(encoding="utf-8")
+        fixture = PREVIEW.joinpath("paired-transfer-demo.js").read_text(encoding="utf-8")
+        self.assertIn('location.pathname.endsWith("/index.html")', app)
+        self.assertIn('get("demo") === "paired-transfer"', app)
+        self.assertNotRegex(fixture, r"\b(?:fetch|XMLHttpRequest|WebSocket)\s*\(")
+        self.assertNotIn("csrf_token", fixture)
+        self.assertIn('localStorage.setItem', fixture)
+        self.assertIn('crypto.subtle.digest("SHA-256"', fixture)
+
     def test_node_loads_shared_theme_and_keeps_live_views(self):
         parser = PreviewMarkup()
         parser.feed(STATIC.joinpath("index.html").read_text(encoding="utf-8"))
         parser.close()
         self.assertEqual(parser.violations, [])
         self.assertEqual(parser.stylesheets, ["/theme.css", "/elements.css", "/transfer-ui.css", "/style.css"])
-        self.assertEqual(parser.scripts, ["/transfer-ui.js", "/app.js"])
+        # theme-init.js comes first so the saved theme applies before the page paints.
+        self.assertEqual(parser.scripts, ["/theme-init.js", "/transfer-ui.js", "/app.js"])
         self.assertEqual(parser.images, ["/ratatoss-logo.webp"])
         self.assertTrue({"tong-quan", "thiet-bi", "gui", "nhan", "tien-do", "tao-luot-gui",
                          "danh-sach-nhan", "danh-sach-tien-do"} <= parser.ids)

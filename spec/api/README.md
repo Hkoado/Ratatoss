@@ -137,6 +137,23 @@ Route và view model giữ nguyên như chế độ có controller chung, trừ 
 
 Mã lỗi riêng: `503 PAIRING_UNAVAILABLE` (thiếu Croc hoặc `ratatoss-link`), `409 NOT_PAIRED`, `409 PAIR_REVOKED` (cặp bị hủy giữa chừng: offer mới bị chặn, offer `PENDING` sang `REVOKED`, job đã chấp nhận vẫn chạy tiếp bằng token theo job). `GET /api/state` và các view không chứa token, mã Croc, bí mật ghép hay khóa riêng.
 
+#### Luồng truyền nhiều Node (#129)
+
+`GET /api/state` có thể thêm `jobs[].transfer_flow` trong chế độ `paired`. UI tiếp tục đọc `progress` và `targets[].progress` để hiện tiến độ xác minh. Trường `transfer_flow` vắng hoặc `null` khi Node chưa cung cấp được view này. [Ví dụ tổng hợp A/B/C/D](examples/node-state-transfer-flow.json) minh họa B chuyển tiếp trong lúc nhận, C vừa quay lại và một đích đã xác minh. Căn cứ phạm vi hiển thị là [ADR 0004 mục 5](../governance/adr/0004-device-identity-discovery.md#quyết-định) và [UI-05](../ui-kit/docs/SCREEN_BLUEPRINTS.md#ui-05--transfer--luồng-truyền).
+
+| Trường | Kiểu và ý nghĩa |
+| --- | --- |
+| `as_of` | Mốc UTC RFC 3339 tại controller, hoặc `null` khi chưa có ảnh chụp. Các số và trạng thái dưới đây thuộc cùng ảnh chụp. |
+| `strategy` | Tên chiến lược lập lịch đang áp dụng cho job, chẳng hạn `fixed` hoặc `plars`, hoặc `null`. |
+| `nodes[]` | `device_id`, `display_name` có thể là `null`, `role` là `SOURCE` hoặc `TARGET`, `connection` là `online`, `offline`, `stale` hoặc `unknown`. `updated_at` là mốc quan sát cuối. `received_bytes` và `verified_bytes` đều có thể là `null`. `file_verified` là `true` khi đã có receipt, `false` khi biết chưa có, hoặc `null`. `held_batches` là danh sách chỉ số batch có trong inventory đã xác minh hoặc `null`. `forwarding_batches` là danh sách chỉ số batch mà đích đang gửi với assignment `RUNNING` còn hiệu lực hoặc `null`. `error` là mã lỗi hoặc `null`. |
+| `assignments[]` | `assignment_id`, `from`, `to`, `batch_index`, `state` (`OFFERED` hoặc `RUNNING`). Hai đầu là `device_id` thuộc `nodes`. Chỉ gồm lease hiện còn hiệu lực theo ảnh chụp. |
+| `links[]` | `from`, `to` là hai node của job. Hướng ngược có bản ghi riêng khi có dữ liệu. `kind` là `lan`, `wan`, `relay` theo quan sát, hoặc `null`. `measured_at` và `goodput_bps` lần lượt là mốc và số bit/giây lấy từ phép đo của đúng tuyến này. Dùng `null` cho trường chưa biết. Liên kết đã biết có thể xuất hiện khi chưa có assignment hoạt động. |
+| `events[]` | Tối đa 50 sự kiện, mới nhất trước, với `event_id` ổn định cho cùng sự kiện, `at` (UTC RFC 3339), `kind`, `device_id` hoặc `null`, `batch_index` hoặc `null`, `code` hoặc `null`. Các loại ban đầu là `NODE_OFFLINE`, `NODE_ONLINE`, `INVENTORY_RECONCILED`, `BATCH_INVALIDATED`, `BATCH_VERIFIED`, `FILE_VERIFIED`. `code` là mã lý do, nếu có. |
+
+Chỉ số batch bắt đầu từ 0 trong manifest của job. Danh sách node và assignment rỗng nghĩa là ảnh chụp không có bản ghi được phép hiển thị. Với inventory hoặc danh sách chuyển tiếp của một node, `[]` là đã quan sát và thấy rỗng, `null` là chưa có dữ liệu. `received_bytes` chỉ dùng khi có bộ đếm nhận của job, còn `verified_bytes` dựa trên batch đã kiểm hash. Node quay lại giữ tiến độ đã xác minh, trừ batch mà reconcile xác nhận đã mất hoặc hỏng. `stale` đánh dấu bản ghi từ ảnh chụp cũ. UI chỉ thể hiện chuyển động cho assignment `RUNNING` khi hai đầu `online` và ảnh chụp còn mới. Không suy loại link, goodput hoặc ETA từ trạng thái assignment.
+
+Nguồn xem các đích của job mình. Đích chỉ thấy nguồn, chính mình và các đích đã có trong danh sách thành viên được phát cho nó. Tên của nguồn lấy từ offer hoặc cặp cục bộ. Tên đích khác chỉ lấy từ cặp cục bộ của máy đang xem, dùng `null` nếu chưa biết. Chỉ gửi thông tin inventory và tiến độ riêng của đích khác khi máy đang xem là nguồn. Assignment, tuyến và sự kiện được lọc theo cùng phạm vi nhìn thấy của job. View không chứa đường dẫn máy khác, token, mã Croc, khóa, điểm hẹn mạng hay dữ liệu giao thức thô.
+
 ### Xác nhận chuyển qua relay (ADR 0003)
 
 | Route controller | Hợp đồng |
