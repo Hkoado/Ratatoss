@@ -15,7 +15,7 @@ Dùng runtime và điểm vào hiện tại của dự án cho đến khi có qu
 
 ## Giao diện Node
 
-Trang chính dùng thiết kế đen–cam của UI Kit và cập nhật từ `GET /api/state`.
+Trang chính dùng nền sáng và điểm nhấn cam từ UI Kit và cập nhật từ `GET /api/state`.
 Tổng quan hiển thị số liệu từ snapshot, danh sách thiết bị đã ghép và tiến độ của lượt truyền đầu danh sách.
 
 - [theme.css](../ratatoss/static/theme.css) chứa token dùng chung cho bảng màu, chữ, khoảng cách, kích thước, bo góc và tiêu điểm. Dùng `var(--rt-brand-500)` cho màu cam và `var(--panel)` cho nền thẻ.
@@ -23,6 +23,24 @@ Tổng quan hiển thị số liệu từ snapshot, danh sách thiết bị đã
 - [style.css](../ratatoss/static/style.css) định nghĩa bố cục trang Node. Nạp theme và các phần tử dùng chung trước CSS của màn hình hoặc renderer. Logo và favicon được phục vụ từ tài nguyên cục bộ cùng origin.
 
 Màn **Gửi** lấy một tệp từ bộ chọn của trình duyệt và gửi nội dung theo luồng qua API loopback. Node kiểm giới hạn byte và chỗ trống trước khi nhập, tạo bản chụp đã kiểm hash rồi mới công bố lượt gửi cho các đích đã chọn. Tệp nhập tạm được dọn sau khi xử lý. [Brief v1.3 §6.1](../docs/source/Ratatoss_Project_Brief_v1.3.md#61-một-ứng-dụng-giao-diện-web-chạy-tại-máy) · [UX §Gửi](../docs/ux.md#gửi)
+
+## Demo UI gửi/nhận theo thiết bị đã ghép (#124)
+
+Từ thư mục gốc repo, chạy `python -m http.server 8787 --bind 127.0.0.1 --directory ratatoss/static`
+và mở `http://127.0.0.1:8787/index.html?demo=paired-transfer`. Trang dùng cùng markup và renderer
+với Node. Bộ dữ liệu mẫu chỉ nằm trong checkout. Ứng dụng phục vụ tại `/` qua Node dùng API
+loopback hiện hành. Khi #123 merge, nối luồng thiết bị đã ghép theo hợp đồng được chốt trong `spec/api/`.
+
+1. Trên máy Atlas, mở **Gửi tệp**, chọn **Chọn tệp mẫu**, chọn Birch hoặc Cedar, rồi **Gửi lời mời**.
+2. Chọn máy Birch hoặc Cedar trong thanh **DEMO**, mở **Nhận** rồi chấp nhận hoặc từ chối offer.
+3. Sau khi chấp nhận, mở **Tiến độ**. Chọn **Tiến thêm một bước** và bấm **Áp dụng tình huống** để
+   chuyển lần lượt qua đang tải, đang xác minh và hoàn tất. SHA-256 mẫu lấy từ tệp bên gửi.
+   Các tình huống kết nối, relay, lưu tệp và lỗi nhập có thể được chọn riêng.
+4. Quay về Atlas để xem kết quả từng đích. Tải lại trang trên cùng origin để xem trạng thái lưu
+   cục bộ. **Đặt lại demo** xóa trạng thái mô phỏng. Demo chỉ lưu tên tệp, kích thước, digest
+   và trạng thái mẫu. Nội dung tệp không được lưu vào trình duyệt hay gửi đi.
+
+[Ảnh kiểm thử giao diện sáng #124](ui-evidence/issue-124/README.md).
 
 ## Màn Nhận và Tiến độ (#70)
 

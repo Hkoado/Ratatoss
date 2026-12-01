@@ -232,6 +232,12 @@
       : view.outcome === "open" && view.connection === "peer_offline" ? "Đang chờ" : null;
     const content = card("Tiến độ", outcome, view.outcome === "complete" ? "success" : "warning");
     content.append(progressMeter(view));
+    if (Number.isInteger(view.verified_batches) && Number.isInteger(view.total_batches)
+        && view.total_batches > 0 && view.verified_batches >= 0
+        && view.verified_batches <= view.total_batches) {
+      content.append(element("p", "rt-transfer-note",
+        `Batch đã xác minh: ${number.format(view.verified_batches)} / ${number.format(view.total_batches)}`));
+    }
 
     const messages = element("ul", "rt-transfer-messages");
     const announcement = [outcome];
@@ -242,6 +248,7 @@
     };
     report(connections[view.connection], view.connection === "waiting_source" ? "warning" : "danger");
     if (view.rechecking) report("Đang kiểm tra dữ liệu đã lưu");
+    if (view.reason) report(view.reason, "warning");
     for (const activity of view.activity) report(activities[activity]);
     if (view.file_verified) {
       report("Đã xác minh", "success");
@@ -251,9 +258,12 @@
     const eta = etaText(view.eta);
     if (eta) content.append(element("p", "rt-transfer-note", eta));
     if (view.eta === "estimating") announcement.push(eta);
-    if (view.file_verified && view.location) {
+    const digest = typeof view.sha256 === "string" && /^[a-f0-9]{64}$/i.test(view.sha256)
+      ? view.sha256 : null;
+    if (view.file_verified && (view.location || digest)) {
       const details = element("dl", "rt-transfer-details");
-      field(details, "Vị trí tệp", view.location);
+      if (view.location) field(details, "Vị trí tệp", view.location);
+      if (digest) field(details, "SHA-256", digest);
       content.append(details);
     }
     if (view.outcome === "partial" && view.recipient_results?.length) {

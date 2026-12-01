@@ -3,6 +3,10 @@
   "use strict";
 
   const ui = () => window.RatatossTransferUI;
+  const demoRequested = location.pathname.endsWith("/index.html")
+    && new URLSearchParams(location.search).get("demo") === "paired-transfer";
+  let demo = null;
+  const request = (...args) => (demo ? demo.request(...args) : fetch(...args));
   const pending = new Map();
   const offerRoots = new Map();
   const progressRoots = new Map();
@@ -43,7 +47,7 @@
 
   async function loadIdentity() {
     try {
-      const response = await fetch("/api/identity", { credentials: "same-origin" });
+      const response = await request("/api/identity", { credentials: "same-origin" });
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       identity = await response.json();
       const code = $("ma-nhan-dien");
@@ -56,16 +60,16 @@
   }
 
   async function session() {
-    const response = await fetch("/api/session", { credentials: "same-origin" });
+    const response = await request("/api/session", { credentials: "same-origin" });
     csrf = (await response.json()).csrf_token;
   }
 
   async function post(path, body, uploadHeaders) {
-    if (!csrf) await session();
+    if (!demo && !csrf) await session();
     const options = {
       method: "POST",
       credentials: "same-origin",
-      headers: { "X-Ratatoss-CSRF": csrf },
+      headers: demo ? {} : { "X-Ratatoss-CSRF": csrf },
     };
     if (uploadHeaders) {
       Object.assign(options.headers, uploadHeaders);
@@ -74,11 +78,11 @@
       options.headers["Content-Type"] = "application/json";
       options.body = JSON.stringify(body);
     }
-    let response = await fetch(path, options);
+    let response = await request(path, options);
     if (response.status === 403) {
       await session();
       options.headers["X-Ratatoss-CSRF"] = csrf;
-      response = await fetch(path, options);
+      response = await request(path, options);
     }
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
@@ -105,7 +109,7 @@
     add("Tuyến truyền", device.links.length ? device.links.join(", ") : "Chưa cấu hình");
     info.append(list);
     $("ghi-danh").hidden = device.enrolled;
-    $("ghep").hidden = !device.enrolled;
+    $("ghep").hidden = Boolean(demo) || !device.enrolled;
   }
 
   function pairState(pair) {
@@ -148,7 +152,8 @@
   }
 
   function renderTargets(peers) {
-    const key = peers.map((pair) => `${pair.peer_device_id}:${pair.peer_name}`).join("|");
+    const key = JSON.stringify(peers.map(({ peer_device_id, peer_name, identity_code }) =>
+      [peer_device_id, peer_name, identity_code]));
     if (key === peersKey) return;
     peersKey = key;
     const box = $("dich-gui");
@@ -162,7 +167,11 @@
       input.name = "target";
       input.value = pair.peer_device_id;
       input.checked = checked.has(pair.peer_device_id);
-      label.append(input, " ", pair.peer_name || pair.peer_device_id);
+      const name = element("span", "target-label");
+      name.append(element("strong", null, pair.peer_name || "Thiết bị đã ghép"));
+      const code = pair.identity_code || pair.peer_device_id.slice(-6);
+      name.append(element("small", "rt-hint", `Mã ${code}`));
+      label.append(input, name);
       box.append(label);
     }
   }
@@ -193,11 +202,14 @@
   function renderOffers(offers) {
     const container = $("danh-sach-nhan");
     const ids = new Set();
+    let next = container.firstElementChild;
     for (const offer of offers) {
       ids.add(offer.offer_id);
       const view = { ...offer, ...(pending.get(offer.offer_id) || {}) };
       const root = keyed(container, offerRoots, offer.offer_id);
-      container.append(root);
+      if (next?.parentElement !== container) next = null;
+      if (root !== next && !root.querySelector("dialog[open]")) container.insertBefore(root, next);
+      next = root.nextElementSibling;
       ui().renderOffer(root, view);
     }
     prune(container, offerRoots, ids, "Chưa có lượt gửi đến.");
@@ -218,7 +230,7 @@
       header.replaceChildren(element("strong", null, job.file_name), " · ",
         job.role === "SOURCE" ? "Gửi đi" : "Nhận về");
       if (job.state === "UNPUBLISHED") header.append(element("p", "rt-hint", "Chưa công bố tới điều phối. Node sẽ thử lại."));
-      if (job.error) header.append(element("p", "rt-hint", `Lỗi gần nhất: ${job.error}`));
+      if (job.error) header.append(element("p", "rt-hint", friendlyError(job.error)));
       if (job.role === "SOURCE" && ["OPEN", "UNPUBLISHED"].includes(job.state)) {
         const cancel = element("button", "rt-button", "Hủy lượt gửi");
         cancel.type = "button";
@@ -291,6 +303,7 @@
     PENDING: "Chờ đồng ý",
     ACCEPTED: "Đã đồng ý",
     VERIFIED: "Đã xác minh",
+    FAILED: "Không hoàn tất",
     DECLINED: "Từ chối",
     EXPIRED: "Hết hạn",
     REVOKED: "Đã thu hồi",
@@ -311,7 +324,8 @@
         box.append(item);
       }
       const name = item.querySelector(".job-target-name");
-      name.textContent = target.device_name || target.device_id;
+      name.textContent = target.device_name || "Thiết bị nhận";
+      if (target.identity_code) name.append(" · ", target.identity_code);
       const status = targetStates[target.state];
       if (status) name.append(" · ", status);
       if (target.relay === "WAITING_CONFIRMATION") name.append(" · Chờ máy nhận xác nhận chuyển đường truyền");
@@ -362,14 +376,15 @@
 
   async function refresh() {
     try {
-      const response = await fetch("/api/state", { credentials: "same-origin" });
+      const response = await request("/api/state", { credentials: "same-origin" });
       const state = await response.json();
       if (!response.ok) {
         say(state?.error?.message || "Node chưa sẵn sàng.");
       } else {
         render(state);
         if ($("trang-thai").dataset.sticky !== "1") {
-          say(state.device.controller === "online" ? "Node đang chạy." : "Mất kết nối điều phối. Node sẽ thử lại.");
+          say(demo ? "Dữ liệu mô phỏng" : state.device.controller === "online"
+            ? "Node đang chạy." : "Mất kết nối điều phối. Node sẽ thử lại.");
         }
       }
     } catch {
@@ -400,7 +415,9 @@
     const box = $("phien-ghep");
     box.replaceChildren();
     if (!session) return;
-    box.append(element("p", null, directStatus[session.status] || session.status));
+    const status = demo && session.status === "CONFIRM"
+      ? "Xác nhận ghép thiết bị mẫu" : directStatus[session.status] || session.status;
+    box.append(element("p", null, status));
     if (session.code) {
       box.append(element("p", null, "Gửi mã này cho máy kia:"), element("code", "rt-code", session.code));
     }
@@ -443,15 +460,33 @@
     $("ghep-truc-tiep").hidden = false;
     renderDirectSession(state.session);
     const list = $("cap-ghep-truc-tiep");
+    const key = JSON.stringify(state.pairs.map(({ device_id, display_name, identity_code, state }) =>
+      [device_id, display_name, identity_code, state]));
+    if (list.dataset.key === key) return;
+    list.dataset.key = key;
     list.replaceChildren();
     for (const pair of state.pairs.filter((item) => item.state === "ACTIVE")) {
       const item = element("li");
       item.append(element("strong", null, pair.display_name), ` · ${pair.identity_code} · Đã ghép `);
       const revoke = element("button", "rt-button", "Hủy ghép");
       revoke.type = "button";
-      revoke.addEventListener("click", () => act(
-        () => post(`/api/device-pairs/${pair.device_id}/revoke`).then(renderDirect), "Đã hủy ghép thiết bị.",
-      ));
+      revoke.addEventListener("click", () => {
+        const dialog = $("xac-nhan-huy-ghep");
+        $("huy-ghep-ten").textContent = pair.display_name;
+        dialog.querySelector("form").onsubmit = (event) => {
+          event.preventDefault();
+          dialog.close();
+          if (event.submitter?.value === "revoke") {
+            act(() => post(`/api/device-pairs/${pair.device_id}/revoke`).then((result) => {
+              const moveFocus = document.activeElement === revoke;
+              renderDirect(result);
+              if (demo) render(demo.snapshot());
+              if (moveFocus) $("thiet-bi-tieu-de").focus({ preventScroll: true });
+            }), "Đã hủy ghép thiết bị.");
+          }
+        };
+        dialog.showModal();
+      });
       item.append(revoke);
       list.append(item);
     }
@@ -460,13 +495,29 @@
 
   async function refreshDirect() {
     try {
-      const response = await fetch("/api/device-pairing", { credentials: "same-origin" });
+      const response = await request("/api/device-pairing", { credentials: "same-origin" });
       if (response.ok) renderDirect(await response.json());
       else $("ghep-truc-tiep").hidden = true;
     } catch {
       // The next poll retries; the main status line reports a stopped Node.
     }
     setTimeout(refreshDirect, 1000);
+  }
+
+  const errorMessages = {
+    CONTROLLER_UNAVAILABLE: "Mất kết nối điều phối. Hãy thử lại khi kết nối được khôi phục.",
+    SOURCE_TOO_LARGE: "Tệp vượt quá giới hạn dung lượng của Node.",
+    SOURCE_NOT_AVAILABLE: "Không đọc được tệp nguồn. Hãy chọn lại tệp.",
+    SOURCE_CHANGED: "Tệp nguồn đã thay đổi. Hãy chọn lại tệp.",
+    NO_SPACE: "Không đủ dung lượng. Hãy giải phóng chỗ trống và thử lại.",
+    SAVE_CONFLICT: "Đã có tệp cùng tên ở vị trí lưu. Hãy chọn tên khác.",
+    TRANSPORT_TIMEOUT: "Phiên truyền hết thời gian. Các batch đã xác minh vẫn được giữ.",
+    INVALID_TARGETS: "Thiết bị nhận đã thay đổi. Hãy chọn lại đích đã ghép.",
+    FILE_HASH_MISMATCH: "SHA-256 không khớp. Tệp chưa được xác minh.",
+  };
+
+  function friendlyError(code, fallback = "Thao tác chưa hoàn tất. Hãy thử lại.") {
+    return Object.hasOwn(errorMessages, code) ? errorMessages[code] : fallback;
   }
 
   async function act(operation, done) {
@@ -476,7 +527,7 @@
       const result = await operation();
       say(typeof done === "function" ? done(result) : done);
     } catch (error) {
-      say(`Chưa thực hiện được: ${error.message}`);
+      say(friendlyError(error.code, `Chưa thực hiện được: ${error.message}`));
     }
     setTimeout(() => { status.dataset.sticky = "0"; }, 4000);
   }
@@ -511,15 +562,21 @@
     const input = sendForm.elements.file;
     const size = $("dung-luong-tep");
     const sizeFormat = new Intl.NumberFormat("vi-VN");
+    const picker = $("chon-tep");
+    picker.addEventListener("click", () => input.click());
     input.addEventListener("change", () => {
       const file = input.files[0];
-      size.textContent = file ? `${sizeFormat.format(file.size)} byte` : "";
+      size.textContent = file ? `${file.name} · ${sizeFormat.format(file.size)} byte` : "Chưa chọn tệp.";
     });
     sendForm.addEventListener("submit", async (event) => {
       event.preventDefault();
       const targets = new FormData(sendForm).getAll("target");
       const file = input.files[0];
-      if (!file) return;
+      if (!file) {
+        say("Chọn tệp để gửi.");
+        picker.focus();
+        return;
+      }
       if (!targets.length) {
         say("Chọn ít nhất một thiết bị nhận.");
         return;
@@ -528,6 +585,8 @@
       if (send.disabled) return;
       send.disabled = true;
       input.disabled = true;
+      picker.disabled = true;
+      $("demo-file").disabled = true;
       say("Đang nhập và kiểm tra tệp…");
       try {
         await act(async () => {
@@ -536,12 +595,16 @@
             "X-Ratatoss-File-Name": encodeURIComponent(file.name),
             "X-Ratatoss-Targets": JSON.stringify(targets),
           });
-          input.value = "";
-          size.textContent = "";
+          sendForm.reset();
+          size.textContent = "Chưa chọn tệp.";
+          if (demo) render(demo.snapshot());
+          location.hash = "#tien-do";
           return result;
         }, (result) => result.published ? "Đã tạo lượt gửi." : "Đã lưu tệp · chờ điều phối.");
       } finally {
         input.disabled = false;
+        picker.disabled = false;
+        $("demo-file").disabled = false;
         send.disabled = false;
       }
     });
@@ -553,10 +616,11 @@
       post(`/api/offers/${offerId}/decision`, { decision, allow_forward: allowForward })
         .then(() => {
           pending.delete(offerId);
+          if (demo) render(demo.snapshot());
           say(decision === "ACCEPT" ? "Đã chấp nhận lượt gửi." : "Đã từ chối lượt gửi.");
         })
         .catch((error) => {
-          pending.set(offerId, { ui: "error", allow_forward: allowForward, reason: error.message });
+          pending.set(offerId, { ui: "error", allow_forward: allowForward, reason: friendlyError(error.code, "Chưa gửi được quyết định. Hãy thử lại.") });
           if (lastState) renderOffers(lastState.offers);
         });
     });
@@ -566,11 +630,29 @@
     });
   }
 
-  document.addEventListener("DOMContentLoaded", () => {
+  document.addEventListener("DOMContentLoaded", async () => {
+    if (demoRequested) {
+      $("nhan-demo").hidden = false;
+      try {
+        await new Promise((resolve, reject) => {
+          const script = element("script");
+          script.src = "/preview/paired-transfer-demo.js";
+          script.addEventListener("load", resolve, { once: true });
+          script.addEventListener("error", reject, { once: true });
+          document.head.append(script);
+        });
+        demo = window.RatatossPairedTransferDemo.start({
+          render, renderDirect, say, fileInput: $("tao-luot-gui").elements.file,
+        });
+      } catch {
+        say("Không mở được bản mô phỏng. Hãy dùng máy chủ tĩnh của bản mã nguồn.");
+        return;
+      }
+    }
     showView();
     window.addEventListener("hashchange", () => showView(true));
     bind();
-    session().catch(() => {});
+    if (!demo) session().catch(() => {});
     loadIdentity();
     refresh();
     refreshDirect();
