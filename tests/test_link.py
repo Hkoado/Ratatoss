@@ -14,6 +14,7 @@ import tempfile
 import textwrap
 import time
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
@@ -303,6 +304,35 @@ class PinDerpHomeRegionTests(unittest.TestCase):
         pin_derp_home_region(self.data, 12)
         self.assertEqual(pin_derp_home_region(self.data, 30).derp_home_region, 12)
         self.assertEqual(json.loads((self.data / IDENTITY_NAME).read_text(encoding="utf-8"))["derp_home_region"], 12)
+
+    def test_pin_waits_before_reading_identity_during_another_pin(self):
+        initial = load_or_create_identity(self.data)
+        original_lock = identity_module._pin_lock
+        original_read = identity_module._read
+        lock_held = False
+
+        @contextmanager
+        def track_lock(data_dir):
+            nonlocal lock_held
+            with original_lock(data_dir):
+                lock_held = True
+                try:
+                    yield
+                finally:
+                    lock_held = False
+
+        def read_during_replace(path):
+            if not lock_held:
+                # A competing pin can deny this read during ReplaceFile on Windows.
+                raise IdentityError("device identity temporarily unavailable during replace")
+            return original_read(path)
+
+        with patch.object(identity_module, "_pin_lock", track_lock), patch.object(
+            identity_module, "_read", side_effect=read_during_replace,
+        ):
+            pinned = pin_derp_home_region(self.data, 12)
+        self.assertEqual(pinned.device_id, initial.device_id)
+        self.assertEqual(pinned.derp_home_region, 12)
 
     def test_invalid_region_or_identity_is_refused(self):
         load_or_create_identity(self.data)
