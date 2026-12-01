@@ -368,6 +368,12 @@ class LauncherTests(unittest.TestCase):
 
 @unittest.skipUnless(INSTALL, "Set RATATOSS_TEST_WINDOWS_APP to an installed starter to run this smoke.")
 class InstalledStarterTests(unittest.TestCase):
+    def test_packaged_sqlite_schemas_match_canonical_sources(self):
+        schemas = Path(INSTALL) / "_internal" / "ratatoss" / "_sql"
+        for name in ("node.sql", "controller.sql"):
+            with self.subTest(name=name):
+                self.assertEqual((schemas / name).read_bytes(), (ROOT / "spec" / "db" / name).read_bytes())
+
     def test_packaged_shortcut_targets_share_one_node_and_serve_resources(self):
         root = Path(INSTALL).resolve()
         programs = {
@@ -462,7 +468,7 @@ class InstalledStarterTests(unittest.TestCase):
         self.assertTrue(check_web(port))
         health, body = get(port, "/api/health", Origin=f"http://{LOOPBACK}:{port}")
         self.assertEqual(health, 200)
-        self.assertEqual(json.loads(body), {"status": "ok", "mode": "starter", "transport_enabled": False})
+        self.assertEqual(json.loads(body), {"status": "ok", "mode": "paired", "transport_enabled": True})
         self.assertEqual(get(port, "/", Host=f"{LOOPBACK}:{configured}")[0], 403)
         self.assertEqual(get(port, "/", Origin=f"http://{LOOPBACK}:{configured}")[0], 403)
         self.assertEqual(get(port, "/", Origin="https://example.invalid")[0], 403)
