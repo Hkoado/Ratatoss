@@ -98,4 +98,12 @@ CREATE TABLE pairs (
     CHECK ((state = 'REVOKED') = (revoked_at_ms IS NOT NULL))
 ) STRICT;
 
+-- SHA-256 of the pair token this Node issued to an ACTIVE pair (ADR 0004 §5).
+-- The Bearer the other device issued to us lives in pair-credentials.json.
+CREATE TABLE pair_tokens (
+    device_id TEXT PRIMARY KEY REFERENCES pairs(device_id),
+    token_sha256 BLOB NOT NULL UNIQUE CHECK (length(token_sha256) = 32),
+    issued_at_ms INTEGER NOT NULL
+) STRICT;
+
 COMMIT;

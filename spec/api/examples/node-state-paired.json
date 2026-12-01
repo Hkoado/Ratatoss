@@ -1,0 +1,80 @@
+{
+  "mode": "paired",
+  "device": {
+    "device_id": "4f0c2d7e-9b1a-4e3c-8d5f-2a6b7c8d9e01",
+    "identity_code": "RTS-7K2M-Q9XD-4HPA",
+    "display_name": "Máy A",
+    "controller": "local",
+    "error": null,
+    "rx_slots": 2,
+    "tx_slots": 2,
+    "rx_active": 0,
+    "tx_active": 1,
+    "links": ["direct"]
+  },
+  "pairs": [
+    {"device_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d", "display_name": "Máy B", "identity_code": "RTS-3HQT-8NWE-ZR2C", "state": "ACTIVE", "online": true},
+    {"device_id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e", "display_name": "Máy C", "identity_code": "RTS-W5PA-JM0K-61YB", "state": "REVOKED", "online": null}
+  ],
+  "offers": [
+    {
+      "offer_id": "c3d4e5f6-a7b8-4c9d-8e1f-2a3b4c5d6e7f",
+      "source_device_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+      "source_name": "Máy B",
+      "file_name": "bao-cao.pdf",
+      "size_bytes": 7340032,
+      "expires_at": "2026-12-02T03:00:00Z",
+      "save_location": null,
+      "reason": null,
+      "state": "PENDING",
+      "ui": "idle",
+      "allow_forward": false,
+      "can_act": true
+    }
+  ],
+  "jobs": [
+    {
+      "job_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+      "role": "SOURCE",
+      "file_name": "video.mp4",
+      "state": "OPEN",
+      "consent": null,
+      "allow_forward": false,
+      "error": null,
+      "progress": {
+        "job_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+        "total_bytes": 268435456,
+        "verified_bytes": 134217728,
+        "activity": [],
+        "connection": "ok",
+        "rechecking": false,
+        "receipt": "pending",
+        "file_verified": false,
+        "location": null,
+        "eta": null,
+        "outcome": "open"
+      },
+      "targets": [
+        {
+          "device_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+          "device_name": "Máy B",
+          "state": "ACCEPTED",
+          "relay": null,
+          "progress": {
+            "job_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+            "total_bytes": 268435456,
+            "verified_bytes": 134217728,
+            "activity": [],
+            "connection": "ok",
+            "rechecking": false,
+            "receipt": "pending",
+            "file_verified": false,
+            "location": null,
+            "eta": null,
+            "outcome": "open"
+          }
+        }
+      ]
+    }
+  ]
+}

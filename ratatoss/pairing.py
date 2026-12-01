@@ -34,7 +34,10 @@ from pathlib import Path
 
 from .database import NODE_DATABASE_NAME, open_database
 from .identity import DeviceIdentity, identity_code_for
-from .pair_store import PairStoreError, PeerCard, _validate, activate_pair, get_pair, list_pairs, revoke_pair
+from .pair_credentials import PairCredentials, PendingRevocation
+from .pair_store import (
+    PairStoreError, PeerCard, _validate, activate_pair, get_pair, list_pairs, pair_for_token, revoke_pair,
+)
 from .transport import COMMON_FLAGS, CROC_VERSION, WINDOWS_X64_SHA256, child_environment, sha256_file
 
 PAIRING_TTL_MS = 10 * 60 * 1000
@@ -50,6 +53,9 @@ RETURN_RETRY_S = 1.0
 # The return card follows the first one within seconds; do not hold Croc for the whole TTL.
 RETURN_TIMEOUT_S = 60.0
 PEER_REQUEST_TIMEOUT_S = 10.0
+# Unpair notices that did not reach the other device are sent again this often.
+REVOCATION_RETRY_S = 60.0
+_TOKEN = re.compile(r"[0-9a-f]{64}")
 _ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 _CODE_ALIASES = str.maketrans({"O": "0", "I": "1", "L": "1"})
 _DECISIONS = ("PENDING", "CONFIRM", "REJECT")
@@ -268,6 +274,10 @@ class Session:
     error: str | None = None
     peer: PeerCard | None = None
     digits: str | None = None
+    # Pair token this Node issues to the other device and the one it receives
+    # (ADR 0004 §5). They travel only inside the HMAC-protected tunnel messages.
+    issued_token: str = field(default_factory=lambda: secrets.token_hex(32), repr=False)
+    peer_token: str | None = field(default=None, repr=False)
     local_decision: str = "PENDING"
     peer_decision: str = "PENDING"
     cancel: threading.Event = field(default_factory=threading.Event, repr=False)
@@ -344,6 +354,8 @@ class PairingManager:
         # Finished opener sessions keep answering the joiner's last poll until they expire.
         self._recent: dict[str, Session] = {}
         self._operation = threading.Lock()
+        self.credentials = PairCredentials(self.data_dir)
+        self._retry_wake = threading.Event()
         self._configured_link = None
         # Snapshot and write of the allow-list happen together, so an older snapshot
         # can never overwrite a newer one (for example after an unpair).
@@ -353,6 +365,7 @@ class PairingManager:
 
     # -- lifecycle --
     def close(self) -> None:
+        self._retry_wake.set()
         with self._lock:
             self._closed = True
             if self._current is not None:
@@ -484,6 +497,11 @@ class PairingManager:
         return self.state()
 
     def revoke(self, device_id: str) -> dict:
+        """Unpair here, then tell the other device with the Bearer it issued us.
+
+        Our own pair token is revoked in the same transaction. The notice is queued
+        in pair-credentials.json and sent again until the other device answers.
+        """
         connection = self._db()
         try:
             pair = revoke_pair(connection, device_id, self.clock_ms())
@@ -491,12 +509,98 @@ class PairingManager:
             raise PairingError(exc.code, 404 if exc.code == "NOT_FOUND" else 409) from None
         finally:
             connection.close()
+        pending = None
+        try:
+            pending = self.credentials.revoke(device_id, pair.listen_public_key, pair.derp_home_region)
+        except (OSError, ValueError):
+            pass
+        if self._configured_link is not None:
+            link = self._link()
+            link.close_dials(pair.listen_public_key)
+            self._sync_allowed(link)
+        if pending is not None:
+            threading.Thread(target=self.deliver_revocations, daemon=True).start()
+        self._notify()
+        return self.state()
+
+    def start(self) -> None:
+        """Run the listener at startup when paired devices or unpair notices need it."""
+        threading.Thread(target=self._background, daemon=True).start()
+
+    def _background(self) -> None:
+        try:
+            connection = self._db()
+            try:
+                paired = any(pair.state == "ACTIVE" for pair in list_pairs(connection))
+            finally:
+                connection.close()
+            if paired or self.credentials.pending():
+                self._link()
+        except (PairingError, OSError, ValueError):
+            pass
+        while not self._closed:
+            self.deliver_revocations()
+            self._retry_wake.wait(REVOCATION_RETRY_S)
+            self._retry_wake.clear()
+
+    def deliver_revocations(self) -> bool:
+        """Send queued unpair notices; returns True when none are left."""
+        try:
+            pending = self.credentials.pending()
+        except (OSError, ValueError):
+            return False
+        if not pending:
+            return True
+        try:
+            link = self._link()
+        except PairingError:
+            return False
+        left = False
+        for item in pending:
+            if self._send_revocation(link, item):
+                self.credentials.delivered(item.device_id, item.token)
+            else:
+                left = True
+        return not left
+
+    def _send_revocation(self, link, item: PendingRevocation) -> bool:
+        try:
+            host, port = link.dial(item.listen_public_key, item.derp_home_region, PAIRING_PORT)
+            connection = http.client.HTTPConnection(host, port, timeout=PEER_REQUEST_TIMEOUT_S)
+            connection.request("POST", "/v1/pair/revoke", body=b"",
+                               headers={"Authorization": f"Bearer {item.token}", "Content-Length": "0"})
+            status = connection.getresponse().status
+            connection.close()
+        except (OSError, http.client.HTTPException, PairingError):
+            return False
+        # 404: the other device no longer holds the pair, so the notice is done.
+        return status in (200, 404)
+
+    def peer_revoke(self, token: str) -> bool | None:
+        """The other device unpaired us. True when revoked here, False for an unknown
+        token, None for a malformed request."""
+        if not isinstance(token, str) or not _TOKEN.fullmatch(token):
+            return None
+        connection = self._db()
+        try:
+            pair = pair_for_token(connection, hashlib.sha256(bytes.fromhex(token)).digest())
+            if pair is None:
+                return False
+            revoke_pair(connection, pair.device_id, self.clock_ms())
+        except PairStoreError:
+            return False
+        finally:
+            connection.close()
+        try:
+            self.credentials.forget(pair.device_id)
+        except (OSError, ValueError):
+            pass
         if self._configured_link is not None:
             link = self._link()
             link.close_dials(pair.listen_public_key)
             self._sync_allowed(link)
         self._notify()
-        return self.state()
+        return True
 
     def _pairs_view(self) -> list[dict]:
         connection = self._db()
@@ -504,9 +608,14 @@ class PairingManager:
             pairs = list_pairs(connection)
         finally:
             connection.close()
+        try:
+            waiting = {item.device_id for item in self.credentials.pending()}
+        except (OSError, ValueError):
+            waiting = set()
         return [{"device_id": pair.device_id, "display_name": pair.display_name,
                  "identity_code": identity_code_for(pair.listen_public_key), "state": pair.state,
-                 "paired_at_ms": pair.paired_at_ms, "revoked_at_ms": pair.revoked_at_ms} for pair in pairs]
+                 "paired_at_ms": pair.paired_at_ms, "revoked_at_ms": pair.revoked_at_ms,
+                 "unpair_notice_pending": pair.device_id in waiting} for pair in pairs]
 
     # -- state helpers (call with the lock held) --
     def _expire_locked(self) -> None:
@@ -543,14 +652,22 @@ class PairingManager:
             self.on_change()
 
     def _activate_locked(self, session: Session) -> None:
+        if session.peer_token is None or not _TOKEN.fullmatch(session.peer_token):
+            self._finish_locked(session, "FAILED", "INVALID_CARD")
+            return
         connection = self._db()
         try:
-            activate_pair(connection, self.identity, session.peer, self.clock_ms())
+            activate_pair(connection, self.identity, session.peer, self.clock_ms(),
+                          hashlib.sha256(bytes.fromhex(session.issued_token)).digest())
         except PairStoreError as exc:
             self._finish_locked(session, "FAILED", exc.code)
             return
         finally:
             connection.close()
+        try:
+            self.credentials.store(session.peer.device_id, session.peer_token)
+        except (OSError, ValueError):
+            pass  # the pair works without the Bearer; only the unpair notice needs it
         self._finish_locked(session, "ACTIVE")
 
     def _settle_opener_locked(self, session: Session) -> None:
@@ -671,12 +788,14 @@ class PairingManager:
                 if session.status in TERMINAL or self._closed:
                     return
                 decision = session.local_decision
-            answer = self._ask_opener(session, host, port, decision)
+            answer, token = self._ask_opener(session, host, port, decision)
             with self._lock:
                 # The TTL is checked again: an answer that arrives after expiry changes nothing.
                 self._expire_locked()
                 if session.status in TERMINAL:
                     return
+                if answer == "ACTIVE":
+                    session.peer_token = token
                 if answer is not None:
                     session.peer_decision = "CONFIRM" if answer == "ACTIVE" else (
                         answer if answer in _DECISIONS else session.peer_decision)
@@ -692,10 +811,13 @@ class PairingManager:
                 if session.status not in TERMINAL:
                     self._changed.wait(timeout=POLL_INTERVAL_S)
 
-    def _ask_opener(self, session: Session, host: str, port: int, decision: str) -> str | None:
+    def _ask_opener(self, session: Session, host: str, port: int, decision: str) -> tuple[str | None, str | None]:
+        """Returns the opener's signed state and, with ACTIVE, the pair token it issued us."""
         sid = session.sid
-        body = json.dumps({"session": sid, "decision": decision,
-                           "mac": _mac(session.secret, "decision", sid, decision)}).encode()
+        # CONFIRM carries the pair token this Node issues to the opener.
+        token = session.issued_token if decision == "CONFIRM" else ""
+        body = json.dumps({"session": sid, "decision": decision, "token": token,
+                           "mac": _mac(session.secret, "decision", sid, decision, token)}).encode()
         try:
             connection = http.client.HTTPConnection(host, port, timeout=PEER_REQUEST_TIMEOUT_S)
             connection.request("POST", "/v1/pairing", body=body, headers={"Content-Type": "application/json"})
@@ -703,38 +825,45 @@ class PairingManager:
             data = response.read(MAX_CARD_BYTES)
             connection.close()
             if response.status != 200:
-                return None
+                return None, None
             answer = json.loads(data)
-            opener = answer["opener_state"]
-            if opener not in _OPENER_STATES or not hmac.compare_digest(
-                answer["mac"], _mac(session.secret, "answer", sid, decision, opener)
-            ):
-                return None
-            return opener
+            opener, issued = answer["opener_state"], answer["token"]
+            if (opener not in _OPENER_STATES or not isinstance(issued, str)
+                    or (opener == "ACTIVE") != bool(_TOKEN.fullmatch(issued))
+                    or not hmac.compare_digest(answer["mac"], _mac(session.secret, "answer", sid, decision, opener,
+                                                                   issued))):
+                return None, None
+            return opener, issued or None
         except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
-            return None
+            return None, None
 
     # -- opener side of the peer protocol --
     def peer_decision(self, request: dict) -> dict | None:
         """Handle the joiner's poll. Returns the signed answer, or None to refuse."""
         sid, decision, mac = request.get("session"), request.get("decision"), request.get("mac")
-        if not isinstance(sid, str) or decision not in _DECISIONS or not isinstance(mac, str):
+        token = request.get("token")
+        if (not isinstance(sid, str) or decision not in _DECISIONS or not isinstance(mac, str)
+                or not isinstance(token, str) or (decision == "CONFIRM") != bool(_TOKEN.fullmatch(token))):
             return None
         with self._lock:
             self._expire_locked()
             session = self._current if self._current is not None and self._current.sid == sid else \
                 self._recent.get(sid)
             if (session is None or session.role != "opener" or session.peer is None
-                    or not hmac.compare_digest(mac, _mac(session.secret, "decision", sid, decision))):
+                    or not hmac.compare_digest(mac, _mac(session.secret, "decision", sid, decision, token))):
                 return None
             if decision != "PENDING" and session.peer_decision == "PENDING" and session.status == "CONFIRM":
                 session.peer_decision = decision
+                if decision == "CONFIRM":
+                    session.peer_token = token
                 self._settle_opener_locked(session)
                 self._changed.notify_all()
             # Report what is actually stored, never a stale local decision.
             opener = {"ACTIVE": "ACTIVE", "REJECTED": "REJECT", "CANCELED": "REJECT", "EXPIRED": "EXPIRED",
                       "FAILED": "FAILED"}.get(session.status, session.local_decision)
-            return {"opener_state": opener, "mac": _mac(session.secret, "answer", sid, decision, opener)}
+            issued = session.issued_token if opener == "ACTIVE" else ""
+            return {"opener_state": opener, "token": issued,
+                    "mac": _mac(session.secret, "answer", sid, decision, opener, issued)}
 
 
 class _PeerServer:
@@ -749,6 +878,19 @@ class _PeerServer:
                 pass
 
             def do_POST(self):
+                if self.path == "/v1/pair/revoke":
+                    authorization = self.headers.get("Authorization", "")
+                    result = outer.peer_revoke(authorization.removeprefix("Bearer ")) \
+                        if authorization.startswith("Bearer ") else None
+                    code, payload = {True: (200, {"revoked": True}), False: (404, {"error": "UNKNOWN_PAIR"}),
+                                     None: (403, {"error": "PAIRING_REFUSED"})}[result]
+                    data = json.dumps(payload).encode()
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
                 answer = None
                 if self.path == "/v1/pairing" and self.headers.get("Content-Type") == "application/json":
                     try:

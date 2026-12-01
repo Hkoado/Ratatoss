@@ -5,6 +5,7 @@ The real Croc exchange and sidecar run in packaging/croc-direct/pairing_e2e.py.
 
 import hashlib
 import json
+import re
 import os
 import socket
 import stat
@@ -325,8 +326,9 @@ class PairingFlowTests(Fixture):
         self.until(self.a, "EXPIRED")
         session = self.a._current
         sid = session.sid
-        answer = self.a.peer_decision({"session": sid, "decision": "CONFIRM",
-                                       "mac": pairing._mac(session.secret, "decision", sid, "CONFIRM")})
+        token = "ab" * 32
+        answer = self.a.peer_decision({"session": sid, "decision": "CONFIRM", "token": token,
+                                       "mac": pairing._mac(session.secret, "decision", sid, "CONFIRM", token)})
         self.assertEqual(answer["opener_state"], "EXPIRED")
         self.decide(self.b, "CONFIRM")
         time.sleep(1.5)
@@ -480,7 +482,8 @@ class PairingFlowTests(Fixture):
             self.a.revoke(device)
         self.assertEqual(error.exception.code, "NOT_ACTIVE")
 
-        self.b.revoke(self.a.identity.device_id)
+        # A's unpair notice reached B, so B is no longer paired either.
+        wait_for(lambda: [pair.state for pair in self.pairs(self.b)] == ["REVOKED"])
         self.exchange()
         self.decide(self.a, "CONFIRM")
         self.decide(self.b, "CONFIRM")
@@ -528,6 +531,138 @@ class PairingFlowTests(Fixture):
             self.a.decide("0" * 16, "CONFIRM")
         with self.assertRaises(PairingError):
             self.a.decide("0" * 16, "MAYBE")
+
+
+class PairTokenTests(Fixture):
+    """Pair tokens and unpair notices (ADR 0004 §5, #98 PR 4a)."""
+
+    def paired(self):
+        self.exchange()
+        self.decide(self.a, "CONFIRM")
+        self.decide(self.b, "CONFIRM")
+        self.until(self.a, "ACTIVE")
+        self.until(self.b, "ACTIVE")
+
+    def issued_hash(self, manager, device_id):
+        connection = open_database(manager.data_dir / NODE_DATABASE_NAME, "node")
+        try:
+            row = connection.execute("SELECT token_sha256 FROM pair_tokens WHERE device_id = ?", (device_id,)).fetchone()
+        finally:
+            connection.close()
+        return None if row is None else row[0]
+
+    def test_each_node_holds_the_bearer_the_other_issued(self):
+        self.paired()
+        a_id, b_id = self.a.identity.device_id, self.b.identity.device_id
+        a_holds, b_holds = self.a.credentials.bearer(b_id), self.b.credentials.bearer(a_id)
+        self.assertRegex(a_holds, r"^[0-9a-f]{64}$")
+        self.assertNotEqual(a_holds, b_holds)
+        self.assertEqual(self.issued_hash(self.b, a_id), hashlib.sha256(bytes.fromhex(a_holds)).digest())
+        self.assertEqual(self.issued_hash(self.a, b_id), hashlib.sha256(bytes.fromhex(b_holds)).digest())
+        for manager in (self.a, self.b):
+            view = json.dumps(manager.state())
+            self.assertNotIn(a_holds, view)
+            self.assertNotIn(b_holds, view)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.a.credentials.path.stat().st_mode), 0o600)
+
+    def test_unpair_reaches_the_other_device(self):
+        self.paired()
+        self.a.revoke(self.b.identity.device_id)
+        wait_for(lambda: [pair.state for pair in self.pairs(self.b)] == ["REVOKED"])
+        wait_for(lambda: self.a.credentials.pending() == [])
+        self.assertIsNone(self.a.credentials.bearer(self.b.identity.device_id))
+        self.assertIsNone(self.b.credentials.bearer(self.a.identity.device_id))
+        self.assertIsNone(self.issued_hash(self.a, self.b.identity.device_id))
+        self.assertIsNone(self.issued_hash(self.b, self.a.identity.device_id))
+        self.assertNotIn(self.a.identity.dial_public, self.b.link_host.link.allowed)
+        self.assertIn(self.a.identity.listen_public, self.b.link_host.link.closed_dials)
+        self.assertFalse(self.a.state()["pairs"][0]["unpair_notice_pending"])
+
+    def test_unpair_notice_waits_until_the_other_device_is_reachable(self):
+        self.paired()
+        b_link = self.network.links.pop(self.b.identity.listen_public)
+        self.a.revoke(self.b.identity.device_id)
+        time.sleep(0.5)
+        self.assertEqual([item.device_id for item in self.a.credentials.pending()], [self.b.identity.device_id])
+        self.assertTrue(self.a.state()["pairs"][0]["unpair_notice_pending"])
+        self.assertEqual([pair.state for pair in self.pairs(self.b)], ["ACTIVE"])
+        self.network.links[self.b.identity.listen_public] = b_link
+        self.assertTrue(self.a.deliver_revocations())
+        self.assertEqual([pair.state for pair in self.pairs(self.b)], ["REVOKED"])
+        self.assertEqual(self.a.credentials.pending(), [])
+
+    def test_unpair_endpoint_needs_the_issued_token(self):
+        self.paired()
+        for headers, want in (({"Authorization": "Bearer " + "ab" * 32}, 404), ({}, 403),
+                              ({"Authorization": "Bearer short"}, 403)):
+            connection = http.client.HTTPConnection("127.0.0.1", self.b._server.port, timeout=5)
+            connection.request("POST", "/v1/pair/revoke", body=b"", headers={"Content-Length": "0", **headers})
+            response = connection.getresponse()
+            response.read()
+            connection.close()
+            self.assertEqual(response.status, want)
+        self.assertEqual([pair.state for pair in self.pairs(self.b)], ["ACTIVE"])
+
+    def test_confirm_without_a_token_is_refused(self):
+        self.exchange()
+        session = self.a._current
+        sid = session.sid
+        for token in ("", "short"):
+            request = {"session": sid, "decision": "CONFIRM", "token": token,
+                       "mac": pairing._mac(session.secret, "decision", sid, "CONFIRM", token)}
+            self.assertIsNone(self.a.peer_decision(request))
+        self.assertEqual(self.session(self.a)["peer_decision"], "PENDING")
+
+    def test_listener_starts_with_the_node_when_pairs_exist(self):
+        self.paired()
+        self.a.close()
+        restarted = PairingManager(self.a.data_dir, self.channel, FakeLinkHost(self.network, self.a.identity),
+                                   clock_ms=self.clock)
+        self.addCleanup(restarted.close)
+        restarted.start()
+        wait_for(lambda: self.b.identity.dial_public in restarted.link_host.link.allowed)
+        self.assertEqual(restarted.link_host.link.services, {PAIRING_PORT: restarted._server.port})
+        lonely = self.node("C", 13)
+        lonely.start()
+        time.sleep(0.3)
+        self.assertEqual(lonely.link_host.started, 0)
+
+
+class PairedModeContractTests(unittest.TestCase):
+    """The example /api/state for #124 follows the contract in spec/api/README.md (#123)."""
+
+    EXAMPLE = Path(__file__).resolve().parents[1] / "spec" / "api" / "examples" / "node-state-paired.json"
+
+    @unittest.skipUnless(EXAMPLE.is_file(), "spec/ is kept outside the installed wheel")
+    def test_example_state_matches_the_contract(self):
+        raw = self.EXAMPLE.read_text(encoding="utf-8")
+        state = json.loads(raw)
+        uuid = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+        self.assertEqual(set(state), {"mode", "device", "pairs", "offers", "jobs"})
+        self.assertEqual(state["mode"], "paired")
+        self.assertEqual(set(state["device"]), {"device_id", "identity_code", "display_name", "controller", "error",
+                                                "rx_slots", "tx_slots", "rx_active", "tx_active", "links"})
+        self.assertEqual(state["device"]["controller"], "local")
+        for pair in state["pairs"]:
+            self.assertEqual(set(pair), {"device_id", "display_name", "identity_code", "state", "online"})
+            self.assertRegex(pair["device_id"], uuid)
+            self.assertIn(pair["state"], ("ACTIVE", "REVOKED"))
+        for offer in state["offers"]:
+            self.assertEqual(set(offer), {"offer_id", "source_device_id", "source_name", "file_name", "size_bytes",
+                                          "expires_at", "save_location", "reason", "state", "ui", "allow_forward",
+                                          "can_act"})
+        progress_fields = {"job_id", "total_bytes", "verified_bytes", "activity", "connection", "rechecking",
+                           "receipt", "file_verified", "location", "eta", "outcome"}
+        for job in state["jobs"]:
+            self.assertTrue({"job_id", "role", "file_name", "state", "consent", "allow_forward", "error",
+                             "progress"} <= set(job))
+            self.assertEqual(set(job["progress"]), progress_fields)
+            for target in job.get("targets", []):
+                self.assertEqual(set(target), {"device_id", "device_name", "state", "relay", "progress"})
+                self.assertEqual(set(target["progress"]), progress_fields)
+        # No token, key or Croc code in the view.
+        self.assertIsNone(re.search(r"[0-9a-f]{64}|nodekey:|privkey:", raw))
 
 
 class NodeApiTests(Fixture):
