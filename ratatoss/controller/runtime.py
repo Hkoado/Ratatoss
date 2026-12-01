@@ -1,5 +1,6 @@
 """SQLite transaction and scheduler lifecycle for one controller process."""
 
+import logging
 import sqlite3
 import time
 from collections.abc import Callable, Iterator, Mapping
@@ -8,25 +9,37 @@ from pathlib import Path
 from threading import Lock
 
 from ..database import open_database
+from ..plars_decision_log import dumps
 from .config import ControllerConfig
 from .leases import SessionCodes, reset_connections
+from .plars import PlarsScheduler
 from .registry import Registry, SlotReport
 from .schedule import issue_assignments, relay_confirmed
+
+LOGGER = logging.getLogger(__name__)
 
 
 def wall_clock_ms() -> int:
     return time.time_ns() // 1_000_000
 
 
+def monotonic_clock_ms() -> int:
+    return time.monotonic_ns() // 1_000_000
+
+
 class ControllerRuntime:
     def __init__(self, database: Path, config: ControllerConfig,
-                 *, clock: Callable[[], int] = wall_clock_ms):
+                 *, clock: Callable[[], int] = wall_clock_ms,
+                 monotonic_clock: Callable[[], int] = monotonic_clock_ms):
         self.database = database
         self.config = config
         self.clock = clock
+        self.monotonic_clock = monotonic_clock
         self.codes = SessionCodes()
         self._writer = Lock()
+        self._tick_lock = Lock()
         self._slot_reports: dict[str, SlotReport] = {}
+        self._plars = PlarsScheduler(config) if config.plars is not None else None
 
     def relay_authorized(self, registry: Registry, assignment: Mapping) -> bool:
         """ADR 0003: a relay link carries a batch only for a target that confirmed it."""
@@ -56,7 +69,24 @@ class ControllerRuntime:
         self.codes = SessionCodes()
 
     def tick(self) -> list[str]:
-        with self.transaction() as registry:
-            issued = issue_assignments(registry, self.config.schedule, self.config.lease_profiles)
-            self.codes.discard_expired(registry.now_ms)
-        return issued
+        with self._tick_lock:
+            with self.transaction() as registry:
+                if self._plars is None:
+                    issued = issue_assignments(registry, self.config.schedule, self.config.lease_profiles)
+                else:
+                    issued, decisions, reservations, modes, receipt_cursor = self._plars.dispatch(
+                        registry, self.monotonic_clock(),
+                    )
+                self.codes.discard_expired(registry.now_ms)
+            if self._plars is not None:
+                self._plars.reservations = reservations
+                self._plars.modes = modes
+                self._plars.tick += 1
+                if decisions:
+                    try:
+                        with self.config.plars.decision_log.open("a", encoding="utf-8") as log:
+                            log.writelines(dumps(record) + "\n" for record in decisions)
+                        self._plars.receipt_cursor = receipt_cursor
+                    except OSError as error:
+                        LOGGER.warning("PLARS decision log write failed (%s)", type(error).__name__)
+            return issued

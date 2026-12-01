@@ -226,11 +226,8 @@ def pin_derp_home_region(data_dir: Path, region_id: int) -> DeviceIdentity:
         raise ValueError("DERP home region must be a positive integer")
     data_dir = Path(data_dir)
     path = data_dir / IDENTITY_NAME
-    current = _read(path)
-    if current.derp_home_region is not None:
-        return current
     with _pin_lock(data_dir):
-        # Re-read under the lock: whoever pinned first keeps its region.
+        # Windows can refuse reads while another pin is replacing the identity.
         current = _read(path)
         if current.derp_home_region is not None:
             return current

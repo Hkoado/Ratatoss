@@ -57,6 +57,7 @@ def tick_record(*, job_id: str, tick: int, now_ms: int, snapshot: Snapshot,
             "finish_in_ms": item.finish_in_ms,
             "wan_bytes": item.wan_bytes,
             "origin_bytes": item.origin_bytes,
+            **({"link": item.link} if item.link else {}),
         }
         for item in result.selections
     ]
@@ -72,6 +73,7 @@ def tick_record(*, job_id: str, tick: int, now_ms: int, snapshot: Snapshot,
             "lease_budget_ms": snapshot.lease_budget_ms,
             "lease_margin_ms": snapshot.lease_margin_ms,
             "starvation_ms": snapshot.starvation_ms,
+            **({"max_selections": snapshot.max_selections} if snapshot.max_selections is not None else {}),
             # PLARS selection only assigns batches a target is missing.
             "redundant_replication": False,
         },
@@ -105,9 +107,18 @@ def tick_record(*, job_id: str, tick: int, now_ms: int, snapshot: Snapshot,
                     "setup_ms": route.setup_ms,
                     "wan": route.wan,
                     "resources": sorted(route.resources),
+                    **({
+                        "link": route.link,
+                        "verify_ms": route.verify_ms,
+                        "lease_budget_ms": route.lease_budget_ms,
+                        "lease_margin_ms": route.lease_margin_ms,
+                        "lease_setup_ms": route.lease_setup_ms,
+                        "eligible_batches": sorted(route.eligible_batches)
+                        if route.eligible_batches is not None else None,
+                    } if route.link else {}),
                 }
                 for route in sorted(snapshot.routes,
-                                    key=lambda route: (route.source_id, route.target_id))
+                                    key=lambda route: (route.source_id, route.target_id, route.link))
             ],
             "resources": [
                 {"resource_id": resource.resource_id, "available_bps": resource.available_bps}
@@ -117,6 +128,7 @@ def tick_record(*, job_id: str, tick: int, now_ms: int, snapshot: Snapshot,
                 {"target_id": target_id, "batch_id": batch_id}
                 for target_id, batch_id in sorted(snapshot.leased)
             ],
+            **({"link_slots": dict(snapshot.link_slots)} if snapshot.link_slots else {}),
         },
         "selections": selections,
         "waiting": [
