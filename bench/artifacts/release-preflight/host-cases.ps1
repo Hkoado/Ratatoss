@@ -1,4 +1,4 @@
-﻿param([string]$Setup, [string]$Work)
+﻿param([string]$Setup, [string]$Work, [string]$Manifest)
 $ErrorActionPreference = 'Stop'
 $inst = Join-Path $Work 'inst'
 $bk = Join-Path $Work 'backup'
@@ -6,6 +6,12 @@ $data = Join-Path $env:LOCALAPPDATA 'Ratatoss'
 $menu = Join-Path ([Environment]::GetFolderPath('Programs')) 'Ratatoss'
 $regKey = 'HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{65E60AFD-3F08-4FC7-9206-02E65C2ABC49}_is1'
 $res = [ordered]@{}
+# Record the digest of the exact file this run installs and stop before touching anything
+# when it differs from the candidate manifest.
+$expected = (Get-Content -Raw -Encoding utf8 $Manifest | ConvertFrom-Json).installer.sha256
+$actual = (Get-FileHash -Algorithm SHA256 $Setup).Hash.ToLowerInvariant()
+$res.installer = [ordered]@{ file = Split-Path -Leaf $Setup; sha256 = $actual; manifest = Split-Path -Leaf $Manifest; matches_manifest = ($actual -eq $expected) }
+if ($actual -ne $expected) { $res | ConvertTo-Json -Depth 4; throw "Installer SHA-256 $actual differs from manifest $expected" }
 New-Item -ItemType Directory -Force $bk | Out-Null
 
 function Stop-TestNode {
@@ -21,7 +27,11 @@ function Get-NodePort {
     while ((Get-Date) -lt $deadline) {
         $ids = @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($inst, 'OrdinalIgnoreCase') } | ForEach-Object Id)
         $l = @(Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -ErrorAction SilentlyContinue | Where-Object { $ids -contains $_.OwningProcess })
-        if ($l.Count -gt 0) { return @{ port = $l[0].LocalPort; listeners = $l.Count } }
+        # Since #118 the Node also listens on loopback for the pairing peer server (POST only).
+        # The web UI is the listener whose health endpoint answers 200. A listener that accepts
+        # but never answers must not hold the loop past its deadline.
+        $ui = @($l | Where-Object { (& curl.exe --noproxy '*' --max-time 2 -s -o NUL -w '%{http_code}' "http://127.0.0.1:$($_.LocalPort)/api/health") -eq '200' })
+        if ($ui.Count -gt 0) { return @{ port = $ui[0].LocalPort; listeners = $ui.Count; loopback_listeners = $l.Count } }
         Start-Sleep -Milliseconds 500
     }
     throw 'Node did not listen within 40 s'
@@ -45,7 +55,7 @@ $res.elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.Window
 try {
     # 1. Install and shortcuts
     $res.install_exit = Install-Candidate 'setup-1'
-    $res.files = @('Ratatoss.exe', 'Ratatoss-Terminal.exe', 'croc.exe', 'croc-direct.exe') | Where-Object { Test-Path (Join-Path $inst $_) }
+    $res.files = @('Ratatoss.exe', 'Ratatoss-Terminal.exe', 'croc.exe', 'croc-direct.exe', 'ratatoss-link.exe') | Where-Object { Test-Path (Join-Path $inst $_) }
     $shell = New-Object -ComObject WScript.Shell
     $res.shortcuts = @('Ratatoss.lnk', 'Ratatoss Terminal.lnk') | ForEach-Object {
         $lnk = Join-Path $menu $_
