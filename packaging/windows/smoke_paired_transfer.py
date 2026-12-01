@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import traceback
 from contextlib import ExitStack, closing
 from pathlib import Path
 
@@ -82,7 +83,11 @@ def start_nodes(stack, install, root):
 
 
 def show(page, tab, anchor):
-    page.goto(f"http://{LOOPBACK}:{tab.port}/#{anchor}", wait_until="domcontentloaded")
+    origin = f"http://{LOOPBACK}:{tab.port}"
+    if page.url.startswith(origin + "/"):
+        page.evaluate("(anchor) => { window.location.hash = anchor; }", anchor)
+    else:
+        page.goto(f"{origin}/#{anchor}", wait_until="domcontentloaded")
 
 
 def pair(a, b, report):
@@ -128,10 +133,16 @@ def counts(directory, job_id):
 def transfer(source, target, fixture, report):
     src_dir, a, src_api = source
     _, b, dst_api = target
+    report["step"] = "navigate"
     show(a, src_api, "gui")
     show(b, dst_api, "nhan")
-    a.locator('#tao-luot-gui input[type="file"]').set_input_files(fixture)
+    report["step"] = "select_file"
+    with a.expect_file_chooser() as chooser:
+        a.locator("#chon-tep").click()
+    chooser.value.set_files(str(fixture))
+    report["step"] = "select_target"
     a.locator('#dich-gui input[name="target"]').check(timeout=20_000)
+    report["step"] = "upload"
     with a.expect_response(lambda response: response.url.endswith("/api/jobs/upload")) as sent:
         a.locator('#tao-luot-gui button[type="submit"]').click()
     if not sent.value.ok:
@@ -242,6 +253,9 @@ def main():
         report["status"] = "pass"
     except Exception as exc:
         report["failure_type"] = type(exc).__name__
+        report["harness_frames"] = [{"function": frame.name, "line": frame.lineno}
+                                    for frame in traceback.extract_tb(exc.__traceback__)
+                                    if Path(frame.filename).name == Path(__file__).name]
         print(f"Windows smoke failed during {report.get('stage')}: {type(exc).__name__}")
         # Playwright can include page text or form values in exceptions.
         sys.exit(1)
