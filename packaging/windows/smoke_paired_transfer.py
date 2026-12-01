@@ -114,7 +114,8 @@ def pair(a, b, report):
     for control in reversed(confirm):
         control.click()
     for _, page, _ in (a, b):
-        expect(page.locator("#cap-ghep-truc-tiep li")).to_have_count(1, timeout=30_000)
+        revoke = page.locator("#cap-ghep-truc-tiep").get_by_role("button", name="Hủy ghép", exact=True)
+        expect(revoke).to_have_count(1, timeout=30_000)
     report["two_active_pairs"] = True
 
 
@@ -234,10 +235,20 @@ def run(install, report):
         for _, page, api in participants:
             show(page, api, "thiet-bi")
         first = participants[0][1]
-        first.locator("#cap-ghep-truc-tiep").get_by_role("button", name="Hủy ghép").click()
-        first.get_by_role("button", name="Xác nhận hủy ghép").click()
-        for _, page, _ in participants:
-            expect(page.locator("#cap-ghep-truc-tiep li")).to_have_count(0, timeout=25_000)
+        first.locator("#cap-ghep-truc-tiep").get_by_role("button", name="Hủy ghép", exact=True).click()
+        with first.expect_response(lambda response: response.url.endswith("/revoke")) as revoked:
+            first.get_by_role("button", name="Xác nhận hủy ghép").click()
+        report["unpair_status"] = revoked.value.status
+        if not revoked.value.ok:
+            raise RuntimeError("Unpair request failed")
+        for _, page, api in participants:
+            empty = page.locator("#cap-ghep-truc-tiep").get_by_text(
+                "Chưa ghép trực tiếp với thiết bị nào.", exact=True,
+            )
+            expect(empty).to_be_visible(timeout=25_000)
+            status, state, _ = api.request("GET", "/api/device-pairing")
+            if status != 200 or [pair["state"] for pair in state["pairs"]] != ["REVOKED"]:
+                raise RuntimeError("Peer did not record the revocation")
         report["unpair_notice"] = True
         report["stage"] = "repair"
         pair(*participants, report["repair"])
