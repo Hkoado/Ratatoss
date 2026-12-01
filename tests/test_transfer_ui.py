@@ -127,7 +127,8 @@ class TransferUITests(unittest.TestCase):
         parser.close()
         self.assertEqual(parser.violations, [])
         self.assertEqual(parser.stylesheets, ["/theme.css", "/elements.css", "/transfer-ui.css", "/style.css"])
-        self.assertEqual(parser.scripts, ["/transfer-ui.js", "/app.js"])
+        # theme-init.js comes first so the saved theme applies before the page paints.
+        self.assertEqual(parser.scripts, ["/theme-init.js", "/transfer-ui.js", "/app.js"])
         self.assertEqual(parser.images, ["/ratatoss-logo.webp"])
         self.assertTrue({"tong-quan", "thiet-bi", "gui", "nhan", "tien-do", "tao-luot-gui",
                          "danh-sach-nhan", "danh-sach-tien-do"} <= parser.ids)
