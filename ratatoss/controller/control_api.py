@@ -15,11 +15,14 @@ from .api import respond
 from .common import IDEMPOTENCY_CONFLICT, Reply, decode_body, error, payload_sha256
 from .registry import SQLITE_MAX_INTEGER, Registry, RegistryError, is_uuid4, validate_job
 from .runtime import ControllerRuntime
-from .schedule import confirm_relay, with_relay_state
+from .schedule import confirm_relay
 
 FAIL_CODES = ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT", "DIRECT_PATH_UNAVAILABLE")
 
 Identify = Callable[[sqlite3.Connection, list[str]], str | None]
+IdentifyRequest = Callable[
+    [Registry, list[str], list[str], str, str, str | None, str | None], tuple[str, str | None]
+]
 ActivePairId = Callable[[sqlite3.Connection, str, str], str | None]
 Operation = Callable[[Registry, str, dict | None, bool], dict]
 DIGEST = re.compile(r"[0-9a-f]{64}")
@@ -73,8 +76,9 @@ def _digest(value: object) -> str:
     return value
 
 
-def create_control_app(runtime: ControllerRuntime, *, identify: Identify,
-                       active_pair_id: ActivePairId, tick_seconds: float = 1) -> FastAPI:
+def create_control_app(runtime: ControllerRuntime, *, identify: Identify | None = None,
+                       active_pair_id: ActivePairId, tick_seconds: float = 1,
+                       identify_request: IdentifyRequest | None = None) -> FastAPI:
     """Start one controller runtime and drive periodic assignment maintenance."""
     if tick_seconds <= 0:
         raise ValueError("Scheduler interval must be positive")
@@ -104,13 +108,17 @@ def create_control_app(runtime: ControllerRuntime, *, identify: Identify,
             await task
 
     app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None)
-    app.include_router(create_control_router(runtime, identify=identify, active_pair_id=active_pair_id))
+    app.include_router(create_control_router(runtime, identify=identify, active_pair_id=active_pair_id,
+                                             identify_request=identify_request))
     return app
 
 
-def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
-                          active_pair_id: ActivePairId) -> APIRouter:
+def create_control_router(runtime: ControllerRuntime, *, identify: Identify | None = None,
+                          active_pair_id: ActivePairId,
+                          identify_request: IdentifyRequest | None = None) -> APIRouter:
     """Build the control routes. The mounted app supplies identity lookup."""
+    if (identify is None) == (identify_request is None):
+        raise ValueError("Provide exactly one controller identity lookup")
     router = APIRouter(prefix="/v1")
 
     async def run(request: Request, operation: Operation, *, resource_id: str | None = None,
@@ -130,7 +138,13 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
             # Identify under the same lock used to authorize and record mutations.
             with runtime.transaction(write=method != "GET" or refresh) as registry:
                 try:
-                    device_id = identify(registry.db, headers)
+                    if identify_request is None:
+                        device_id = identify(registry.db, headers)
+                    else:
+                        device_id, request.state.control_job_id = identify_request(
+                            registry, headers, request.headers.getlist("x-ratatoss-job"),
+                            method, request.scope["route"].path, resource_id, resource,
+                        )
                     if device_id is None:
                         raise RegistryError(401)
                     if resource_id is not None and not is_uuid4(resource_id):
@@ -192,7 +206,8 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
 
     @router.get("/offers/{offer_id}")
     async def get_offer(offer_id: str, request: Request):
-        return await run(request, lambda r, d, _, _replay: r.get_offer(d, offer_id), resource_id=offer_id)
+        return await run(request, lambda r, d, _, _replay: r.get_offer(d, offer_id),
+                         resource_id=offer_id, resource="offer")
 
     @router.post("/offers/{offer_id}/decision")
     async def decide_offer(offer_id: str, request: Request):
@@ -211,9 +226,8 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
 
     @router.get("/jobs/{job_id}/status")
     async def job_status(job_id: str, request: Request):
-        return await run(request, lambda r, d, _, _replay: with_relay_state(
-            r, runtime.config.schedule, runtime.config.lease_profiles, r.job_status(d, job_id),
-        ), resource_id=job_id)
+        return await run(request, lambda r, d, _, _replay: runtime.job_status(r, d, job_id),
+                         resource_id=job_id)
 
     @router.post("/offers/{offer_id}/relay-consent")
     async def relay_consent(offer_id: str, request: Request):
@@ -237,7 +251,7 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
     async def reconcile(job_id: str, request: Request):
         def apply(registry, device_id, body, replay):
             _keys(body, "boot_id", "verified_batch_ids")
-            return connections.reconcile(
+            return runtime.reconcile(
                 registry, device_id, job_id, _uuid(body["boot_id"]),
                 _unique_list(body["verified_batch_ids"],
                              lambda value: type(value) is int and 0 <= value <= SQLITE_MAX_INTEGER),
@@ -249,7 +263,8 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify,
     @router.get("/devices/me/assignments")
     async def list_assignments(request: Request):
         def apply(registry, device_id, _body, _replay):
-            snapshot = leases.list_assignments(registry, device_id, runtime.codes)
+            snapshot = leases.list_assignments(registry, device_id, runtime.codes,
+                                               job_id=getattr(request.state, "control_job_id", None))
             # Hide relay leases the target never confirmed, e.g. from an older scheduler.
             snapshot["assignments"] = [item for item in snapshot["assignments"]
                                        if runtime.relay_authorized(registry, item)]

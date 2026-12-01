@@ -73,7 +73,12 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
     pairing = pairing_manager(settings, identity, bundled_croc=bundled_croc, bundled_link=bundled_link)
     config = node_config_path(settings, config)
     if config is None:
-        return create_app(port, identity=identity, pairing=pairing)
+        if pairing is None:
+            return create_app(port, identity=identity)
+        from .paired_node import from_installation
+
+        agent = from_installation(settings.data_dir, pairing, bundled_direct_croc)
+        return create_app(port, agent, identity=identity, pairing=pairing)
 
     from .agent import NodeAgent
     from .controller_client import ControllerClient

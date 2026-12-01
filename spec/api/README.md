@@ -152,6 +152,23 @@ Mã lỗi riêng: `503 PAIRING_UNAVAILABLE` (thiếu Croc hoặc `ratatoss-link`
 3. Poll assignment khi còn slot hoặc đang chạy. Node chỉ nhận RX/TX cho job đã đối chiếu trong epoch hiện tại, có consent cục bộ, cùng SHA-256 manifest, link có ngân sách và adapter. Trường hợp khác trả `fail` với `NO_SLOT` mà không mở Croc. RX giữ staging qua `begin_receive`, gọi `ready`, rồi kiểm lại lease còn lại theo đồng hồ monotonic từ lúc gửi request trước khi mở adapter. Hết ngân sách thì báo `TRANSPORT_TIMEOUT`. TX giữ slot khi assignment còn `OFFERED` và chỉ chạy khi nhận mã.
 4. Assignment biến khỏi snapshot đầy đủ thì Node hủy lần truyền và bỏ staging. Sau `commit_receive`, Node gửi ACK. Khi đủ batch, Node ghép và công bố tệp ở vị trí đã chọn rồi gửi receipt.
 
+### Controller nhúng và danh sách thành viên (#123)
+
+Controller nhúng phục vụ HTTP trên cổng loopback do hệ điều hành cấp. `ratatoss-link` chuyển tiếp cổng đường hầm `7101` tới listener khi máy có job nguồn. Cùng một Node có thể gửi qua controller của mình và nhận qua controller của thiết bị khác. Bản cài Windows dùng Croc direct-only cho lượt đầu và chỉ dùng profile relay sau khi đích xác nhận. Ngân sách mặc định ở chế độ này dùng khi lập lịch và chưa phải số đo goodput. [ADR 0004 mục 4–5 và 7](../governance/adr/0004-device-identity-discovery.md#quyết-định)
+
+| Lệnh phía đích | Quyền |
+| --- | --- |
+| `GET /v1/offers`, `GET /v1/offers/{offer_id}`, `POST /v1/offers/{offer_id}/decision` | Token theo cặp `ACTIVE`. Mỗi đích chỉ truy cập các offer của mình. |
+| `POST /v1/jobs/{job_id}/credentials` | Token theo cặp của chính đích có offer `ACCEPTED`. Kết quả là `{token, roster_key, roster, member}`. `roster` là bản nguồn đã phát gần nhất. `member` là bản ghi của chính đích đang nhận gói riêng. Đích kiểm manifest và khóa đã ghim, sau đó lưu gói riêng rồi mới xác nhận. |
+| `POST /v1/jobs/{job_id}/roster` | Token theo job. Lần đầu xác nhận đã lưu gói riêng. Nguồn thêm đúng một thành viên, tăng `version` và trả roster đã có `roster_tags`. Gửi lại chỉ đọc bản mới nhất, kể cả khi response của lần xác nhận trước bị mất. |
+| Heartbeat, reconcile, poll assignment, ready, ACK, fail, receipt, relay consent, withdraw và status | Đích gửi `Authorization: Bearer <job-token>` và `X-Ratatoss-Job: <job_id>`. Controller kiểm token, job, trạng thái offer và vai trò trước khi tra idempotency. Poll chỉ trả assignment thuộc job trong header. Khi đích đã `VERIFIED` và có quyền chuyển tiếp, chỉ giữ các thao tác heartbeat, reconcile, poll TX, fail và status khi job còn mở. |
+
+Bản ghi thành viên gồm `device_id`, `listen_public_key`, `dial_public_key`, `derp_home_region` và `token_sha256`. Roster gồm `job_id`, `manifest_sha256`, `cancel_commitment`, `source_device_id`, `version`, `members` và, khi đã phát cho các đích, `roster_tags`. Nguồn bắt đầu ở phiên bản 1 với chính mình. Nguồn chỉ thêm đích sau xác nhận và giữ nguyên bản ghi đã phát.
+
+Đầu vào HMAC là JSON của roster bỏ trường `roster_tags`, mã hóa UTF-8, không khoảng trắng hoặc xuống dòng. Sắp xếp khóa của mọi object theo thứ tự từ điển và sắp xếp `members` theo `device_id` tăng dần. Mỗi thẻ là HMAC-SHA256 dạng hex chữ thường với khóa là 32 byte giải mã từ `roster_key` của đích đó. `token_sha256` và `cancel_commitment` tính SHA-256 trên 32 byte giải mã từ chuỗi hex tương ứng. Các trường của roster chỉ dùng ASCII và số nguyên. Đích từ chối bản có tag sai, phiên bản không tăng hoặc thay bản ghi đã biết. Một response giống hệt bản đã lưu được coi là đã cập nhật.
+
+Token và khóa riêng trong gói này đi qua đường hầm tới đích của job. Nguồn giữ Bearer của đích trong gói chờ giao và xóa khi xử lý xác nhận. Đích giữ token đã nhận trong kho riêng. Thu hồi cặp dừng quyền cấp cặp, còn quyền theo job được kiểm riêng. Điều phối dự phòng và chuyển tiếp roster giữa các anchor theo ADR 0005 thuộc phần tiếp theo của #98.
+
 ## Kiểm thử HTTP của control plane
 
 `create_control_app` gắn các route job, offer, thu hồi cặp, heartbeat, reconcile, assignment và receipt. Hàm nhận một `ControllerRuntime` cùng hai hàm tra cứu danh tính và cặp đang hoạt động. Tra danh tính cho các thao tác ghi diễn ra sau khi giữ khóa SQLite, trước khi tra khóa idempotency. App chạy bộ lập lịch định kỳ mỗi giây và hủy lease cũ lúc khởi động.

@@ -122,6 +122,7 @@ class NodeAgent:
         piece_size: int = DEFAULT_PIECE_SIZE, batch_size: int = DEFAULT_BATCH_SIZE,
         heartbeat_s: float = 5.0, poll_s: float = 1.0, status_s: float = 2.0,
         clock: Callable[[], float] = time.monotonic,
+        load_saved_credentials: bool = True,
     ):
         self.store = store
         self._anonymous = client
@@ -142,7 +143,7 @@ class NodeAgent:
         self.status_s = status_s
         self.clock = clock
 
-        self.credentials: Credentials | None = load_credentials(store.root)
+        self.credentials: Credentials | None = load_credentials(store.root) if load_saved_credentials else None
         self.client = client.with_token(self.credentials.device_token) if self.credentials else None
         self.online = False
         self.last_error: str | None = None
@@ -240,7 +241,10 @@ class NodeAgent:
         return limit - sum(worker.role == role for worker in self.workers.values())
 
     def _open_jobs(self) -> list[dict]:
-        return [job for job in self.store.list_jobs(limit=200) if not job["closed"]]
+        return [job for job in self.store.list_jobs(limit=200) if not job["closed"] and self.owns_job(job)]
+
+    def owns_job(self, job: dict) -> bool:
+        return True
 
     @staticmethod
     def _active(job: dict) -> bool:
@@ -253,7 +257,7 @@ class NodeAgent:
             "boot_id": self.store.boot_id,
             "free_rx_slots": max(0, self._free("RX")),
             "free_tx_slots": max(0, self._free("TX")),
-            "active_assignment_ids": list(self.workers),
+            "active_assignment_ids": self.active_assignment_ids(),
         }
         was_online = self.online
         try:
@@ -265,6 +269,9 @@ class NodeAgent:
         self.last_error = None
         if result.get("reconcile_required") or not was_online:
             await self._reconcile_all()
+
+    def active_assignment_ids(self) -> list[str]:
+        return list(self.workers)
 
     async def _reconcile_all(self) -> None:
         """Queue a full snapshot per job for the new connection epoch.
@@ -352,8 +359,12 @@ class NodeAgent:
             if kind == "RECONCILE":
                 self.reconciled.add(job_id)
             if kind == "RECEIPT":
+                self._record_receipt(job_id)
                 self._next_status = 0
         return True
+
+    def _record_receipt(self, job_id: str) -> None:
+        pass
 
     # ---- assignments -----------------------------------------------------
 
@@ -400,7 +411,7 @@ class NodeAgent:
         if job is not None and self._active(job) and job_id not in self.reconciled:
             return  # Wait until this job's reconcile snapshot reached the controller.
         reason = None
-        if job is None or not self._active(job):
+        if job is None or not self.owns_job(job) or not self._active(job):
             reason = "NO_SLOT"
         elif job["manifest"].manifest_sha256() != assignment.get("manifest_sha256"):
             reason = "NO_SLOT"
@@ -575,11 +586,12 @@ class NodeAgent:
 
     # ---- status ----------------------------------------------------------
 
-    async def _refresh_status(self) -> None:
-        with suppress(ControllerUnavailable, ControllerError):
-            self.offers = (await self._call("GET", "/v1/offers")).get("offers", [])
-        with suppress(ControllerUnavailable, ControllerError):
-            self.pairs = (await self._call("GET", "/v1/pairs")).get("pairs", [])
+    async def _refresh_status(self, *, discover: bool = True) -> None:
+        if discover:
+            with suppress(ControllerUnavailable, ControllerError):
+                self.offers = (await self._call("GET", "/v1/offers")).get("offers", [])
+            with suppress(ControllerUnavailable, ControllerError):
+                self.pairs = (await self._call("GET", "/v1/pairs")).get("pairs", [])
         for job in await asyncio.to_thread(self._open_jobs):
             job_id = job["job_id"]
             if job_id in self.unpublished:
@@ -665,11 +677,13 @@ class NodeAgent:
             raise AgentError("NOT_ENROLLED", "Ghi danh thiết bị trước.")
         job_id = str(uuid4())
         try:
+            await self.prepare_publication(job_id, target_device_ids)
             manifest = await asyncio.to_thread(
                 self.store.import_source, job_id, self.credentials.device_id, source,
                 max_bytes=self.max_source_bytes, piece_size=self.piece_size, batch_size=self.batch_size,
             )
         except (StoreError, ValueError, OSError) as exc:
+            self.discard_publication(job_id)
             code = exc.args[0] if isinstance(exc, StoreError) else "SOURCE_NOT_AVAILABLE"
             raise AgentError(code, "Không đọc được tệp nguồn.", 400) from None
         self.unpublished[job_id] = {
@@ -678,6 +692,12 @@ class NodeAgent:
         }
         await self._publish(job_id)
         return {"job_id": job_id, "published": job_id not in self.unpublished}
+
+    async def prepare_publication(self, job_id: str, target_ids: list[str]) -> None:
+        pass
+
+    def discard_publication(self, job_id: str) -> None:
+        pass
 
     async def _publish(self, job_id: str) -> None:
         # Creation from the API and retries from the agent loop share this queue.
@@ -819,7 +839,7 @@ class NodeAgent:
 
     async def snapshot(self) -> dict:
         """Build the view the loopback UI renders. It never includes tokens or Croc codes."""
-        jobs = await asyncio.to_thread(self.store.list_jobs, limit=50)
+        jobs = [job for job in await asyncio.to_thread(self.store.list_jobs, limit=50) if self.owns_job(job)]
         local_offers = {job["offer_id"]: job for job in jobs if job["offer_id"]}
         offers = []
         for offer in self.offers:

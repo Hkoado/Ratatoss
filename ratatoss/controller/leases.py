@@ -138,14 +138,15 @@ def _view(row, role: str, now_ms: int, *, code: str | None = None) -> dict:
     return result
 
 
-def list_assignments(registry: Registry, device_id: str, codes: SessionCodes) -> dict:
+def list_assignments(registry: Registry, device_id: str, codes: SessionCodes, *, job_id: str | None = None) -> dict:
     maintain_dispatchable_leases(registry)
     codes.discard_expired(registry.now_ms)
     rows = registry.rows(
         "SELECT a.*, j.manifest_sha256 FROM assignments a JOIN jobs j USING (job_id) "
         "WHERE a.state IN ('OFFERED', 'RUNNING') AND a.expires_at_ms > ? "
-        "AND (a.source_device_id = ? OR a.target_device_id = ?) ORDER BY a.created_at_ms, a.rowid",
-        (registry.now_ms, device_id, device_id),
+        "AND (a.source_device_id = ? OR a.target_device_id = ?) AND (? IS NULL OR a.job_id = ?) "
+        "ORDER BY a.created_at_ms, a.rowid",
+        (registry.now_ms, device_id, device_id, job_id, job_id),
     )
     assignments = []
     for row in rows:
