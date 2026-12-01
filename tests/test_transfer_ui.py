@@ -74,7 +74,7 @@ class TransferUITests(unittest.TestCase):
         sources = [STATIC.joinpath("transfer-ui.js")]
         if IN_CHECKOUT:
             sources.extend(PREVIEW.joinpath(name) for name in
-                           ("demo-data.js", "paired-transfer-demo.js"))
+                           ("demo-data.js", "paired-transfer-demo.js", "transfer-flow.js"))
         for path in sources:
             with self.subTest(path=path.name):
                 self.assertNotRegex(path.read_text(encoding="utf-8"),
@@ -82,7 +82,7 @@ class TransferUITests(unittest.TestCase):
 
     def test_wheel_asset_globs_include_renderers_and_exclude_preview_files(self):
         names = {
-            "index.html", "app.js", "style.css", "theme.css", "elements.css",
+            "index.html", "app.js", "style.css", "theme.css", "theme-init.js", "elements.css",
             "transfer-ui.js", "transfer-ui.css", "ratatoss-logo.webp", "ratatoss-favicon.png",
         }
         for name in names:

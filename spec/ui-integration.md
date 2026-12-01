@@ -44,6 +44,16 @@ loopback hiện hành. Khi #123 merge, nối luồng thiết bị đã ghép the
 
 [Ảnh kiểm thử giao diện sáng #124](ui-evidence/issue-124/README.md).
 
+## Demo Luồng truyền UI-05 (#129)
+
+Dùng máy chủ tĩnh như #124 và mở
+`http://127.0.0.1:8787/index.html?demo=paired-transfer&flow=1#luong-truyen`.
+Chọn từng máy bằng chuột hoặc bàn phím để xem chi tiết. Chọn tình huống theo thứ tự để
+xem B nhận và chuyển tiếp đồng thời, C mất kết nối, đối chiếu kho rồi tiếp tục từ dữ liệu đã xác minh.
+Màn Tổng quan có sơ đồ thu nhỏ và tiến độ trung bình. ETA và goodput hiện Chưa đo. Sơ đồ và sự kiện lấy từ mô phỏng A/B/C/D trong checkout. Luồng dữ liệu thật chờ hợp đồng #123.
+
+[Ảnh kiểm thử #129](ui-evidence/issue-129/README.md) · [Đặc tả UI-05](ui-kit/docs/SCREEN_BLUEPRINTS.md#ui-05--transfer--luồng-truyền)
+
 ## Màn Nhận và Tiến độ (#70)
 
 Mở trực tiếp [`ratatoss/static/preview/transfer.html`](../ratatoss/static/preview/transfer.html)
