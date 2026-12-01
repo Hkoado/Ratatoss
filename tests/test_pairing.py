@@ -320,23 +320,23 @@ class PairingFlowTests(Fixture):
         self.assertEqual([pair.state for pair in self.pairs(self.a)], ["ACTIVE"])
 
     def test_opener_that_expired_never_lets_the_joiner_activate(self):
-        # A confirmed, then expired before B confirmed. A's answer must report the expiry,
-        # not its old CONFIRM, or B would store a pair A never stored.
         self.exchange()
         self.decide(self.a, "CONFIRM")
-        self.clock.now += PAIRING_TTL_MS
+        opener_deadline = self.session(self.a)["expires_at_ms"]
+        request_opener = self.b._ask_opener
+
+        def ask(session, host, port, decision):
+            if decision != "CONFIRM":
+                return request_opener(session, host, port, decision)
+            # A request already in flight can reach the opener just as it expires.
+            # Bypass the fake proxy's admission check to control that ordering.
+            self.clock.now = opener_deadline
+            return request_opener(session, host, self.a._server.port, decision)
+
+        with patch.object(self.b, "_ask_opener", side_effect=ask):
+            self.decide(self.b, "CONFIRM")
+            self.until(self.b, "EXPIRED")
         self.until(self.a, "EXPIRED")
-        session = self.a._current
-        sid = session.sid
-        token = "ab" * 32
-        answer = self.a.peer_decision({"session": sid, "decision": "CONFIRM", "token": token,
-                                       "mac": pairing._mac(session.secret, "decision", sid, "CONFIRM", token)})
-        self.assertEqual(answer["opener_state"], "EXPIRED")
-        self.decide(self.b, "CONFIRM")
-        time.sleep(1.5)
-        self.assertEqual(self.session(self.b)["status"], "CONFIRM")  # never ACTIVE
-        self.b_clock.now += PAIRING_TTL_MS
-        self.until(self.b, "EXPIRED")
         self.assertEqual(self.pairs(self.a), [])
         self.assertEqual(self.pairs(self.b), [])
 
