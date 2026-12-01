@@ -148,12 +148,10 @@
     function snapshot(data = read()) {
       const incoming = data.jobs.filter((job) => job.targets[current]);
       return {
-        device: { display_name: node.name, enrolled: true, controller: "online", links: ["Mạng mô phỏng"],
+        mode: "paired",
+        device: { display_name: node.name, enrolled: true, controller: "local", links: ["Mạng mô phỏng"],
           rx_active: 0, tx_active: 0, rx_slots: 1, tx_slots: 1 },
-        pairs: pairs(data, current).map((pair) => ({
-          peer_device_id: pair.device_id, peer_name: pair.display_name, identity_code: pair.identity_code,
-          state: pair.state,
-        })),
+        pairs: pairs(data, current).map((pair) => ({ ...pair, online: null })),
         offers: incoming.map((job) => offerView(job, current)),
         jobs: data.jobs.flatMap((job) => job.source === current ? [sourceView(job)]
           : job.targets[current] && !["PENDING", "DECLINED", "REVOKED", "EXPIRED"].includes(job.targets[current].state)

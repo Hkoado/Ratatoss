@@ -103,13 +103,14 @@
     };
     add("Tên", device.display_name || "Chưa đặt");
     add("Mã nhận diện", identity ? identity.identity_code : "Đang tải");
-    add("Điều phối", device.controller === "online" ? "Đã kết nối" : "Mất kết nối điều phối");
+    add("Điều phối", device.controller === "local" ? "Cục bộ"
+      : device.controller === "online" ? "Đã kết nối" : "Mất kết nối điều phối");
     add("Slot nhận", `${device.rx_active}/${device.rx_slots} đang dùng`);
     add("Slot gửi", `${device.tx_active}/${device.tx_slots} đang dùng`);
     add("Tuyến truyền", device.links.length ? device.links.join(", ") : "Chưa cấu hình");
     info.append(list);
-    $("ghi-danh").hidden = device.enrolled;
-    $("ghep").hidden = Boolean(demo) || !device.enrolled;
+    $("ghi-danh").hidden = device.controller === "local" || device.enrolled;
+    $("ghep").hidden = Boolean(demo) || device.controller === "local" || !device.enrolled;
   }
 
   function pairState(pair) {
@@ -365,10 +366,13 @@
 
   function render(state) {
     lastState = state;
-    const peers = state.pairs.filter((pair) => pair.state === "ACTIVE" && pair.peer_device_id);
+    const pairs = state.mode === "paired" ? state.pairs.map((pair) => ({
+      ...pair, peer_device_id: pair.device_id, peer_name: pair.display_name,
+    })) : state.pairs;
+    const peers = pairs.filter((pair) => pair.state === "ACTIVE" && pair.peer_device_id);
     renderOverview(peers, state.offers, state.jobs);
     renderDevice(state.device);
-    renderPairs(state.pairs);
+    renderPairs(pairs);
     renderTargets(peers);
     renderOffers(state.offers);
     renderJobs(state.jobs);
@@ -383,7 +387,7 @@
       } else {
         render(state);
         if ($("trang-thai").dataset.sticky !== "1") {
-          say(demo ? "Dữ liệu mô phỏng" : state.device.controller === "online"
+          say(demo ? "Dữ liệu mô phỏng" : ["online", "local"].includes(state.device.controller)
             ? "Node đang chạy." : "Mất kết nối điều phối. Node sẽ thử lại.");
         }
       }
