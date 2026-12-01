@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#f6f5f2">
+  <script src="/theme-init.js"></script>
   <title>Ratatoss</title>
   <link rel="icon" href="/ratatoss-favicon.png" type="image/png">
   <link rel="stylesheet" href="/theme.css">
@@ -60,6 +61,8 @@
       <span class="topbar-device" id="ten-node">Node cục bộ</span>
       <span class="topbar-identity" id="ma-nhan-dien" title="Mã nhận diện của máy này. Mã chỉ để nhận ra thiết bị, không cấp quyền." hidden></span>
       <p id="trang-thai" class="rt-status" role="status" aria-live="polite">Đang kết nối Node.</p>
+      <button class="rt-button" id="doi-giao-dien" type="button" aria-pressed="false"
+              title="Bật để dùng giao diện tối đen–cam. Tắt để về giao diện sáng mặc định.">Giao diện tối</button>
     </header>
     <aside id="nhan-demo" class="demo-bar" aria-label="Điều khiển mô phỏng" hidden>
       <strong class="rt-transfer-demo" id="demo-label"></strong>

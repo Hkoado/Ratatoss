@@ -16,6 +16,8 @@ Dùng runtime và điểm vào hiện tại của dự án cho đến khi có qu
 ## Giao diện Node
 
 Trang chính dùng nền sáng và điểm nhấn cam từ UI Kit và cập nhật từ `GET /api/state`.
+Nút **Giao diện tối** trên topbar chuyển sang thiết kế đen–cam (#95) và bấm lại để về nền sáng mặc định.
+Lựa chọn lưu trong `localStorage` của trình duyệt. [theme-init.js](../ratatoss/static/theme-init.js) áp dụng lựa chọn trong `<head>` trước khi trang vẽ, nên không nháy màu. Tệp này nạp từ cùng origin vì CSP chỉ cho `script-src 'self'`.
 Tổng quan hiển thị số liệu từ snapshot, danh sách thiết bị đã ghép và tiến độ của lượt truyền đầu danh sách.
 
 - [theme.css](../ratatoss/static/theme.css) chứa token dùng chung cho bảng màu, chữ, khoảng cách, kích thước, bo góc và tiêu điểm. Dùng `var(--rt-brand-500)` cho màu cam và `var(--panel)` cho nền thẻ.

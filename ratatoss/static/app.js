@@ -532,7 +532,23 @@
     setTimeout(() => { status.dataset.sticky = "0"; }, 4000);
   }
 
+  function bindTheme() {
+    const button = $("doi-giao-dien");
+    const theme = window.RatatossTheme;
+    if (!theme) {
+      button.hidden = true;
+      return;
+    }
+    const sync = () => button.setAttribute("aria-pressed", String(theme.current() === "dark"));
+    button.addEventListener("click", () => {
+      theme.set(theme.current() === "dark" ? "light" : "dark");
+      sync();
+    });
+    sync();
+  }
+
   function bind() {
+    bindTheme();
     $("ghi-danh").addEventListener("submit", (event) => {
       event.preventDefault();
       const form = new FormData(event.target);
