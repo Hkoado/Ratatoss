@@ -269,7 +269,8 @@ class PairingFlowTests(Fixture):
         self.assertNotIn("code", a_view)
         self.assertEqual(a_view["peer"]["identity_code"], identity_code_for(self.b.identity.listen_public))
         self.assertEqual(b_view["peer"]["display_name"], "Máy A")
-        self.assertIn(self.b.identity.dial_public, self.a.link_host.link.allowed)
+        # The opener writes the allow-list just after it shows CONFIRM.
+        wait_for(lambda: self.b.identity.dial_public in self.a.link_host.link.allowed)
         self.assertEqual(self.a.link_host.link.services, {PAIRING_PORT: self.a._server.port})
 
         self.decide(self.b, "CONFIRM")
@@ -355,7 +356,8 @@ class PairingFlowTests(Fixture):
         old = self.a.open("Máy A")["session"]["id"]
         self.a.cancel(old)
         self.exchange()
-        for action in (lambda: self.a.decide(old, "CONFIRM"), lambda: self.a.cancel(old)):
+        for action in (lambda: self.a.decide(old, "CONFIRM"), lambda: self.a.cancel(old),
+                       lambda: self.a.decide("ẞ" * 16, "CONFIRM"), lambda: self.a.cancel("ẞ" * 16)):
             with self.assertRaises(PairingError) as error:
                 action()
             self.assertEqual(error.exception.code, "PAIRING_NOT_FOUND")
@@ -444,7 +446,9 @@ class PairingFlowTests(Fixture):
     def test_confirmation_must_happen_within_the_ttl(self):
         self.exchange()
         self.decide(self.b, "CONFIRM")
+        # Both sides pass their TTL; the case where only the opener expires has its own test.
         self.clock.now += PAIRING_TTL_MS
+        self.b_clock.now += PAIRING_TTL_MS
         self.until(self.a, "EXPIRED")
         wait_for(lambda: self.session(self.b)["status"] in ("EXPIRED", "REJECTED"))
         self.assertEqual(self.pairs(self.a), [])

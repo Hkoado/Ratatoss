@@ -455,7 +455,8 @@ class PairingManager:
         with self._lock:
             self._expire_locked()
             session = self._current
-            if (session is None or not hmac.compare_digest(session.handle, str(handle))
+            # The handle is public; a plain comparison also copes with any text the API passes.
+            if (session is None or handle != session.handle
                     or session.status != "CONFIRM" or session.local_decision != "PENDING"):
                 raise PairingError("PAIRING_NOT_FOUND")
             session.local_decision = decision
@@ -467,7 +468,7 @@ class PairingManager:
     def cancel(self, handle: str) -> dict:
         with self._lock:
             session = self._current
-            if session is None or not hmac.compare_digest(session.handle, str(handle)):
+            if session is None or handle != session.handle:
                 raise PairingError("PAIRING_NOT_FOUND")
             if session.status not in TERMINAL:
                 if session.status == "CONFIRM" and session.role == "joiner":
