@@ -693,6 +693,35 @@ class PairedModeContractTests(unittest.TestCase):
         # No token, key or Croc code in the view.
         self.assertIsNone(re.search(r"[0-9a-f]{64}|nodekey:|privkey:", raw))
 
+    FLOW_EXAMPLE = EXAMPLE.with_name("node-state-transfer-flow.json")
+
+    @unittest.skipUnless(FLOW_EXAMPLE.is_file(), "spec/ is kept outside the installed wheel")
+    def test_flow_fixture_shows_forwarding_and_recovery_without_measured_links(self):
+        raw = self.FLOW_EXAMPLE.read_text(encoding="utf-8")
+        state = json.loads(raw)
+        job, = state["jobs"]
+        flow = job["transfer_flow"]
+        source, *targets = flow["nodes"]
+        by_id = {node["device_id"]: node for node in targets}
+        self.assertEqual(source["device_id"], state["device"]["device_id"])
+        self.assertEqual(set(by_id), {target["device_id"] for target in job["targets"]})
+        receive, forward = flow["assignments"]
+        self.assertEqual(receive["state"], "RUNNING")
+        self.assertEqual(forward["state"], "RUNNING")
+        self.assertEqual(receive["from"], source["device_id"])
+        self.assertEqual(receive["to"], forward["from"])
+        self.assertIn(forward["batch_index"], by_id[forward["from"]]["held_batches"])
+        self.assertIn(forward["batch_index"], by_id[forward["from"]]["forwarding_batches"])
+        recovered = forward["to"]
+        self.assertGreater(by_id[recovered]["verified_bytes"], 0)
+        self.assertEqual([e["kind"] for e in flow["events"] if e["device_id"] == recovered],
+                         ["INVENTORY_RECONCILED", "NODE_ONLINE", "NODE_OFFLINE"])
+        for link in flow["links"]:
+            self.assertIsNone(link["kind"])
+            self.assertIsNone(link["measured_at"])
+            self.assertIsNone(link["goodput_bps"])
+        self.assertIsNone(re.search(r"[0-9a-f]{64}|nodekey:|privkey:", raw))
+
 
 class NodeApiTests(Fixture):
     """The loopback UI API drives pairing with the usual session cookie and CSRF token."""

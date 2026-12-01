@@ -1,0 +1,280 @@
+{
+  "mode": "paired",
+  "device": {
+    "device_id": "4f0c2d7e-9b1a-4e3c-8d5f-2a6b7c8d9e01",
+    "identity_code": "RTS-7K2M-Q9XD-4HPA",
+    "display_name": "Máy A",
+    "controller": "local",
+    "error": null,
+    "rx_slots": 2,
+    "tx_slots": 2,
+    "rx_active": 0,
+    "tx_active": 1,
+    "links": [
+      "direct"
+    ]
+  },
+  "pairs": [
+    {
+      "device_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+      "display_name": "Máy B",
+      "identity_code": "RTS-3HQT-8NWE-ZR2C",
+      "state": "ACTIVE",
+      "online": true
+    },
+    {
+      "device_id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+      "display_name": "Máy C",
+      "identity_code": "RTS-W5PA-JM0K-61YB",
+      "state": "ACTIVE",
+      "online": true
+    },
+    {
+      "device_id": "e5f6a7b8-c9d0-4e1f-8a2b-3c4d5e6f7081",
+      "display_name": "Máy D",
+      "identity_code": "RTS-Q9XD-4HPA-7K2M",
+      "state": "ACTIVE",
+      "online": true
+    }
+  ],
+  "offers": [
+    {
+      "offer_id": "c3d4e5f6-a7b8-4c9d-8e1f-2a3b4c5d6e7f",
+      "source_device_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+      "source_name": "Máy B",
+      "file_name": "bao-cao.pdf",
+      "size_bytes": 7340032,
+      "expires_at": "2026-12-02T03:00:00Z",
+      "save_location": null,
+      "reason": null,
+      "state": "PENDING",
+      "ui": "idle",
+      "allow_forward": false,
+      "can_act": true
+    }
+  ],
+  "jobs": [
+    {
+      "job_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+      "role": "SOURCE",
+      "file_name": "video.mp4",
+      "state": "OPEN",
+      "consent": null,
+      "allow_forward": false,
+      "error": null,
+      "progress": {
+        "job_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+        "total_bytes": 268435456,
+        "verified_bytes": 67108864,
+        "activity": [],
+        "connection": "ok",
+        "rechecking": false,
+        "receipt": "pending",
+        "file_verified": false,
+        "location": null,
+        "eta": null,
+        "outcome": "open"
+      },
+      "targets": [
+        {
+          "device_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+          "device_name": "Máy B",
+          "state": "ACCEPTED",
+          "relay": null,
+          "progress": {
+            "job_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+            "total_bytes": 268435456,
+            "verified_bytes": 134217728,
+            "activity": [],
+            "connection": "ok",
+            "rechecking": false,
+            "receipt": "pending",
+            "file_verified": false,
+            "location": null,
+            "eta": null,
+            "outcome": "open"
+          }
+        },
+        {
+          "device_id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+          "device_name": "Máy C",
+          "state": "ACCEPTED",
+          "relay": null,
+          "progress": {
+            "job_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+            "total_bytes": 268435456,
+            "verified_bytes": 67108864,
+            "activity": [],
+            "connection": "ok",
+            "rechecking": false,
+            "receipt": "pending",
+            "file_verified": false,
+            "location": null,
+            "eta": null,
+            "outcome": "open"
+          }
+        },
+        {
+          "device_id": "e5f6a7b8-c9d0-4e1f-8a2b-3c4d5e6f7081",
+          "device_name": "Máy D",
+          "state": "VERIFIED",
+          "relay": null,
+          "progress": {
+            "job_id": "d4e5f6a7-b8c9-4d0e-9f1a-2b3c4d5e6f70",
+            "total_bytes": 268435456,
+            "verified_bytes": 268435456,
+            "activity": [],
+            "connection": "ok",
+            "rechecking": false,
+            "receipt": "sent",
+            "file_verified": true,
+            "location": null,
+            "eta": null,
+            "outcome": "complete"
+          }
+        }
+      ],
+      "transfer_flow": {
+        "as_of": "2026-12-01T04:20:10Z",
+        "strategy": "plars",
+        "nodes": [
+          {
+            "device_id": "4f0c2d7e-9b1a-4e3c-8d5f-2a6b7c8d9e01",
+            "display_name": "Máy A",
+            "role": "SOURCE",
+            "connection": "online",
+            "updated_at": "2026-12-01T04:20:09Z",
+            "received_bytes": null,
+            "verified_bytes": 268435456,
+            "file_verified": null,
+            "held_batches": [
+              0,
+              1,
+              2,
+              3
+            ],
+            "forwarding_batches": [],
+            "error": null
+          },
+          {
+            "device_id": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "display_name": "Máy B",
+            "role": "TARGET",
+            "connection": "online",
+            "updated_at": "2026-12-01T04:20:09Z",
+            "received_bytes": null,
+            "verified_bytes": 134217728,
+            "file_verified": false,
+            "held_batches": [
+              0,
+              1
+            ],
+            "forwarding_batches": [
+              1
+            ],
+            "error": null
+          },
+          {
+            "device_id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+            "display_name": "Máy C",
+            "role": "TARGET",
+            "connection": "online",
+            "updated_at": "2026-12-01T04:20:09Z",
+            "received_bytes": null,
+            "verified_bytes": 67108864,
+            "file_verified": false,
+            "held_batches": [
+              0
+            ],
+            "forwarding_batches": [],
+            "error": null
+          },
+          {
+            "device_id": "e5f6a7b8-c9d0-4e1f-8a2b-3c4d5e6f7081",
+            "display_name": "Máy D",
+            "role": "TARGET",
+            "connection": "online",
+            "updated_at": "2026-12-01T04:20:09Z",
+            "received_bytes": null,
+            "verified_bytes": 268435456,
+            "file_verified": true,
+            "held_batches": [
+              0,
+              1,
+              2,
+              3
+            ],
+            "forwarding_batches": [],
+            "error": null
+          }
+        ],
+        "assignments": [
+          {
+            "assignment_id": "a1000000-0000-4000-8000-000000000001",
+            "from": "4f0c2d7e-9b1a-4e3c-8d5f-2a6b7c8d9e01",
+            "to": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "batch_index": 2,
+            "state": "RUNNING"
+          },
+          {
+            "assignment_id": "a1000000-0000-4000-8000-000000000002",
+            "from": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "to": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+            "batch_index": 1,
+            "state": "RUNNING"
+          }
+        ],
+        "links": [
+          {
+            "from": "4f0c2d7e-9b1a-4e3c-8d5f-2a6b7c8d9e01",
+            "to": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "kind": null,
+            "measured_at": null,
+            "goodput_bps": null
+          },
+          {
+            "from": "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d",
+            "to": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+            "kind": null,
+            "measured_at": null,
+            "goodput_bps": null
+          }
+        ],
+        "events": [
+          {
+            "event_id": "6",
+            "at": "2026-12-01T04:20:09Z",
+            "kind": "INVENTORY_RECONCILED",
+            "device_id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+            "batch_index": null,
+            "code": null
+          },
+          {
+            "event_id": "5",
+            "at": "2026-12-01T04:20:08Z",
+            "kind": "NODE_ONLINE",
+            "device_id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+            "batch_index": null,
+            "code": null
+          },
+          {
+            "event_id": "4",
+            "at": "2026-12-01T04:20:04Z",
+            "kind": "FILE_VERIFIED",
+            "device_id": "e5f6a7b8-c9d0-4e1f-8a2b-3c4d5e6f7081",
+            "batch_index": null,
+            "code": null
+          },
+          {
+            "event_id": "3",
+            "at": "2026-12-01T04:20:02Z",
+            "kind": "NODE_OFFLINE",
+            "device_id": "b2c3d4e5-f6a7-4b8c-9d0e-1f2a3b4c5d6e",
+            "batch_index": null,
+            "code": null
+          }
+        ]
+      }
+    }
+  ]
+}
