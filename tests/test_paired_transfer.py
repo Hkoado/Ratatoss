@@ -5,11 +5,12 @@ import hashlib
 import json
 import secrets
 from dataclasses import replace
+from unittest.mock import patch
 from uuid import uuid4
 
-from ratatoss.controller_client import ControllerError
+from ratatoss.controller_client import ControllerError, ControllerUnavailable
 from ratatoss.job_roster import CredentialPackage, Member, Roster, secret_digest
-from ratatoss.paired_node import PairedNode
+from ratatoss.paired_node import PairedNode, TargetClient
 from ratatoss.store import NodeStore
 from test_node_agent import BUDGET, Browser, FakeCroc, NodeServer, wait
 from test_pairing import Fixture, wait_for
@@ -117,6 +118,79 @@ class PairedTransferTests(Fixture):
                 await asyncio.gather(a.stop(), b.stop())
 
         asyncio.run(run())
+
+    def test_target_recovers_a_receipt_whose_response_was_lost(self):
+        croc = self.paired_adapters()
+        a, b = self.paired_node(self.a, "A", croc), self.paired_node(self.b, "B", croc)
+        source = self.root / "lost-receipt.txt"
+        raw = b"Verify before sending a receipt" * 1024
+        source.write_bytes(raw)
+        requests = []
+        responses = []
+        recovery_clients = []
+        request = TargetClient.request
+
+        def lose_first_receipt_response(client, method, path, **kwargs):
+            if client.node is not b or method != "POST" or not path.endswith("/receipt"):
+                return request(client, method, path, **kwargs)
+            requests.append((kwargs["key"], kwargs["body"]))
+            response = request(client, method, path, **kwargs)
+            responses.append(response.body)
+            if len(responses) == 1:
+                package = CredentialPackage.parse(client.saved()["private"])
+                peer = b.pair(a.pairing.identity.device_id)
+                recovery_clients.append(b.remote_client(peer, package.token))
+                a.pairing.revoke(b.pairing.identity.device_id)
+                a.runtime.tick()
+                a.pairing.set_job_dial_keys(frozenset(a.runtime.dial_keys()))
+                raise ControllerUnavailable("Receipt response lost after commit")
+            return response
+
+        async def run():
+            await a.start()
+            await b.start()
+            try:
+                result = await a.create_job(source, [b.pairing.identity.device_id])
+                self.assertTrue(result["published"])
+                job_id = result["job_id"]
+                async with asyncio.timeout(15):
+                    while not (offers := (await b.snapshot())["offers"]):
+                        await asyncio.sleep(0.05)
+                    await b.decide_offer(offers[0]["offer_id"], "ACCEPT", False)
+                    while not b.store.local_job(job_id)["closed"]:
+                        await asyncio.sleep(0.05)
+                    while a.source.statuses.get(job_id, {}).get("state") != "COMPLETE":
+                        await asyncio.sleep(0.05)
+                view = next(job for job in (await b.snapshot())["jobs"] if job["job_id"] == job_id)
+                self.assertEqual(view["state"], "COMPLETE")
+                self.assertEqual(view["progress"]["receipt"], "sent")
+                self.assertTrue(view["progress"]["file_verified"])
+                self.assertEqual((b.download_dir / source.name).read_bytes(), raw)
+                self.assertGreaterEqual(len(requests), 2)
+                self.assertTrue(all(item == requests[0] for item in requests))
+                self.assertEqual(responses, [responses[0]] * len(responses))
+                self.assertEqual(a.source.statuses[job_id]["targets"][0]["receipt"], responses[0])
+                self.assertFalse(a.runtime.authority_path(job_id).exists())
+
+                client = recovery_clients[0]
+                receipt_path = f"/v1/jobs/{job_id}/receipt"
+                key, body = requests[0]
+                for invalid_client, method, path, request_key, payload, status in (
+                    (client, "POST", receipt_path, str(uuid4()), body, 404),
+                    (client, "POST", receipt_path, key, {**body, "size": body["size"] + 1}, 409),
+                    (client.with_token(secrets.token_hex(32)), "POST", receipt_path, key, body, 404),
+                    (client, "GET", f"/v1/jobs/{job_id}/status", None, None, 404),
+                ):
+                    with self.subTest(method=method, status=status):
+                        with self.assertRaises(ControllerError) as denied:
+                            await asyncio.to_thread(invalid_client.request, method, path, job_scope=job_id,
+                                                    key=request_key, body=payload)
+                        self.assertEqual(denied.exception.status, status)
+            finally:
+                await asyncio.gather(a.stop(), b.stop())
+
+        with patch.object(TargetClient, "request", lose_first_receipt_response):
+            asyncio.run(run())
 
     def test_loopback_upload_and_accept_after_the_sender_restarts(self):
         croc = self.paired_adapters()

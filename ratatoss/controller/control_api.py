@@ -21,7 +21,7 @@ FAIL_CODES = ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT", "DIRECT_PAT
 
 Identify = Callable[[sqlite3.Connection, list[str]], str | None]
 IdentifyRequest = Callable[
-    [Registry, list[str], list[str], str, str, str | None, str | None], tuple[str, str | None]
+    [Registry, list[str], list[str], list[str], str, str, str | None, str | None], tuple[str, str | None]
 ]
 ActivePairId = Callable[[sqlite3.Connection, str, str], str | None]
 Operation = Callable[[Registry, str, dict | None, bool], dict]
@@ -142,7 +142,7 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify | No
                         device_id = identify(registry.db, headers)
                     else:
                         device_id, request.state.control_job_id = identify_request(
-                            registry, headers, request.headers.getlist("x-ratatoss-job"),
+                            registry, headers, request.headers.getlist("x-ratatoss-job"), keys,
                             method, request.scope["route"].path, resource_id, resource,
                         )
                     if device_id is None:
@@ -313,7 +313,7 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify | No
             _digest(body["manifest_sha256"])
             _digest(body["file_sha256"])
             _count(body["size"])
-            return registry.receipt(device_id, job_id, body)
+            return runtime.receipt(registry, device_id, job_id, body)
         return await run(request, apply, resource_id=job_id, json_body=True, durable=True)
 
     return router

@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from ._store_files import check_path, sync_directory
 from .controller.api import respond
-from .controller.common import Reply, error
+from .controller.common import HEARTBEAT_TIMEOUT_MS, Reply, error
 from .controller.config import ControllerConfig
 from .controller.control_api import create_control_app
 from .controller.leases import LeaseProfile
@@ -28,6 +28,7 @@ from .pair_store import list_pairs, pair_for_token
 from .transfer_flow import record_connections, record_event, transfer_flow
 
 CONTROL_PORT = 7101
+RECEIPT_REQUEST = ("POST", "/v1/jobs/{job_id}/receipt")
 PAIR_REQUESTS = {
     ("GET", "/v1/offers"),
     ("GET", "/v1/offers/{offer_id}"),
@@ -46,7 +47,7 @@ RX_REQUESTS = {
     ("POST", "/v1/offers/{offer_id}/withdraw"),
     ("POST", "/v1/assignments/{assignment_id}/ready"),
     ("POST", "/v1/assignments/{assignment_id}/ack"),
-    ("POST", "/v1/jobs/{job_id}/receipt"),
+    RECEIPT_REQUEST,
 }
 
 
@@ -180,6 +181,44 @@ class EmbeddedRuntime(ControllerRuntime):
                 record_event(registry, job_id, device_id, "BATCH_INVALIDATED", removed)
         return result
 
+    def receipt(self, registry, device_id, job_id, payload):
+        receipt = super().receipt(registry, device_id, job_id, payload)
+        member = self._receipt_member(job_id, device_id)
+        if member is not None:
+            write_private_json(self._receipt_member_path(job_id, device_id), member)
+        return receipt
+
+    def _receipt_member_path(self, job_id, device_id):
+        return self.root / "embedded-receipts" / job_id / f"{device_id}.json"
+
+    def _receipt_member(self, job_id, device_id):
+        try:
+            return json.loads(self._receipt_member_path(job_id, device_id).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            try:
+                authority = json.loads(self.authority_path(job_id).read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                return None
+            for member in Roster.parse(authority["published"]).members:
+                if member.device_id == device_id:
+                    return {"token_sha256": member.token_sha256, "dial_public_key": member.dial_public_key}
+        return None
+
+    def _receipt_replay_device(self, registry, job_id, token, keys):
+        if len(keys) != 1 or not is_uuid4(keys[0]):
+            return None
+        digest = secret_digest(token)
+        for row in registry.rows(
+            "SELECT i.device_id FROM idempotency i JOIN receipts r "
+            "ON r.job_id = i.job_id AND r.target_device_id = i.device_id "
+            "WHERE i.job_id = ? AND i.method = 'POST' AND i.route = ? AND i.request_key = ?",
+            (job_id, f"/v1/jobs/{job_id}/receipt", keys[0]),
+        ):
+            member = self._receipt_member(job_id, row["device_id"])
+            if member is not None and secrets.compare_digest(member["token_sha256"], digest):
+                return row["device_id"]
+        return None
+
     def dial_keys(self):
         with self.transaction(write=False) as registry:
             keys = set()
@@ -197,6 +236,15 @@ class EmbeddedRuntime(ControllerRuntime):
                 keys.update(member.dial_public_key for member in roster.members if member.device_id in allowed)
                 keys.update(CredentialPackage.parse(data).member.dial_public_key
                             for device, data in authority["pending"].items() if device in allowed)
+            # A recently verified peer may already have unpaired. Keep its path
+            # available briefly for the receipt response, even after the job closes.
+            for receipt in registry.rows(
+                "SELECT job_id, target_device_id FROM receipts WHERE verified_at_ms >= ?",
+                (registry.now_ms - HEARTBEAT_TIMEOUT_MS,),
+            ):
+                member = self._receipt_member(receipt["job_id"], receipt["target_device_id"])
+                if member is not None:
+                    keys.add(member["dial_public_key"])
             return keys
 
     def _pair(self, headers):
@@ -207,7 +255,7 @@ class EmbeddedRuntime(ControllerRuntime):
                 raise RegistryError(401)
             return pair
 
-    def identify(self, registry, headers, scope, method, path, resource_id, resource):
+    def identify(self, registry, headers, scope, request_keys, method, path, resource_id, resource):
         token = bearer(headers)
         own = self.pairing.identity.device_id
         if secrets.compare_digest(self.local_bearer, token) and not scope:
@@ -231,6 +279,12 @@ class EmbeddedRuntime(ControllerRuntime):
                 raise RegistryError(404)
         elif resource_id is not None and resource_id != job_id:
             raise RegistryError(404)
+        if route == RECEIPT_REQUEST:
+            # The router still verifies the payload digest before replaying the
+            # committed result. This does not grant any other job operation.
+            device = self._receipt_replay_device(registry, job_id, token, request_keys)
+            if device is not None:
+                return device, job_id
         device, offer = self.job_principal(registry, job_id, token)
         if route not in JOB_REQUESTS and (offer["state"] != "ACCEPTED" or route not in RX_REQUESTS):
             raise RegistryError(404)

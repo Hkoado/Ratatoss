@@ -57,6 +57,9 @@ class ControllerRuntime:
                   batch_ids: list[int], *, replay: bool) -> dict:
         return reconcile(registry, device_id, job_id, boot_id, batch_ids, replay=replay)
 
+    def receipt(self, registry: Registry, device_id: str, job_id: str, payload: dict) -> dict:
+        return registry.receipt(device_id, job_id, payload)
+
     def connect(self) -> sqlite3.Connection:
         return open_database(self.database, "controller")
 

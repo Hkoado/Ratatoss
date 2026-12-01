@@ -602,7 +602,7 @@ class NodeAgent:
                 return
             except ControllerError as exc:
                 if exc.status == 404:
-                    await asyncio.to_thread(self.store.close_job, job_id)
+                    await self._close_missing_job(job_id)
                 continue
             self.statuses[job_id] = status
             if job["role"] == "TARGET":
@@ -613,6 +613,9 @@ class NodeAgent:
                 await asyncio.to_thread(self.store.close_job, job_id)
             elif job["role"] == "TARGET":
                 await self._maybe_publish(job_id)
+
+    async def _close_missing_job(self, job_id: str) -> None:
+        await asyncio.to_thread(self.store.close_job, job_id)
 
     async def _stop_job_workers(self, job_id: str) -> None:
         for worker in list(self.workers.values()):

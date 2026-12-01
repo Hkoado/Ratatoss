@@ -87,8 +87,27 @@ class PairedAgent(NodeAgent):
             view["transfer_flow"] = flow
         return view
 
+    async def _pending_receipt(self, job_id):
+        events = await asyncio.to_thread(self.store.pending_events, job_id)
+        return next((event for event in events if event["event_kind"] == "RECEIPT"
+                     and event["first_sent_at_ms"] is not None), None)
+
+    async def _close_missing_job(self, job_id):
+        # A status request can race with a receipt that closes the job. Let
+        # _prepare_target confirm the receipt before dropping the outbox.
+        if self.role != "TARGET" or await self._pending_receipt(job_id) is None:
+            await super()._close_missing_job(job_id)
+
+    async def _retry_receipt(self, job_id):
+        receipt = await self._pending_receipt(job_id)
+        if receipt is not None:
+            await self._call("POST", f"/v1/jobs/{job_id}/receipt",
+                             body=json.loads(receipt["payload_json"]), key=receipt["request_key"])
+            self._record_receipt(job_id)
+
     def _record_receipt(self, job_id):
         status = self.statuses.setdefault(job_id, {})
+        status["state"] = "COMPLETE"
         status["target"] = dict(status.get("target", {}), receipt=True)
 
     def publication_path(self, job_id):
@@ -327,16 +346,24 @@ class PairedNode:
         try:
             await asyncio.to_thread(agent.client.prepare, job)
         except ControllerError as exc:
+            agent.online = False
             if exc.status in (404, 409) and exc.code in ("PAIR_REVOKED", "NOT_FOUND", "STATE_CONFLICT"):
-                status = agent.statuses.setdefault(job["job_id"], {})
+                job_id = job["job_id"]
+                try:
+                    await agent._retry_receipt(job_id)
+                except ControllerUnavailable:
+                    return False
+                except ControllerError as retry_error:
+                    if retry_error.status != 404:
+                        return False
+                status = agent.statuses.setdefault(job_id, {})
                 delivered = bool((status.get("target") or {}).get("receipt"))
                 status["state"] = "COMPLETE" if delivered else "CANCELED"
                 if exc.code == "PAIR_REVOKED":
-                    agent.job_errors[job["job_id"]] = exc.code
-                await agent._stop_job_workers(job["job_id"])
-                await asyncio.to_thread(self.store.close_job, job["job_id"])
+                    agent.job_errors[job_id] = exc.code
+                await agent._stop_job_workers(job_id)
+                await asyncio.to_thread(self.store.close_job, job_id)
                 agent.client.path.unlink(missing_ok=True)
-            agent.online = False
         except (ControllerUnavailable, OSError, ValueError):
             agent.online = False
         else:
