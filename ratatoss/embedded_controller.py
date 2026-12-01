@@ -4,6 +4,7 @@ import json
 import os
 import secrets
 import tempfile
+import threading
 from contextlib import closing, contextmanager, nullcontext
 from pathlib import Path
 from uuid import uuid4
@@ -93,6 +94,9 @@ class EmbeddedRuntime(ControllerRuntime):
         self.pairing = pairing
         self.display_name = display_name
         self.local_bearer = secrets.token_hex(32)
+        # Creating a job's authority happens once; concurrent first reads must not
+        # each mint their own cancel commitment.
+        self._authority_lock = threading.Lock()
 
     def _node_pairs(self):
         return closing(open_database(self.root / NODE_DATABASE_NAME, "node"))
@@ -257,17 +261,23 @@ class EmbeddedRuntime(ControllerRuntime):
         if job is None or job["state"] != "OPEN":
             raise RegistryError(404)
         path = self.authority_path(job_id)
-        try:
-            return json.loads(path.read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        with self._authority_lock:
+            try:
+                return json.loads(path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass
+            # The source's cancel commitment covers the whole job (ADR 0004 §5), so it is
+            # minted and stored once, on first use, and every later read returns the same one.
             own = self.pairing.identity
             source_token, cancel_secret = secrets.token_hex(32), secrets.token_hex(32)
             source = Member(own.device_id, own.listen_public, own.dial_public, own.derp_home_region,
                             secret_digest(source_token))
             roster = Roster(job_id, job["manifest_sha256"].hex(), secret_digest(cancel_secret),
                             own.device_id, 1, (source,))
-            return dict(source_token=source_token, cancel_secret=cancel_secret, published=roster.to_dict(),
-                        keys={}, pending={})
+            authority = dict(source_token=source_token, cancel_secret=cancel_secret, published=roster.to_dict(),
+                             keys={}, pending={})
+            write_private_json(path, authority)
+            return authority
 
     def get_package(self, registry, job_id, headers):
         pair = self._pair(headers)
