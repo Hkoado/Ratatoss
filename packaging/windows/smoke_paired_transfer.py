@@ -145,14 +145,24 @@ def transfer(source, target, fixture, report):
     report["step"] = "upload"
     with a.expect_response(lambda response: response.url.endswith("/api/jobs/upload")) as sent:
         a.locator('#tao-luot-gui button[type="submit"]').click()
+    report["upload_status"] = sent.value.status
     if not sent.value.ok:
-        raise RuntimeError(f"Upload returned {sent.value.status}")
-    job_id = sent.value.json()["job_id"]
+        raise RuntimeError("Upload failed")
+
+    # The UI moves to the progress screen after upload. Read the stored job
+    # through the Node API so this check does not depend on Chromium retaining the response body.
+    def uploaded_job():
+        return next((job for job in src_api.state()["jobs"]
+                     if job["role"] == "SOURCE" and job["file_name"] == fixture.name), None)
+
+    report["step"] = "find_uploaded_job"
+    job_id = wait(uploaded_job)["job_id"]
     report["uploaded"] = True
 
     def job_in(api):
         return next((j for j in api.state()["jobs"] if j["job_id"] == job_id), {})
 
+    report["step"] = "accept_offer"
     accept = b.locator("#danh-sach-nhan").get_by_role("button", name="Chấp nhận", exact=True)
     expect(accept).to_be_visible(timeout=70_000)
     with b.expect_response(lambda response: response.url.endswith("/decision")) as consent:
@@ -160,6 +170,7 @@ def transfer(source, target, fixture, report):
     if not consent.value.ok:
         raise RuntimeError(f"Offer decision returned {consent.value.status}")
     report["accepted"] = True
+    report["step"] = "verify_transfer"
     show(b, dst_api, "tien-do")
     deadline = time.monotonic() + 205
     try:
