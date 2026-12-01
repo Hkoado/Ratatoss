@@ -1,9 +1,10 @@
 <!doctype html>
-<html lang="vi">
+<html lang="vi" class="rt-transfer-light">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#0e1014">
+  <meta name="theme-color" content="#f6f5f2">
+  <script src="/theme-init.js"></script>
   <title>Ratatoss</title>
   <link rel="icon" href="/ratatoss-favicon.png" type="image/png">
   <link rel="stylesheet" href="/theme.css">
@@ -60,7 +61,20 @@
       <span class="topbar-device" id="ten-node">Node cục bộ</span>
       <span class="topbar-identity" id="ma-nhan-dien" title="Mã nhận diện của máy này. Mã chỉ để nhận ra thiết bị, không cấp quyền." hidden></span>
       <p id="trang-thai" class="rt-status" role="status" aria-live="polite">Đang kết nối Node.</p>
+      <button class="rt-button" id="doi-giao-dien" type="button" aria-pressed="false"
+              title="Bật để dùng giao diện tối đen–cam. Tắt để về giao diện sáng mặc định.">Giao diện tối</button>
     </header>
+    <aside id="nhan-demo" class="demo-bar" aria-label="Điều khiển mô phỏng" hidden>
+      <strong class="rt-transfer-demo" id="demo-label"></strong>
+      <label class="demo-control" for="demo-node">
+        Máy mô phỏng <select class="rt-input" id="demo-node"></select>
+      </label>
+      <label class="demo-control" for="demo-scenario">
+        Tình huống <select class="rt-input" id="demo-scenario"></select>
+      </label>
+      <button class="rt-button" id="demo-apply" type="button">Áp dụng tình huống</button>
+      <button class="rt-button" id="demo-reset" type="button">Đặt lại demo</button>
+    </aside>
     <main id="web-chinh" class="content" tabindex="-1">
       <section class="view" id="tong-quan" aria-labelledby="tong-quan-tieu-de">
         <div class="view-header">
@@ -137,7 +151,7 @@
         </div>
         <div id="ghep-truc-tiep" class="rt-card rt-stack" hidden>
           <h2>Ghép trực tiếp</h2>
-          <p class="rt-hint">Không cần máy điều phối chung. Một máy tạo mã, máy kia nhập mã trong 10 phút. Hai người so cùng sáu chữ số rồi mới xác nhận.</p>
+          <p class="rt-hint" id="ghep-truc-tiep-huong-dan">Không cần máy điều phối chung. Một máy tạo mã, máy kia nhập mã trong 10 phút. Hai người so cùng sáu chữ số rồi mới xác nhận.</p>
           <label class="rt-field">
             Tên thiết bị này <input class="rt-input" id="ten-ghep" required maxlength="64" autocomplete="off">
           </label>
@@ -152,23 +166,38 @@
           <div id="phien-ghep" class="rt-stack" aria-live="polite"></div>
           <h3>Thiết bị đã ghép trực tiếp</h3>
           <ul id="cap-ghep-truc-tiep" class="rt-list"></ul>
+          <dialog class="rt-dialog" id="xac-nhan-huy-ghep" aria-labelledby="huy-ghep-tieu-de">
+            <form method="dialog" class="rt-stack">
+              <h3 id="huy-ghep-tieu-de">Hủy ghép thiết bị</h3>
+              <p id="huy-ghep-ten"></p>
+              <p>Lượt mời mới sẽ bị chặn. Các lời mời đang chờ có thể bị thu hồi khi máy kia nhận được cập nhật. Lượt đã đồng ý vẫn tiếp tục và có thể được rút ở màn Tiến độ.</p>
+              <div class="rt-actions">
+                <button class="rt-button" value="cancel" autofocus>Quay lại</button>
+                <button class="rt-button rt-button-primary" value="revoke">Xác nhận hủy ghép</button>
+              </div>
+            </form>
+          </dialog>
         </div>
       </section>
 
       <section class="view" id="gui" aria-labelledby="gui-tieu-de" hidden>
         <div class="view-header"><h1 id="gui-tieu-de" tabindex="-1">Gửi tệp</h1></div>
         <form id="tao-luot-gui" class="rt-card rt-stack">
-          <label class="rt-field">
-            Tệp trên máy này
-            <input class="rt-input" name="file" type="file" required aria-describedby="dung-luong-tep">
-          </label>
-          <output id="dung-luong-tep" class="rt-hint"></output>
+          <div class="rt-stack">
+            <h2>Tệp trên máy này</h2>
+            <input name="file" type="file" hidden>
+            <div class="rt-actions">
+              <button class="rt-button" id="chon-tep" type="button" aria-describedby="dung-luong-tep">Chọn tệp</button>
+              <button class="rt-button" id="demo-file" type="button" hidden>Chọn tệp mẫu</button>
+            </div>
+            <output id="dung-luong-tep" class="rt-hint" aria-live="polite">Chưa chọn tệp.</output>
+          </div>
           <fieldset id="dich-gui" class="rt-fieldset">
             <legend>Gửi tới thiết bị đã ghép</legend>
             <p class="rt-hint">Chưa có thiết bị đã ghép.</p>
           </fieldset>
           <p class="rt-hint">Thiết bị được phép chuyển tiếp có thể đọc dữ liệu của lượt gửi.</p>
-          <button class="rt-button rt-button-primary" type="submit">Gửi</button>
+          <button class="rt-button rt-button-primary" type="submit">Gửi lời mời</button>
         </form>
       </section>
 
