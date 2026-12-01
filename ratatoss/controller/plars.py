@@ -249,6 +249,7 @@ class PlarsScheduler:
         forwarders = [device.device_id for device in snapshot.devices
                       if device.can_transmit and device.online and device.reconciled and not device.is_origin]
         if configured != "auto":
+            # schedule.plars_gateway applies the same rule when proposing relays.
             gateway = next(iter(forwarders), None) if configured == "gateway" else None
             return Mode(configured, gateway), now, {"reason": "CONFIGURED"}
 
