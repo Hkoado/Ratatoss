@@ -4,9 +4,11 @@ from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from itertools import groupby
+from types import SimpleNamespace
 from uuid import uuid4
 
 from .leases import LeaseProfile, maintain_dispatchable_leases
+from .plars_policy import fixed_gateway, may_forward
 from .registry import HEARTBEAT_TIMEOUT_MS, Registry, RegistryError, online, utc
 
 PREPARE_LEASE_MS = 30_000
@@ -219,21 +221,19 @@ _SENDABLE_INVENTORY = """
 
 
 def plars_gateway(registry: Registry, job_id: str, origin: str) -> str | None:
-    """The forwarder a fixed PLARS ``gateway`` mode sends through.
-
-    Same rule as ``PlarsScheduler.mode``: the first member by device ID, other than
-    the origin, that accepted with forwarding allowed and is online and reconciled.
-    """
-    for row in registry.rows(
-        "SELECT d.device_id, d.revoked_at_ms, d.heartbeat_at_ms, d.connection_epoch, m.reconciled_epoch "
-        "FROM job_members m JOIN devices d USING (device_id) "
-        "JOIN offers o ON o.job_id = m.job_id AND o.target_device_id = d.device_id "
-        "WHERE m.job_id = ? AND d.device_id <> ? AND o.state IN ('ACCEPTED', 'VERIFIED') AND o.allow_forward "
-        "ORDER BY d.device_id", (job_id, origin),
-    ):
-        if online(row, registry.now_ms) and row["reconciled_epoch"] == row["connection_epoch"]:
-            return row["device_id"]
-    return None
+    """The forwarder a fixed PLARS ``gateway`` mode sends through, by ``fixed_gateway``."""
+    return fixed_gateway(SimpleNamespace(
+        device_id=row["device_id"],
+        is_origin=row["device_id"] == origin,
+        can_transmit=row["device_id"] == origin or may_forward(row["state"], row["allow_forward"]),
+        online=online(row, registry.now_ms),
+        reconciled=row["reconciled_epoch"] == row["connection_epoch"],
+    ) for row in registry.rows(
+        "SELECT d.device_id, d.revoked_at_ms, d.heartbeat_at_ms, d.connection_epoch, m.reconciled_epoch, "
+        "o.state, o.allow_forward FROM job_members m JOIN devices d USING (device_id) "
+        "LEFT JOIN offers o ON o.job_id = m.job_id AND o.target_device_id = d.device_id "
+        "WHERE m.job_id = ?", (job_id,),
+    ))
 
 
 def plars_mode_senders(registry: Registry, schedule: FixedSchedule, job_id: str, origin: str) -> set[str] | None:
