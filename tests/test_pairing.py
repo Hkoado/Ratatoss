@@ -16,11 +16,13 @@ import time
 import unittest
 import http.client
 from pathlib import Path
+from unittest.mock import patch
 
 from ratatoss import pairing
 from ratatoss.database import NODE_DATABASE_NAME, initialize_database, open_database
 from ratatoss.identity import identity_code_for, load_or_create_identity, pin_derp_home_region
-from ratatoss.pair_store import list_pairs
+from ratatoss.link import LinkError
+from ratatoss.pair_store import list_pairs, revoke_pair
 from ratatoss.pairing import (
     PAIRING_PORT, PAIRING_TTL_MS, CardChannel, CrocCardChannel, PairingError, PairingManager,
     card_bytes, comparison_digits, new_code, normalize_code, parse_card, return_code, session_id,
@@ -566,6 +568,18 @@ class PairTokenTests(Fixture):
         if os.name != "nt":
             self.assertEqual(stat.S_IMODE(self.a.credentials.path.stat().st_mode), 0o600)
 
+    def test_cannot_activate_if_the_peer_bearer_cannot_be_saved(self):
+        self.exchange()
+        self.decide(self.a, "CONFIRM")
+        with patch.object(self.a.credentials, "store", side_effect=PermissionError):
+            self.decide(self.b, "CONFIRM")
+            failed = self.until(self.a, "FAILED")
+        self.assertEqual(failed["error"]["code"], "PAIRING_STORAGE_FAILED")
+        self.assertEqual(self.until(self.b, "FAILED")["error"]["code"], "PAIRING_PEER_FAILED")
+        self.assertEqual(self.pairs(self.a), [])
+        self.assertEqual(self.pairs(self.b), [])
+        self.assertIsNone(self.issued_hash(self.a, self.b.identity.device_id))
+
     def test_unpair_reaches_the_other_device(self):
         self.paired()
         self.a.revoke(self.b.identity.device_id)
@@ -591,6 +605,21 @@ class PairTokenTests(Fixture):
         self.assertTrue(self.a.deliver_revocations())
         self.assertEqual([pair.state for pair in self.pairs(self.b)], ["REVOKED"])
         self.assertEqual(self.a.credentials.pending(), [])
+
+    def test_unpair_notice_retries_after_sidecar_rejects_dial(self):
+        self.paired()
+        peer = self.pairs(self.a)[0]
+        connection = open_database(self.a.data_dir / NODE_DATABASE_NAME, "node")
+        try:
+            revoke_pair(connection, peer.device_id, self.clock())
+        finally:
+            connection.close()
+        self.a.credentials.revoke(peer.device_id, peer.listen_public_key, peer.derp_home_region)
+        with patch.object(self.a.link_host.link, "dial", side_effect=LinkError("LINK_UNREACHABLE")):
+            self.assertFalse(self.a.deliver_revocations())
+        self.assertEqual(len(self.a.credentials.pending()), 1)
+        self.assertTrue(self.a.deliver_revocations())
+        self.assertEqual([pair.state for pair in self.pairs(self.b)], ["REVOKED"])
 
     def test_unpair_endpoint_needs_the_issued_token(self):
         self.paired()

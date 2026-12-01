@@ -8,6 +8,7 @@ each ACTIVE pair (ADR 0004 §5).
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .identity import DeviceIdentity, device_id_for
@@ -99,11 +100,14 @@ def active_public_keys(connection: sqlite3.Connection) -> frozenset[str]:
 
 
 def activate_pair(connection: sqlite3.Connection, own: DeviceIdentity, card: PeerCard, now_ms: int,
-                  issued_token_sha256: bytes | None = None) -> Pair:
+                  issued_token_sha256: bytes | None = None, *,
+                  save_peer_bearer: Callable[[], None] | None = None) -> Pair:
     """Store a confirmed pair. One ACTIVE pair per device; a REVOKED pair may be re-paired.
 
     ``issued_token_sha256`` is the hash of the pair token this Node issues to the other
     device (ADR 0004 §5), stored in the same transaction.
+    Save the other device's Bearer before committing so a credential write
+    failure leaves the previous pair state intact.
     """
     if issued_token_sha256 is not None and (type(issued_token_sha256) is not bytes or len(issued_token_sha256) != 32):
         raise ValueError("Issued pair token hash must be 32 bytes")
@@ -144,6 +148,8 @@ def activate_pair(connection: sqlite3.Connection, own: DeviceIdentity, card: Pee
                     "INSERT INTO pair_tokens (device_id, token_sha256, issued_at_ms) VALUES (?, ?, ?)",
                     (device_id, issued_token_sha256, now_ms),
                 )
+            if save_peer_bearer is not None:
+                save_peer_bearer()
     except sqlite3.IntegrityError:
         raise PairStoreError("KEY_CONFLICT", "A peer key is already stored for another device") from None
     return get_pair(connection, device_id)

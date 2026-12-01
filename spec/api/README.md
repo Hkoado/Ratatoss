@@ -119,6 +119,8 @@ DB chỉ giữ SHA-256 của mã ghi danh, token và mã ghép. Mã đối chi�
 
 Mọi request phải từ client loopback với `Host` khớp chính xác địa chỉ đã bind. Request có `Origin` phải khớp origin loopback. Mỗi thao tác không phải `GET` cần thêm `Origin`, cookie phiên hợp lệ và header `X-Ratatoss-CSRF` khớp phiên. Thiếu một điều kiện thì Node trả `403 Forbidden` dạng plain text trước khi chạm vào Agent. Body JSON phải đúng tập trường và tối đa 64 KiB. Body upload chịu giới hạn `transfer.max_source_bytes`, báo `413` khi vượt hoặc `507` khi thiếu chỗ trống. Lỗi API dạng JSON dùng `{"error":{"code","message"}}`.
 
+Hai thiết bị đã ghép trước khi có token theo cặp cần hủy ghép trên cả hai máy rồi ghép lại để trao token. Migration giữ cặp cũ trong kho. Thông báo hủy ghép cần Bearer do máy kia cấp.
+
 ### Chế độ thiết bị đã ghép (#123)
 
 **Hợp đồng chốt cho UI (#124).** Phần cài đặt nằm ở các PR tiếp theo của #123. Trước khi có, UI dựng bằng [ảnh chụp mẫu](examples/node-state-paired.json). Chế độ này bật khi Node có Croc và `ratatoss-link` nhưng không có `node.toml`. Máy gửi tự chạy controller nhúng cho job của mình; máy nhận gọi controller đó qua sidecar bằng token theo cặp và token theo job (ADR 0004 mục 4–5). UI không nhập ID, IP hay URL.

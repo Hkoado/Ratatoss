@@ -23,17 +23,20 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import subprocess
 import tempfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import closing
 from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from .database import NODE_DATABASE_NAME, open_database
 from .identity import DeviceIdentity, identity_code_for
+from .link import LinkError
 from .pair_credentials import PairCredentials, PendingRevocation
 from .pair_store import (
     PairStoreError, PeerCard, _validate, activate_pair, get_pair, list_pairs, pair_for_token, revoke_pair,
@@ -81,6 +84,7 @@ MESSAGES = {
     "INVALID_NAME": "Tên thiết bị cần 1–64 ký tự in được.",
     "PAIRING_INVALID_DECISION": "Quyết định phải là xác nhận hoặc từ chối.",
     "PAIRING_PEER_FAILED": "Máy kia không lưu được cặp ghép. Hãy thử ghép lại.",
+    "PAIRING_STORAGE_FAILED": "Không lưu được thông tin ghép. Kiểm tra thư mục dữ liệu rồi thử lại.",
 }
 
 
@@ -313,7 +317,7 @@ class LinkHost:
         self._lock = threading.Lock()
 
     def get(self):
-        from .link import LinkError, LinkSidecar, ensure_derp_home_region
+        from .link import LinkSidecar, ensure_derp_home_region
 
         with self._lock:
             if self._sidecar is not None and self._sidecar.process is not None \
@@ -365,12 +369,12 @@ class PairingManager:
 
     # -- lifecycle --
     def close(self) -> None:
-        self._retry_wake.set()
         with self._lock:
             self._closed = True
             if self._current is not None:
                 self._current.cancel.set()
             self._changed.notify_all()
+        self._retry_wake.set()
         self._server.close()
         self.link_host.stop()
 
@@ -536,7 +540,7 @@ class PairingManager:
                 connection.close()
             if paired or self.credentials.pending():
                 self._link()
-        except (PairingError, OSError, ValueError):
+        except (LinkError, PairingError, OSError, ValueError):
             pass
         while not self._closed:
             self.deliver_revocations()
@@ -553,25 +557,28 @@ class PairingManager:
             return True
         try:
             link = self._link()
-        except PairingError:
+        except (LinkError, PairingError):
             return False
         left = False
         for item in pending:
-            if self._send_revocation(link, item):
+            if not self._send_revocation(link, item):
+                left = True
+                continue
+            try:
                 self.credentials.delivered(item.device_id, item.token)
-            else:
+            except (OSError, ValueError):
                 left = True
         return not left
 
     def _send_revocation(self, link, item: PendingRevocation) -> bool:
         try:
             host, port = link.dial(item.listen_public_key, item.derp_home_region, PAIRING_PORT)
-            connection = http.client.HTTPConnection(host, port, timeout=PEER_REQUEST_TIMEOUT_S)
-            connection.request("POST", "/v1/pair/revoke", body=b"",
-                               headers={"Authorization": f"Bearer {item.token}", "Content-Length": "0"})
-            status = connection.getresponse().status
-            connection.close()
-        except (OSError, http.client.HTTPException, PairingError):
+            with closing(http.client.HTTPConnection(host, port, timeout=PEER_REQUEST_TIMEOUT_S)) as connection:
+                connection.request("POST", "/v1/pair/revoke", body=b"",
+                                   headers={"Authorization": f"Bearer {item.token}", "Content-Length": "0"})
+                with connection.getresponse() as response:
+                    status = response.status
+        except (LinkError, OSError, http.client.HTTPException, PairingError):
             return False
         # 404: the other device no longer holds the pair, so the notice is done.
         return status in (200, 404)
@@ -652,22 +659,21 @@ class PairingManager:
             self.on_change()
 
     def _activate_locked(self, session: Session) -> None:
-        if session.peer_token is None or not _TOKEN.fullmatch(session.peer_token):
+        peer, bearer = session.peer, session.peer_token
+        if bearer is None or not _TOKEN.fullmatch(bearer):
             self._finish_locked(session, "FAILED", "INVALID_CARD")
             return
-        connection = self._db()
         try:
-            activate_pair(connection, self.identity, session.peer, self.clock_ms(),
-                          hashlib.sha256(bytes.fromhex(session.issued_token)).digest())
+            with closing(self._db()) as connection:
+                activate_pair(connection, self.identity, peer, self.clock_ms(),
+                              hashlib.sha256(bytes.fromhex(session.issued_token)).digest(),
+                              save_peer_bearer=lambda: self.credentials.store(peer.device_id, bearer))
         except PairStoreError as exc:
             self._finish_locked(session, "FAILED", exc.code)
             return
-        finally:
-            connection.close()
-        try:
-            self.credentials.store(session.peer.device_id, session.peer_token)
-        except (OSError, ValueError):
-            pass  # the pair works without the Bearer; only the unpair notice needs it
+        except (OSError, ValueError, sqlite3.Error):
+            self._finish_locked(session, "FAILED", "PAIRING_STORAGE_FAILED")
+            return
         self._finish_locked(session, "ACTIVE")
 
     def _settle_opener_locked(self, session: Session) -> None:
@@ -819,13 +825,12 @@ class PairingManager:
         body = json.dumps({"session": sid, "decision": decision, "token": token,
                            "mac": _mac(session.secret, "decision", sid, decision, token)}).encode()
         try:
-            connection = http.client.HTTPConnection(host, port, timeout=PEER_REQUEST_TIMEOUT_S)
-            connection.request("POST", "/v1/pairing", body=body, headers={"Content-Type": "application/json"})
-            response = connection.getresponse()
-            data = response.read(MAX_CARD_BYTES)
-            connection.close()
-            if response.status != 200:
-                return None, None
+            with closing(http.client.HTTPConnection(host, port, timeout=PEER_REQUEST_TIMEOUT_S)) as connection:
+                connection.request("POST", "/v1/pairing", body=body, headers={"Content-Type": "application/json"})
+                with connection.getresponse() as response:
+                    if response.status != 200:
+                        return None, None
+                    data = response.read(MAX_CARD_BYTES)
             answer = json.loads(data)
             opener, issued = answer["opener_state"], answer["token"]
             if (opener not in _OPENER_STATES or not isinstance(issued, str)
