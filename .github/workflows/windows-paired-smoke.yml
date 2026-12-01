@@ -1,0 +1,80 @@
+name: Smoke Windows chế độ đã ghép
+
+on:
+  push:
+    branches: ['test/#123-windows-paired-smoke']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  paired:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14.2'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          run-id: 46576818387
+          github-token: ${{ github.token }}
+          name: croc-direct-binaries
+          path: ${{ runner.temp }}/paired-croc
+      - name: Dựng ứng viên từ binary đã ghim
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $inno = Join-Path $env:RUNNER_TEMP inno-6.7.4.exe
+          $tools = Join-Path $env:RUNNER_TEMP inno-6.7.4
+          $croc = Join-Path $env:RUNNER_TEMP croc.zip
+          Invoke-WebRequest 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $inno
+          if ((Get-FileHash $inno).Hash -ne 'a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c') { throw 'Inno Setup digest mismatch' }
+          $process = Start-Process $inno -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$tools`""
+          if ($process.ExitCode -ne 0) { throw "Inno Setup exit $($process.ExitCode)" }
+          Invoke-WebRequest 'https://github.com/schollz/croc/releases/download/v11.6.5/croc_v11.6.5_Windows-64bit.zip' -OutFile $croc
+          python -m pip install -r packaging/windows/requirements-build.txt playwright==1.65.2
+          python -m pip check
+          $pins = Join-Path $env:RUNNER_TEMP paired-croc
+          $modulePath = $env:PSModulePath
+          $env:PSModulePath = Join-Path $env:SystemRoot 'System32/WindowsPowerShell/v1.0/Modules'
+          try {
+            python packaging/windows/build.py --iscc (Join-Path $tools ISCC.exe) --croc-archive $croc --croc-direct (Join-Path $pins windows-amd64/croc.exe) --ratatoss-link (Join-Path $pins ratatoss-link/windows-amd64/ratatoss-link.exe)
+          } finally {
+            $env:PSModulePath = $modulePath
+          }
+      - name: Cài ứng viên và kiểm SHA-256
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-ChildItem dist/windows/Ratatoss-Setup-*.exe).FullName
+          $manifest = Get-Content (Get-ChildItem dist/windows/*.manifest.json).FullName -Raw | ConvertFrom-Json
+          if ((Get-FileHash $setup).Hash -ne $manifest.installer.sha256) { throw 'Installer digest mismatch' }
+          $install = Join-Path $env:LOCALAPPDATA Programs/Ratatoss
+          $process = Start-Process $setup -Wait -PassThru -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR=`"$install`""
+          if ($process.ExitCode -ne 0) { throw "Ratatoss Setup exit $($process.ExitCode)" }
+          if ((Get-FileHash (Join-Path $install croc.exe)).Hash -ne $manifest.croc.executable_sha256) { throw 'Installed Croc digest mismatch' }
+          if ((Get-FileHash (Join-Path $install croc-direct.exe)).Hash -ne $manifest.croc_direct_only.executable_sha256) { throw 'Installed direct-only digest mismatch' }
+          if ((Get-FileHash (Join-Path $install ratatoss-link.exe)).Hash -ne $manifest.ratatoss_link.executable_sha256) { throw 'Installed sidecar digest mismatch' }
+      - name: Kiểm ghép thiết bị và gửi hai chiều qua UI
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python -m playwright install chromium
+          $env:PYTHONPATH = ".;tests;packaging/windows"
+          python packaging/windows/smoke_paired_transfer.py --install (Join-Path $env:LOCALAPPDATA Programs/Ratatoss) --report (Join-Path $env:RUNNER_TEMP paired-smoke.json)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: ratatoss-windows-paired-smoke
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            dist/windows/Ratatoss-Setup-*.exe
+            dist/windows/*.manifest.json
+            ${{ runner.temp }}/paired-smoke.json
