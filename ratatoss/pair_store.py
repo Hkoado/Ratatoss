@@ -1,13 +1,14 @@
 """Local pair store in the Node database (ADR 0004 §3, §5).
 
 Each Node keeps the devices it has paired with: their pinned Tailcat keys and
-pinned DERP home region. The pairing flow, tokens and the sidecar allow-list
-build on this table in later #98 PRs.
+pinned DERP home region, plus the hash of the pair token this Node issued to
+each ACTIVE pair (ADR 0004 §5).
 """
 
 import re
 import sqlite3
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .identity import DeviceIdentity, device_id_for
@@ -98,8 +99,18 @@ def active_public_keys(connection: sqlite3.Connection) -> frozenset[str]:
     return frozenset(keys)
 
 
-def activate_pair(connection: sqlite3.Connection, own: DeviceIdentity, card: PeerCard, now_ms: int) -> Pair:
-    """Store a confirmed pair. One ACTIVE pair per device; a REVOKED pair may be re-paired."""
+def activate_pair(connection: sqlite3.Connection, own: DeviceIdentity, card: PeerCard, now_ms: int,
+                  issued_token_sha256: bytes | None = None, *,
+                  save_peer_bearer: Callable[[], None] | None = None) -> Pair:
+    """Store a confirmed pair. One ACTIVE pair per device; a REVOKED pair may be re-paired.
+
+    ``issued_token_sha256`` is the hash of the pair token this Node issues to the other
+    device (ADR 0004 §5), stored in the same transaction.
+    Save the other device's Bearer before committing so a credential write
+    failure leaves the previous pair state intact.
+    """
+    if issued_token_sha256 is not None and (type(issued_token_sha256) is not bytes or len(issued_token_sha256) != 32):
+        raise ValueError("Issued pair token hash must be 32 bytes")
     card = _validate(card)
     device_id = card.device_id
     if device_id == own.device_id or {card.listen_public_key, card.dial_public_key} & {
@@ -131,6 +142,14 @@ def activate_pair(connection: sqlite3.Connection, own: DeviceIdentity, card: Pee
                 (device_id, card.display_name, card.listen_public_key, card.dial_public_key,
                  card.derp_home_region, now_ms),
             )
+            connection.execute("DELETE FROM pair_tokens WHERE device_id = ?", (device_id,))
+            if issued_token_sha256 is not None:
+                connection.execute(
+                    "INSERT INTO pair_tokens (device_id, token_sha256, issued_at_ms) VALUES (?, ?, ?)",
+                    (device_id, issued_token_sha256, now_ms),
+                )
+            if save_peer_bearer is not None:
+                save_peer_bearer()
     except sqlite3.IntegrityError:
         raise PairStoreError("KEY_CONFLICT", "A peer key is already stored for another device") from None
     return get_pair(connection, device_id)
@@ -149,4 +168,16 @@ def revoke_pair(connection: sqlite3.Connection, device_id: str, now_ms: int) -> 
             "UPDATE pairs SET state = 'REVOKED', revoked_at_ms = ? WHERE device_id = ?",
             (max(now_ms, existing.paired_at_ms), device_id),
         )
+        # Unpairing revokes the pair token at once (ADR 0004 §5).
+        connection.execute("DELETE FROM pair_tokens WHERE device_id = ?", (device_id,))
     return get_pair(connection, device_id)
+
+
+def pair_for_token(connection: sqlite3.Connection, token_sha256: bytes) -> Pair | None:
+    """The ACTIVE pair whose issued pair token has this hash, if any."""
+    row = connection.execute(
+        f"SELECT {', '.join('p.' + column.strip() for column in _COLUMNS.split(','))} "
+        "FROM pair_tokens t JOIN pairs p USING (device_id) WHERE t.token_sha256 = ? AND p.state = 'ACTIVE'",
+        (token_sha256,),
+    ).fetchone()
+    return None if row is None else _row(row)

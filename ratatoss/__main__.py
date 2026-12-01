@@ -54,7 +54,10 @@ def pairing_manager(settings: NodeSettings, identity, *, bundled_croc: Path | No
         return None
     host = LinkHost(Path(link), settings.data_dir, identity,
                     expected_sha256=os.environ.get("RATATOSS_LINK_SHA256") or None)
-    return PairingManager(settings.data_dir, channel, host)
+    manager = PairingManager(settings.data_dir, channel, host)
+    # Paired devices reach this Node's listener from startup; queued unpair notices go out.
+    manager.start()
+    return manager
 
 
 def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, *,

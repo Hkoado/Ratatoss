@@ -13,6 +13,7 @@ from ratatoss.pair_store import (
     active_public_keys,
     get_pair,
     list_pairs,
+    pair_for_token,
     revoke_pair,
 )
 
@@ -112,16 +113,42 @@ class NodeSchemaMigrationTests(unittest.TestCase):
         with closing(open_database(fresh, "node")) as db:
             expected = db.execute("SELECT sql FROM sqlite_schema WHERE name = 'pairs'").fetchone()
         with closing(open_database(old, "node")) as db, db:
+            db.execute("DROP TABLE pair_tokens")
             db.execute("DROP TABLE pairs")
             db.execute("PRAGMA user_version = 2")
         with closing(open_database(old, "node")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (4,))
             self.assertEqual(db.execute("SELECT sql FROM sqlite_schema WHERE name = 'pairs'").fetchone(), expected)
         with closing(sqlite3.connect(old)) as db:
-            db.execute("PRAGMA user_version = 4")
+            db.execute("PRAGMA user_version = 5")
             db.commit()
         with self.assertRaisesRegex(ValueError, "Unsupported node database schema version"):
             open_database(old, "node")
+
+    def test_schema_three_gains_the_pair_token_table_and_keeps_pairs(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        fresh, old = root / "fresh.sqlite3", root / "old.sqlite3"
+        with closing(open_database(fresh, "node")) as db:
+            expected = db.execute("SELECT sql FROM sqlite_schema WHERE name = 'pair_tokens'").fetchone()
+        own = load_or_create_identity(root / "a")
+        peer = card_for(load_or_create_identity(root / "b"), region=3)
+        with closing(open_database(old, "node")) as db:
+            activate_pair(db, own, peer, 5)
+            with db:
+                db.execute("DROP TABLE pair_tokens")
+                db.execute("PRAGMA user_version = 3")
+        with closing(open_database(old, "node")) as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(db.execute("SELECT sql FROM sqlite_schema WHERE name = 'pair_tokens'").fetchone(),
+                             expected)
+            self.assertEqual([pair.state for pair in list_pairs(db)], ["ACTIVE"])
+            token = bytes(range(32))
+            revoke_pair(db, peer.device_id, 7)
+            activate_pair(db, own, peer, 8, token)
+            self.assertEqual(pair_for_token(db, token).device_id, peer.device_id)
+            revoke_pair(db, peer.device_id, 9)
+            self.assertIsNone(pair_for_token(db, token))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM pair_tokens").fetchone(), (0,))
 
 
 if __name__ == "__main__":

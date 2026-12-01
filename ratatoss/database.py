@@ -11,7 +11,7 @@ from .settings import local_absolute_path
 
 Role = Literal["node", "controller"]
 NODE_DATABASE_NAME = "node.sqlite3"
-SCHEMA_VERSIONS = {"node": 3, "controller": 2}
+SCHEMA_VERSIONS = {"node": 4, "controller": 2}
 BUSY_TIMEOUT_MS = 5000
 # Controller schema 2 adds the table below. Keep it identical to spec/db/controller.sql.
 RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
@@ -34,6 +34,12 @@ NODE_PAIRS_DDL = """CREATE TABLE pairs (
     revoked_at_ms INTEGER CHECK (revoked_at_ms >= paired_at_ms),
     CHECK (listen_public_key <> dial_public_key),
     CHECK ((state = 'REVOKED') = (revoked_at_ms IS NOT NULL))
+) STRICT"""
+# Node schema 4 adds the hashes of issued pair tokens (ADR 0004 §5). Keep it identical to spec/db/node.sql.
+NODE_PAIR_TOKENS_DDL = """CREATE TABLE pair_tokens (
+    device_id TEXT PRIMARY KEY REFERENCES pairs(device_id),
+    token_sha256 BLOB NOT NULL UNIQUE CHECK (length(token_sha256) = 32),
+    issued_at_ms INTEGER NOT NULL
 ) STRICT"""
 APPLICATION_IDS = {
     "node": 0x5241544E,        # RATN
@@ -140,6 +146,8 @@ def open_database(path: Path, role: Role) -> sqlite3.Connection:
                     )
                 if version < 3:
                     connection.execute(NODE_PAIRS_DDL)
+                if version < 4:
+                    connection.execute(NODE_PAIR_TOKENS_DDL)
             if version < target_version:
                 connection.execute(f"PRAGMA user_version = {target_version}")
     except BaseException:

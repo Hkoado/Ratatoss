@@ -13,8 +13,9 @@ Cases:
 - wrong-code: a code for another relay room fails only the joiner and the shown code stays
   valid; a wrong code in the opener's room fails both sessions (PAKE) and the opener's next
   session shows a new code.
-- revoke-and-repair: one side unpairs, the listener drops the peer's key, and the
-  two Nodes pair again with a fresh code.
+- confirm also checks that each Node holds the pair token the other issued.
+- revoke-and-repair: only one side unpairs; its notice over the tunnel unpairs the other
+  side, the listener drops the peer's key, and the two Nodes pair again with a fresh code.
 """
 
 import argparse
@@ -53,6 +54,15 @@ def decide(manager, decision):
 
 def cancel(manager):
     return manager.cancel(manager.state()["session"]["id"])
+
+
+def wait_stored(manager, states, timeout=WAIT_S):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if [pair.state for pair in stored(manager)] == states:
+            return True
+        time.sleep(0.2)
+    return False
 
 
 def stored(manager):
@@ -110,18 +120,27 @@ def run(croc: Path, link: Path, work: Path, relay: str) -> dict:
             "control_path": {key: ((dial or {}).get("path") or {}).get(key) for key in ("path", "family")},
         }
 
+        tokens = (a.credentials.bearer(b.identity.device_id) is not None
+                  and b.credentials.bearer(a.identity.device_id) is not None)
+        cases["confirm"]["ok"] = cases["confirm"]["ok"] and tokens
+        cases["confirm"]["pair_tokens_exchanged"] = tokens
+
+        # Only A unpairs; the notice over the tunnel unpairs B as well.
+        started = time.monotonic()
         a.revoke(b.identity.device_id)
-        b.revoke(a.identity.device_id)
+        notified = wait_stored(b, ["REVOKED"])
+        notice_ms = round((time.monotonic() - started) * 1000)
         dropped = b.identity.dial_public not in a.link_host.get().status()["allowed"]
         same, a_end, b_end, _, total_ms = pair(a, b)
         cases["revoke-and-repair"] = {
-            "ok": dropped and a_end["status"] == b_end["status"] == "ACTIVE"
-            and [p.state for p in stored(a)] == ["ACTIVE"],
+            "ok": notified and dropped and a_end["status"] == b_end["status"] == "ACTIVE"
+            and [p.state for p in stored(a)] == ["ACTIVE"] and a.credentials.pending() == [],
+            "peer_unpaired_by_notice": notified, "notice_ms": notice_ms,
             "listener_dropped_key": dropped, "active_ms": total_ms,
         }
 
         a.revoke(b.identity.device_id)
-        b.revoke(a.identity.device_id)
+        wait_stored(b, ["REVOKED"])
         same, a_end, b_end, _, _ = pair(a, b, decide_a="REJECT")
         cases["reject"] = {
             "ok": a_end["status"] == b_end["status"] == "REJECTED"

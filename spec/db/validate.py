@@ -211,6 +211,24 @@ def node_pairs(conn):
     conn.execute("UPDATE pairs SET state='REVOKED', revoked_at_ms=11 WHERE device_id=?", (peer,))
     conn.execute("UPDATE pairs SET state='ACTIVE', revoked_at_ms=NULL, paired_at_ms=12 WHERE device_id=?", (peer,))
     assert conn.execute("SELECT COUNT(*) FROM pairs WHERE state='ACTIVE'").fetchone() == (1,)
+    node_pair_tokens(conn, peer)
+
+
+def node_pair_tokens(conn, peer):
+    token_sql = "INSERT INTO pair_tokens(device_id, token_sha256, issued_at_ms) VALUES (?, ?, 12)"
+    digest = sha256(b"pair-token").digest()
+    conn.execute(token_sql, (peer, digest))
+    rejected(conn, "SQLITE_CONSTRAINT_PRIMARYKEY", token_sql, (peer, sha256(b"other").digest()))
+    rejected(conn, "SQLITE_CONSTRAINT_FOREIGNKEY", token_sql, (uid(), sha256(b"unpaired").digest()))
+    rejected(conn, "SQLITE_CONSTRAINT_CHECK", token_sql, (peer, b"short"))
+    conn.execute("DELETE FROM pair_tokens WHERE device_id=?", (peer,))
+    other = uid()
+    conn.execute("""INSERT INTO pairs(device_id, display_name, listen_public_key, dial_public_key,
+                    derp_home_region, state, paired_at_ms, revoked_at_ms)
+                    VALUES (?, 'Máy C', ?, ?, 3, 'ACTIVE', 10, NULL)""",
+                 (other, "nodekey:" + sha256(b"c-listen").hexdigest(), "nodekey:" + sha256(b"c-dial").hexdigest()))
+    conn.execute(token_sql, (peer, digest))
+    rejected(conn, "SQLITE_CONSTRAINT_UNIQUE", token_sql, (other, digest))
 
 
 if __name__ == "__main__":
