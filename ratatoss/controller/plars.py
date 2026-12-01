@@ -12,7 +12,9 @@ from ..plars_selection import (
 from .config import ControllerConfig
 from .leases import maintain_dispatchable_leases
 from .plars_eta import Hold, target_etas
-from .plars_policy import MAX_FORECAST_WORK, Mode, paths_for_mode, projected_makespan
+from .plars_policy import (
+    MAX_FORECAST_WORK, Mode, fixed_gateway, gateway_candidates, may_forward, paths_for_mode, projected_makespan,
+)
 from .registry import Registry, online
 from .schedule import PREPARE_LEASE_MS, _RouteChooser, relay_confirmed, reserve_assignment
 
@@ -190,9 +192,7 @@ class PlarsScheduler:
             rx_slot_free_in_ms=self.slots(row["rx_free"], busy_rx[device]),
             tx_slot_free_in_ms=self.slots(row["tx_free"], busy_tx[device]),
             is_target=row["state"] == "ACCEPTED",
-            can_transmit=device == origin or (
-                row["state"] in {"ACCEPTED", "VERIFIED"} and bool(row["allow_forward"])
-            ),
+            can_transmit=device == origin or may_forward(row["state"], row["allow_forward"]),
             is_origin=device == origin,
             idle_ms=max(0, registry.now_ms - last_grant.get(device, row["accepted_at_ms"] or registry.now_ms)),
         ) for device, row in members.items())
@@ -246,11 +246,9 @@ class PlarsScheduler:
 
     def mode(self, job_id, now, snapshot, samples, busy):
         configured = self.policy.mode
-        forwarders = [device.device_id for device in snapshot.devices
-                      if device.can_transmit and device.online and device.reconciled and not device.is_origin]
+        forwarders = gateway_candidates(snapshot.devices)
         if configured != "auto":
-            # schedule.plars_gateway applies the same rule when proposing relays.
-            gateway = next(iter(forwarders), None) if configured == "gateway" else None
+            gateway = fixed_gateway(snapshot.devices) if configured == "gateway" else None
             return Mode(configured, gateway), now, {"reason": "CONFIGURED"}
 
         previous = self.modes.get(job_id)

@@ -2,11 +2,31 @@
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
+from typing import Iterable
 
 from ..plars_selection import SharedResource, Snapshot, route_fits, select_assignments
 
 # Bound optional counterfactual work performed in the writer transaction.
 MAX_FORECAST_WORK = 250_000
+
+
+def may_forward(offer_state: str | None, allow_forward: object) -> bool:
+    """A member that accepted with forwarding allowed may send the batches it holds onward."""
+    return offer_state in {"ACCEPTED", "VERIFIED"} and bool(allow_forward)
+
+
+def gateway_candidates(devices: Iterable) -> list[str]:
+    """Members that may act as gateway, by device ID: not the origin, may transmit, online and reconciled."""
+    return sorted(device.device_id for device in devices
+                  if device.can_transmit and device.online and device.reconciled and not device.is_origin)
+
+
+def fixed_gateway(devices: Iterable) -> str | None:
+    """The forwarder a fixed ``gateway`` mode sends through: the first gateway candidate.
+
+    Both the scheduler and relay proposals use this rule.
+    """
+    return next(iter(gateway_candidates(devices)), None)
 
 
 @dataclass(frozen=True)
