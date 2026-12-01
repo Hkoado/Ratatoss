@@ -43,6 +43,7 @@ Chạy tại chỗ trên máy có Go đúng phiên bản:
 python packaging/croc-direct/build.py --work /tmp/croc-direct-src --out /tmp/croc-direct-dist --check-pins
 python packaging/croc-direct/e2e.py --croc /tmp/croc-direct-dist/linux-amd64/croc --work /tmp/croc-direct-e2e --report /tmp/croc-direct-e2e.json
 python packaging/croc-direct/link_e2e.py --link /tmp/croc-direct-dist/ratatoss-link/linux-amd64/ratatoss-link --work /tmp/ratatoss-link-e2e --report /tmp/ratatoss-link-e2e.json
+python packaging/croc-direct/pairing_e2e.py --croc <croc 11.6.5> --link /tmp/croc-direct-dist/ratatoss-link/linux-amd64/ratatoss-link --work /tmp/pairing-e2e --report /tmp/pairing-e2e.json
 ```
 
 ## Dùng trong adapter
@@ -61,7 +62,13 @@ python packaging/croc-direct/link_e2e.py --link /tmp/croc-direct-dist/ratatoss-l
 
 [link_e2e.py](link_e2e.py) chạy nhiều sidecar trên một máy qua DERP công cộng, mỗi sidecar có danh tính riêng cùng ghim một vùng: listener chỉ có vùng ghim, khóa được phép đi vòng tròn qua dịch vụ loopback khớp SHA-256 và ghi đường cùng họ địa chỉ, listener từ chối chính khóa của mình, khóa lạ và cổng không phục vụ không nhận được byte nào, gỡ khóa thì cắt kết nối đang mở, ca chặn UDP trực tiếp vẫn đi được qua DERP với bộ đếm dương, một khóa quay số tới được hai listener cùng vùng, listener khởi động lại giữ khóa và vùng còn đầu kia nối lại không cần cấu hình lại, đóng stdin thì sidecar dừng. Job `e2e` của workflow chạy script này sau các ca Croc.
 
-Ở PR này Node chưa tự chạy sidecar. Luồng ghép cặp (PR 3 của #98) sẽ ghim vùng nhà và bật listener.
+Node chạy sidecar khi người dùng mở hoặc nhập mã ghép trực tiếp (PR 3 của #98, [ratatoss/pairing.py](../../ratatoss/pairing.py)): ghim vùng nhà, bật listener với cổng đường hầm `7100` trỏ tới endpoint ghép trên loopback, rồi giữ sidecar tới khi Node tắt.
+
+### Ghép trực tiếp · #98 PR 3
+
+- Máy mở phiên tạo mã `XXXX-XXXX-XXXX` và chạy `croc send` thẻ của mình (tên, hai khóa công khai, vùng ghim, bí mật ghép 256 bit) qua relay `1.getcroc.com:9009`. Mã nằm trong `CROC_SECRET`, đầu ra của Croc bị bỏ. Máy nhập mã nhận thẻ đó rồi gửi lại thẻ của mình bằng mã chiều về suy ra từ bí mật ghép. Một lần PAKE thất bại làm cả hai đầu Croc thoát, phiên kết thúc và lần mở sau có mã mới.
+- Hai máy hiện tên, mã nhận diện của nhau và cùng sáu chữ số tính bằng HMAC của bí mật ghép trên hai khóa nghe. Máy nhập mã quay số tới khóa nghe vừa nhận qua sidecar và gửi quyết định mỗi giây, mỗi thông điệp có HMAC theo bí mật ghép. Máy mở phiên chỉ cho khóa quay số đó vào trong lúc chờ xác nhận. Máy nhập mã chỉ kích hoạt khi câu trả lời thuộc đúng request mang `CONFIRM` của mình, nên máy mở phiên đã ghi nhận và kích hoạt trước.
+- [pairing_e2e.py](pairing_e2e.py) chạy hai Node trên một máy với Croc upstream 11.6.5 và `ratatoss-link` thật: hai bên xác nhận rồi cùng `ACTIVE` với đúng khóa và vùng của nhau; hủy ghép rồi ghép lại; máy mở phiên từ chối; mã sai khác phòng relay chỉ làm hỏng phía nhập mã, mã sai cùng phòng làm hỏng cả hai và phiên sau có mã mới. Job `e2e` tải Croc Linux đã ghim SHA-256 để chạy script này.
 
 ## Chưa chạy
 

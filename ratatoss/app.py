@@ -14,6 +14,7 @@ from urllib.parse import unquote
 
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from .settings import DEFAULT_NODE_PORT, LOOPBACK
@@ -64,7 +65,7 @@ class LocalSessions:
         return hmac.compare_digest(self.token(session), token)
 
 
-def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None) -> FastAPI:
+def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing=None) -> FastAPI:
     authority = f"{LOOPBACK}:{port}"
     authorities = {authority, LOOPBACK} if port == 80 else {authority}
     loopback_origins = {f"http://{host}" for host in authorities}
@@ -79,6 +80,8 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None) -> Fast
         finally:
             if agent is not None:
                 await agent.stop()
+            if pairing is not None:
+                await run_in_threadpool(pairing.close)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -252,6 +255,40 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None) -> Fast
             raise _BadRequest()
         return await agent.decide_offer(uuid_param(params, "offer_id"), body["decision"],
                                         body["allow_forward"])
+
+    # Direct pairing between Nodes (ADR 0004 §3). Works in starter mode: no controller needed.
+    from .pairing import PairingError
+
+    def pairing_route(route: str, method: str, fields: dict[str, type] | None, handler):
+        async def endpoint(request: Request):
+            if pairing is None:
+                return _error(503, "PAIRING_UNAVAILABLE",
+                              "Bản cài này chưa có Croc hoặc ratatoss-link nên chưa ghép thiết bị được.")
+            try:
+                body = await body_of(request, fields) if fields is not None else {}
+                result = await run_in_threadpool(handler, request.path_params, body)
+            except _BadRequest:
+                return _error(400, "INVALID_REQUEST")
+            except PairingError as exc:
+                return _error(exc.status, exc.code, exc.message)
+            return JSONResponse(result)
+
+        app.add_api_route(route, endpoint, methods=[method])
+
+    def revoke_device(params, _body):
+        if not is_uuid4(params["device_id"]):
+            raise _BadRequest()
+        return pairing.revoke(params["device_id"])
+
+    pairing_route("/api/device-pairing", "GET", None, lambda _p, _b: pairing.state())
+    pairing_route("/api/device-pairing/open", "POST", {"display_name": str},
+                  lambda _p, body: pairing.open(body["display_name"]))
+    pairing_route("/api/device-pairing/join", "POST", {"code": str, "display_name": str},
+                  lambda _p, body: pairing.join(body["code"], body["display_name"]))
+    pairing_route("/api/device-pairing/decision", "POST", {"decision": str},
+                  lambda _p, body: pairing.decide(body["decision"]))
+    pairing_route("/api/device-pairing/cancel", "POST", None, lambda _p, _b: pairing.cancel())
+    pairing_route("/api/device-pairs/{device_id}/revoke", "POST", None, revoke_device)
 
     action("/api/enroll", {"enrollment_code": str, "display_name": str}, enroll)
     action("/api/pairs", None, lambda _p, _b: agent.open_pair())

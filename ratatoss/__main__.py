@@ -30,8 +30,36 @@ def node_config_path(settings: NodeSettings, override: Path | None = None) -> Pa
     return default if default.is_file() else None
 
 
+def pairing_manager(settings: NodeSettings, identity, *, bundled_croc: Path | None = None,
+                    bundled_link: Path | None = None):
+    """Direct pairing (ADR 0004 §3) needs Croc and the ratatoss-link sidecar.
+
+    Windows installs ship both next to Ratatoss.exe and run only the pinned builds.
+    Elsewhere RATATOSS_CROC_EXECUTABLE and RATATOSS_LINK_EXECUTABLE point at lab
+    builds, optionally pinned with RATATOSS_CROC_SHA256 and RATATOSS_LINK_SHA256.
+    Without both binaries the UI reports pairing as unavailable.
+    """
+    from .pairing import DEFAULT_RELAY, CrocCardChannel, LinkHost, PairingError, PairingManager
+
+    croc = os.environ.get("RATATOSS_CROC_EXECUTABLE") or bundled_croc
+    link = os.environ.get("RATATOSS_LINK_EXECUTABLE") or bundled_link
+    if croc is None or link is None or not Path(croc).is_file() or not Path(link).is_file():
+        return None
+    channel = CrocCardChannel(Path(croc), os.environ.get("RATATOSS_PAIRING_RELAY") or DEFAULT_RELAY,
+                              work_root=settings.data_dir / "pairing-work",
+                              expected_sha256=os.environ.get("RATATOSS_CROC_SHA256") or None)
+    try:
+        channel.verify()
+    except PairingError:
+        return None
+    host = LinkHost(Path(link), settings.data_dir, identity,
+                    expected_sha256=os.environ.get("RATATOSS_LINK_SHA256") or None)
+    return PairingManager(settings.data_dir, channel, host)
+
+
 def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, *,
-                 bundled_croc: Path | None = None, bundled_direct_croc: Path | None = None):
+                 bundled_croc: Path | None = None, bundled_direct_croc: Path | None = None,
+                 bundled_link: Path | None = None):
     from .app import create_app
     from .database import NODE_DATABASE_NAME, initialize_database
     from .identity import load_or_create_identity
@@ -39,9 +67,10 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
     # An unreadable identity stops startup instead of minting a replacement.
     identity = load_or_create_identity(settings.data_dir)
     initialize_database(settings.data_dir / NODE_DATABASE_NAME, "node")
+    pairing = pairing_manager(settings, identity, bundled_croc=bundled_croc, bundled_link=bundled_link)
     config = node_config_path(settings, config)
     if config is None:
-        return create_app(port, identity=identity)
+        return create_app(port, identity=identity, pairing=pairing)
 
     from .agent import NodeAgent
     from .controller_client import ControllerClient
@@ -59,7 +88,7 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
         download_dir=node_config.download_dir, max_source_bytes=node_config.max_source_bytes,
         display_name=node_config.display_name,
     )
-    return create_app(port, agent, identity)
+    return create_app(port, agent, identity, pairing=pairing)
 
 
 def main() -> int:
