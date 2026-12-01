@@ -80,6 +80,8 @@ Recipe đã so digest của archive Croc, `croc-direct.exe` và `ratatoss-link.e
 
 Chạy [host-cases.ps1](host-cases.ps1) với đúng installer `86c46856…2b3b` trên cùng máy build Windows 11 Pro x64 (build 22631), bằng tài khoản không nâng quyền. Script cất rồi khôi phục dữ liệu, mục gỡ cài đặt và shortcut của bản Ratatoss sẵn có như lần trước. Kết quả gốc: [host-cases-dc219fa.json](host-cases-dc219fa.json).
 
+Script đo SHA-256 của tệp được truyền vào bằng `Get-FileHash`, đối chiếu với [manifest ứng viên](candidate-dc219fa.manifest.json) trước lần cài đầu và dừng nếu lệch. Digest đo được nằm ở mục `installer` trong kết quả gốc, khớp manifest. Mỗi lần dò `/api/health` có `--max-time 2`, để một listener nhận kết nối mà không trả lời không giữ vòng dò quá hạn 40 giây. Kết quả trong bảng là lần chạy lại sau hai thay đổi này.
+
 Script được sửa hai chỗ. Từ #118, Node mở thêm một listener loopback cho server ghép thiết bị; server này chỉ nhận POST nên `GET /api/health` trả 501. Lần chạy đầu với script cũ chọn nhầm listener đó và dừng ở ca cổng bận. Script giờ chọn listener có `/api/health` trả 200 làm cổng UI, và ghi số listener loopback riêng. Danh sách tệp sau khi cài có thêm `ratatoss-link.exe`.
 
 | Ca | Kết quả |

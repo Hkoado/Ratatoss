@@ -1,4 +1,10 @@
 {
+  "installer": {
+    "file": "Ratatoss-Setup-0.1.0-win-x64.exe",
+    "sha256": "86c468565721ea8129df43c72eb5d5ca2766293259e21fcc21aa0ec0ee322b3b",
+    "manifest": "candidate-dc219fa.manifest.json",
+    "matches_manifest": true
+  },
   "elevated": false,
   "install_exit": 0,
   "files": [
@@ -13,7 +19,7 @@
     "Ratatoss Terminal.lnk -> Ratatoss-Terminal.exe (in install dir: True)"
   ],
   "busy_port": {
-    "node_port": 65424,
+    "node_port": 52537,
     "port_is_not_8765": true,
     "second_open_same_port": true,
     "listeners": 1,

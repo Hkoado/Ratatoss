@@ -4,15 +4,15 @@
       "status": "pass",
       "evidence": {
         "environment-2026-12-01.json": "3e7e531275abc6f0a14f6d4bdcf302f697f280eb82d9ecbcaee594286bc7076a",
-        "host-cases.ps1": "1867f38fd94e2ead56048a9176fea8d06dab7e404e1b35191dcf932493634577"
+        "host-cases.ps1": "6cfee76c4d43da5459c8e1ac9f21c4fd4a9b485a6166cfd426a52b53807f35c7"
       }
     },
     "installer-candidate": {
       "status": "pass",
       "evidence": {
         "candidate-dc219fa.manifest.json": "408a6f4d135bd24491468ee39a9092c4cd5c28372f856d285db7c2af4e1dc153",
-        "host-cases-dc219fa.json": "4c84a83149e3640a461f97ad7b8252ac1a1b4a15942ab1c5a09c16757b335268",
-        "host-cases.ps1": "1867f38fd94e2ead56048a9176fea8d06dab7e404e1b35191dcf932493634577"
+        "host-cases-dc219fa.json": "4bdfefd0cade92d919e90f72cd5debb4e7b93e39840db6c8e653aa12be77fc19",
+        "host-cases.ps1": "6cfee76c4d43da5459c8e1ac9f21c4fd4a9b485a6166cfd426a52b53807f35c7"
       }
     }
   }
