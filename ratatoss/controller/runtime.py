@@ -10,11 +10,12 @@ from threading import Lock
 
 from ..database import open_database
 from ..plars_decision_log import dumps
+from .connections import reconcile
 from .config import ControllerConfig
 from .leases import SessionCodes, reset_connections
 from .plars import PlarsScheduler
 from .registry import Registry, SlotReport
-from .schedule import issue_assignments, relay_confirmed
+from .schedule import issue_assignments, relay_confirmed, with_relay_state
 
 LOGGER = logging.getLogger(__name__)
 
@@ -47,6 +48,17 @@ class ControllerRuntime:
         return link not in self.config.schedule.relay_links or relay_confirmed(
             registry, assignment["job_id"], assignment["target_device_id"], link,
         )
+
+    def job_status(self, registry: Registry, device_id: str, job_id: str) -> dict:
+        return with_relay_state(registry, self.config.schedule, self.config.lease_profiles,
+                                registry.job_status(device_id, job_id))
+
+    def reconcile(self, registry: Registry, device_id: str, job_id: str, boot_id: str,
+                  batch_ids: list[int], *, replay: bool) -> dict:
+        return reconcile(registry, device_id, job_id, boot_id, batch_ids, replay=replay)
+
+    def receipt(self, registry: Registry, device_id: str, job_id: str, payload: dict) -> dict:
+        return registry.receipt(device_id, job_id, payload)
 
     def connect(self) -> sqlite3.Connection:
         return open_database(self.database, "controller")

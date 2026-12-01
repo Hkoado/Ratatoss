@@ -358,12 +358,15 @@ class PairingManager:
         # Finished opener sessions keep answering the joiner's last poll until they expire.
         self._recent: dict[str, Session] = {}
         self._operation = threading.Lock()
+        self.pair_write_lock = threading.Lock()
         self.credentials = PairCredentials(self.data_dir)
         self._retry_wake = threading.Event()
         self._configured_link = None
         # Snapshot and write of the allow-list happen together, so an older snapshot
         # can never overwrite a newer one (for example after an unpair).
         self._allow_lock = threading.RLock()
+        self._job_service: tuple[int, int] | None = None
+        self._job_dial_keys: frozenset[str] = frozenset()
         self._server = _PeerServer(self)
         self._closed = False
 
@@ -387,12 +390,38 @@ class PairingManager:
 
     def _link(self):
         """The running sidecar, configured for pairing. A restarted sidecar is configured again."""
-        link = self.link_host.get()
-        if link is not self._configured_link:
-            link.set_services({PAIRING_PORT: self._server.port})
-            self._configured_link = link
-            self._sync_allowed(link)
-        return link
+        with self._allow_lock:
+            link = self.link_host.get()
+            if link is not self._configured_link:
+                self._set_services(link)
+                self._sync_allowed(link)
+                self._configured_link = link
+            return link
+
+    def _set_services(self, link) -> None:
+        services = {PAIRING_PORT: self._server.port}
+        if self._job_service is not None:
+            port, local_port = self._job_service
+            services[port] = local_port
+        link.set_services(services)
+
+    def set_job_service(self, service: tuple[int, int] | None) -> None:
+        with self._allow_lock:
+            if service is None and self._configured_link is None:
+                return
+            self._job_service = service
+            self._set_services(self._link())
+
+    def set_job_dial_keys(self, keys: frozenset[str]) -> None:
+        with self._allow_lock:
+            if self._job_dial_keys != keys:
+                previous = self._job_dial_keys
+                self._job_dial_keys = keys
+                try:
+                    self._sync_allowed(self._link() if keys else None)
+                except (PairingError, LinkError, OSError):
+                    self._job_dial_keys = previous
+                    raise
 
     def _sync_allowed(self, link=None) -> None:
         """Admit dial keys of ACTIVE pairs and of peers in an unexpired opener session here.
@@ -410,6 +439,7 @@ class PairingManager:
                 keys = {pair.dial_public_key for pair in list_pairs(connection) if pair.state == "ACTIVE"}
             finally:
                 connection.close()
+            keys.update(self._job_dial_keys)
             with self._lock:
                 now = self.clock_ms()
                 for session in (self._current, *self._recent.values()):
@@ -506,18 +536,17 @@ class PairingManager:
         Our own pair token is revoked in the same transaction. The notice is queued
         in pair-credentials.json and sent again until the other device answers.
         """
-        connection = self._db()
-        try:
-            pair = revoke_pair(connection, device_id, self.clock_ms())
-        except PairStoreError as exc:
-            raise PairingError(exc.code, 404 if exc.code == "NOT_FOUND" else 409) from None
-        finally:
-            connection.close()
-        pending = None
-        try:
-            pending = self.credentials.revoke(device_id, pair.listen_public_key, pair.derp_home_region)
-        except (OSError, ValueError):
-            pass
+        with self.pair_write_lock:
+            try:
+                with closing(self._db()) as connection:
+                    pair = revoke_pair(connection, device_id, self.clock_ms())
+            except PairStoreError as exc:
+                raise PairingError(exc.code, 404 if exc.code == "NOT_FOUND" else 409) from None
+            pending = None
+            try:
+                pending = self.credentials.revoke(device_id, pair.listen_public_key, pair.derp_home_region)
+            except (OSError, ValueError):
+                pass
         if self._configured_link is not None:
             link = self._link()
             link.close_dials(pair.listen_public_key)
@@ -588,20 +617,19 @@ class PairingManager:
         token, None for a malformed request."""
         if not isinstance(token, str) or not _TOKEN.fullmatch(token):
             return None
-        connection = self._db()
-        try:
-            pair = pair_for_token(connection, hashlib.sha256(bytes.fromhex(token)).digest())
-            if pair is None:
+        with self.pair_write_lock:
+            try:
+                with closing(self._db()) as connection:
+                    pair = pair_for_token(connection, hashlib.sha256(bytes.fromhex(token)).digest())
+                    if pair is None:
+                        return False
+                    revoke_pair(connection, pair.device_id, self.clock_ms())
+            except PairStoreError:
                 return False
-            revoke_pair(connection, pair.device_id, self.clock_ms())
-        except PairStoreError:
-            return False
-        finally:
-            connection.close()
-        try:
-            self.credentials.forget(pair.device_id)
-        except (OSError, ValueError):
-            pass
+            try:
+                self.credentials.forget(pair.device_id)
+            except (OSError, ValueError):
+                pass
         if self._configured_link is not None:
             link = self._link()
             link.close_dials(pair.listen_public_key)
@@ -664,7 +692,7 @@ class PairingManager:
             self._finish_locked(session, "FAILED", "INVALID_CARD")
             return
         try:
-            with closing(self._db()) as connection:
+            with self.pair_write_lock, closing(self._db()) as connection:
                 activate_pair(connection, self.identity, peer, self.clock_ms(),
                               hashlib.sha256(bytes.fromhex(session.issued_token)).digest(),
                               save_peer_bearer=lambda: self.credentials.store(peer.device_id, bearer))

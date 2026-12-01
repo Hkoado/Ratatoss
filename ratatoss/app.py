@@ -67,6 +67,7 @@ class LocalSessions:
 
 
 def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing=None) -> FastAPI:
+    paired = getattr(agent, "mode", None) == "paired"
     authority = f"{LOOPBACK}:{port}"
     authorities = {authority, LOOPBACK} if port == 80 else {authority}
     loopback_origins = {f"http://{host}" for host in authorities}
@@ -122,7 +123,7 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
     async def health():
         if agent is None:
             return {"status": "ok", "mode": "starter", "transport_enabled": False}
-        return {"status": "ok", "mode": "node", "transport_enabled": bool(agent.budgets)}
+        return {"status": "ok", "mode": "paired" if paired else "node", "transport_enabled": bool(agent.budgets)}
 
     @app.get("/api/identity")
     async def device_identity():
@@ -200,7 +201,7 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
     async def upload_job(request: Request):
         if agent is None:
             return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
-        if agent.credentials is None:
+        if not paired and agent.credentials is None:
             return _error(409, "NOT_ENROLLED", "Ghi danh thiết bị trước.")
         try:
             names = request.headers.getlist("x-ratatoss-file-name")
@@ -292,11 +293,15 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
                   lambda _p, body: pairing.cancel(body["session"]))
     pairing_route("/api/device-pairs/{device_id}/revoke", "POST", None, revoke_device)
 
-    action("/api/enroll", {"enrollment_code": str, "display_name": str}, enroll)
-    action("/api/pairs", None, lambda _p, _b: agent.open_pair())
-    action("/api/pairs/claim", {"pair_code": str},
-           lambda _p, body: agent.claim_pair(body["pair_code"].strip().lower()))
-    action("/api/pairs/{pair_id}/decision", {"decision": str}, decide_pair)
+    if paired:
+        action("/api/device/name", {"display_name": str},
+               lambda _p, body: agent.set_display_name(body["display_name"]))
+    else:
+        action("/api/enroll", {"enrollment_code": str, "display_name": str}, enroll)
+        action("/api/pairs", None, lambda _p, _b: agent.open_pair())
+        action("/api/pairs/claim", {"pair_code": str},
+               lambda _p, body: agent.claim_pair(body["pair_code"].strip().lower()))
+        action("/api/pairs/{pair_id}/decision", {"decision": str}, decide_pair)
     action("/api/jobs", {"path": str, "target_device_ids": list}, create_job)
     action("/api/jobs/{job_id}/cancel", None,
            lambda params, _b: agent.cancel_job(uuid_param(params, "job_id")))

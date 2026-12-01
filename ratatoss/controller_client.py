@@ -83,8 +83,10 @@ class ControllerClient:
         return clone
 
     def request(self, method: str, path: str, *, body: object = None, key: str | None = None,
-                auth: bool = True) -> Response:
+                auth: bool = True, job_scope: str | None = None) -> Response:
         headers = {"Accept": "application/json"}
+        if job_scope is not None:
+            headers["X-Ratatoss-Job"] = job_scope
         if auth:
             if not self.token:
                 raise ControllerError(401, "UNAUTHENTICATED", "The Node is not enrolled")

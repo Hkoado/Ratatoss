@@ -9,6 +9,7 @@ analysis = Analysis(
     datas=[
         (str(root / "ratatoss" / "static"), "ratatoss/static"),
         (str(root / "spec" / "db" / "node.sql"), "ratatoss/_sql"),
+        (str(root / "spec" / "db" / "controller.sql"), "ratatoss/_sql"),
     ],
 )
 archive = PYZ(analysis.pure)

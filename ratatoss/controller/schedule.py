@@ -56,6 +56,9 @@ class FixedSchedule:
         choices = (preferred, *self.fallbacks.get(target, ()), origin)
         return tuple(source for source in dict.fromkeys(choices) if source != target)
 
+    def job_sources(self, registry: Registry, job_id: str, origin: str, target: str,
+                    batch_id: int) -> tuple[str, ...]:
+        return self.sources(origin, target, batch_id)
 
 def issue_assignments(registry: Registry, schedule: FixedSchedule,
                       profiles: Mapping[str, LeaseProfile]) -> list[str]:
@@ -96,7 +99,7 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
         if receiver is None or receiver["rx_free"] == 0:
             continue
         job_id, batch_id = target["job_id"], target["batch_id"]
-        choices = schedule.sources(target["origin"], target["target"], batch_id)
+        choices = schedule.job_sources(registry, job_id, target["origin"], target["target"], batch_id)
         if choices and _wait_for_forwarder(
             registry, schedule, chooser, devices, link_usage, target, choices[0],
         ):
@@ -276,7 +279,7 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
     relay_senders = None if not holders else plars_mode_senders(registry, schedule, job_id, holders[0]["origin"])
     for batch_id, group in groupby(holders, key=lambda row: row["batch_id"]):
         batch = list(group)
-        sources = schedule.sources(batch[0]["origin"], target, batch_id)
+        sources = schedule.job_sources(registry, job_id, batch[0]["origin"], target, batch_id)
         reason = "NO_DIRECT_ROUTE"
         relays = set()
         for row in batch:
