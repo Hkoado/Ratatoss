@@ -1,5 +1,7 @@
 # Bằng chứng preflight R2.2
 
+[Bản nháp cấu hình đối chứng R2.2](benchmark-profile-draft.md) ghi số liệu tham chiếu và các đầu vào còn chờ chốt cho #103/#12.
+
 ## Croc đã xác minh tại Node D
 
 | Windows 11 x64 | SHA-256 executable | Phạm vi đã thử |
