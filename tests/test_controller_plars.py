@@ -4,7 +4,7 @@ import json
 from hashlib import sha256
 from unittest.mock import patch
 
-from test_control_state import ControllerFixture, active_pair_id
+from test_control_state import ControllerFixture, active_pair_id, new_id
 from ratatoss.controller import leases, schedule
 from ratatoss.controller.config import ControllerConfig
 from ratatoss.controller.runtime import ControllerRuntime
@@ -157,6 +157,69 @@ budget = {{ min_goodput_bps = 4000000, setup_budget_ms = 50, verify_commit_ms = 
             row = registry.row("SELECT * FROM assignments WHERE assignment_id = ?", (assignment,))
             self.assertEqual(row["target_device_id"], self.target)
             self.assertEqual(row["relay_profile"], "relay")
+            self.assertTrue(runtime.relay_authorized(registry, row))
+
+    def add_device(self, registry):
+        """A fourth enrolled device, paired with the source like the fixture's devices."""
+        device = new_id()
+        self.boots[device] = new_id()
+        registry.db.execute(
+            "INSERT INTO devices (device_id, display_name, token_sha256, enrolled_at_ms) VALUES (?, 'test-device', ?, ?)",
+            (device, sha256(device.encode()).digest(), self.now),
+        )
+        registry.db.execute(
+            "INSERT INTO pairs (pair_id, opener_device_id, claimant_device_id, code_sha256, comparison_code, "
+            "opener_confirmed_at_ms, claimant_confirmed_at_ms, created_at_ms, expires_at_ms, state) "
+            "VALUES (?, ?, ?, ?, '000000', ?, ?, ?, ?, 'ACTIVE')",
+            (new_id(), self.source, device, sha256(new_id().encode()).digest(), self.now, self.now, self.now,
+             self.now + 1000),
+        )
+        return device
+
+    def gateway_job(self, holder_is_gateway):
+        """A sources, B and C may forward, D receives. The gateway is the forwarder with the
+        smaller device ID; the batch holder's relay to D is D's only route."""
+        with self.transaction() as registry:
+            destination = self.add_device(registry)
+        gateway, other = sorted((self.target, self.peer))
+        holder = gateway if holder_is_gateway else other
+        runtime = self.runtime_with_routes([(holder, destination, "relay", [])], mode="gateway")
+        with self.transaction() as registry:
+            job = self.create(registry, self.target, self.peer, destination)
+            for index, target in enumerate((self.target, self.peer, destination)):
+                self.approve(registry, job, index, forward=target != destination)
+            for device in (self.source, self.target, self.peer, destination):
+                self.connect(registry, device)
+                self.reconcile(registry, device, job, [0] if device in (self.source, holder) else [])
+            self.assertEqual(schedule.plars_gateway(registry, job["job_id"], self.source), gateway)
+        offer_id = job["offers"][2]["offer_id"]
+        return runtime, job, destination, offer_id, gateway
+
+    def test_fixed_gateway_never_proposes_a_relay_it_cannot_grant(self):
+        runtime, job, destination, offer_id, gateway = self.gateway_job(holder_is_gateway=False)
+        with runtime.transaction() as registry:
+            args = registry, runtime.config.schedule, runtime.config.lease_profiles
+            self.assertIsNone(schedule.relay_proposal(*args, job["job_id"], destination))
+            self.assert_status(409, schedule.confirm_relay, *args, destination, offer_id, "relay")
+        self.assertEqual(runtime.tick(), [])
+        record = self.trace()[-1]
+        self.assertEqual((record["policy"]["mode"], record["policy"]["gateway"]), ("gateway", gateway))
+        with runtime.transaction() as registry:
+            self.assertIsNone(registry.row("SELECT 1 FROM relay_consents WHERE offer_id = ?", (offer_id,)))
+
+    def test_fixed_gateway_relay_needs_the_targets_own_confirmation(self):
+        runtime, job, destination, offer_id, gateway = self.gateway_job(holder_is_gateway=True)
+        self.assertEqual(runtime.tick(), [])
+        with runtime.transaction() as registry:
+            args = registry, runtime.config.schedule, runtime.config.lease_profiles
+            self.assertEqual(schedule.relay_proposal(*args, job["job_id"], destination)["relay_profile"], "relay")
+            self.assert_status(404, schedule.confirm_relay, *args, gateway, offer_id, "relay")
+            schedule.confirm_relay(*args, destination, offer_id, "relay")
+        assignment, = runtime.tick()
+        with runtime.transaction() as registry:
+            row = registry.row("SELECT * FROM assignments WHERE assignment_id = ?", (assignment,))
+            self.assertEqual((row["source_device_id"], row["target_device_id"], row["relay_profile"]),
+                             (gateway, destination, "relay"))
             self.assertTrue(runtime.relay_authorized(registry, row))
 
     def test_auto_defers_without_measured_routes(self):

@@ -7,7 +7,7 @@ from itertools import groupby
 from uuid import uuid4
 
 from .leases import LeaseProfile, maintain_dispatchable_leases
-from .registry import HEARTBEAT_TIMEOUT_MS, Registry, RegistryError, utc
+from .registry import HEARTBEAT_TIMEOUT_MS, Registry, RegistryError, online, utc
 
 PREPARE_LEASE_MS = 30_000
 # After this many consecutive direct failures on a route, pause direct attempts
@@ -218,6 +218,38 @@ _SENDABLE_INVENTORY = """
 """
 
 
+def plars_gateway(registry: Registry, job_id: str, origin: str) -> str | None:
+    """The forwarder a fixed PLARS ``gateway`` mode sends through.
+
+    Same rule as ``PlarsScheduler.mode``: the first member by device ID, other than
+    the origin, that accepted with forwarding allowed and is online and reconciled.
+    """
+    for row in registry.rows(
+        "SELECT d.device_id, d.revoked_at_ms, d.heartbeat_at_ms, d.connection_epoch, m.reconciled_epoch "
+        "FROM job_members m JOIN devices d USING (device_id) "
+        "JOIN offers o ON o.job_id = m.job_id AND o.target_device_id = d.device_id "
+        "WHERE m.job_id = ? AND d.device_id <> ? AND o.state IN ('ACCEPTED', 'VERIFIED') AND o.allow_forward "
+        "ORDER BY d.device_id", (job_id, origin),
+    ):
+        if online(row, registry.now_ms) and row["reconciled_epoch"] == row["connection_epoch"]:
+            return row["device_id"]
+    return None
+
+
+def plars_mode_senders(registry: Registry, schedule: FixedSchedule, job_id: str, origin: str) -> set[str] | None:
+    """Devices a fixed PLARS mode may send relay traffic from, or None for any device.
+
+    A fixed Direct or Gateway mode never grants a relay outside these senders, so a
+    relay must not be proposed to, or confirmed by, a target from anywhere else.
+    """
+    if schedule.plars_mode == "direct":
+        return {origin}
+    if schedule.plars_mode == "gateway":
+        gateway = plars_gateway(registry, job_id, origin)
+        return {origin} if gateway is None else {origin, gateway}
+    return None
+
+
 def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
                    job_id: str, target: str) -> dict | None:
     """Return the relay offer shown only to an affected target, or None.
@@ -241,6 +273,7 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
         "SELECT relay_profile FROM relay_consents WHERE offer_id = ?", (offer["offer_id"],))}
     chooser = _RouteChooser(registry, schedule, profiles)
     proposals = {}
+    relay_senders = None if not holders else plars_mode_senders(registry, schedule, job_id, holders[0]["origin"])
     for batch_id, group in groupby(holders, key=lambda row: row["batch_id"]):
         batch = list(group)
         sources = schedule.sources(batch[0]["origin"], target, batch_id)
@@ -256,7 +289,7 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
                 if reason is None:
                     break
             relay = schedule.relay_link(source, target)
-            if (schedule.plars_mode != "direct" or source == row["origin"]) and chooser.fits(
+            if (relay_senders is None or source in relay_senders) and chooser.fits(
                 source, target, relay, row["size_bytes"],
             ):
                 relays.add(relay)
