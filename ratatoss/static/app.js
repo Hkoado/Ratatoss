@@ -295,17 +295,43 @@
     $("ghep").hidden = Boolean(demo) || device.controller === "local" || !device.enrolled;
   }
 
-  // A live line for the pairing flow: kind picks the indicator (busy spins, wait pulses,
-  // action asks the user, done/error settle) so people see the other machine is working.
+  // Icon paths from Lucide (https://lucide.dev, ISC license), drawn with the shared .rt-icon stroke.
+  const iconPaths = {
+    "loader-circle": '<path d="M21 12a9 9 0 1 1-6.219-8.56"/>',
+    hourglass: '<path d="M5 22h14"/><path d="M5 2h14"/>'
+      + '<path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/>'
+      + '<path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/>',
+    link: '<path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/>'
+      + '<path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/>',
+    "circle-check": '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
+    "circle-alert": '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
+    check: '<path d="M20 6 9 17l-5-5"/>',
+  };
+
+  function icon(name, size = 18, className = "") {
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    svg.setAttribute("class", `rt-icon ${className}`.trim());
+    svg.setAttribute("width", size);
+    svg.setAttribute("height", size);
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    svg.innerHTML = iconPaths[name];
+    return svg;
+  }
+
+  // A live status line for the pairing flow: the icon spins while the machines talk, waits
+  // for the other side, shows the link once connected, and an alert only when something fails.
+  const progressIcons = {
+    busy: "loader-circle", wait: "hourglass", action: "link", done: "circle-check", error: "circle-alert",
+  };
+
   function pairProgress(kind, text, detail) {
     const box = element("div", "pair-progress");
     box.dataset.kind = kind;
-    const icon = element("span", "pair-progress-icon");
-    icon.setAttribute("aria-hidden", "true");
     const body = element("div", "pair-progress-body");
     body.append(element("strong", null, text));
     if (detail) body.append(element("span", "pair-progress-detail", detail));
-    box.append(icon, body);
+    box.append(icon(progressIcons[kind], 20, "pair-progress-icon"), body);
     return box;
   }
 
@@ -316,12 +342,17 @@
     steps.setAttribute("aria-label", "Các bước ghép");
     const last = pairStepNames.length - 1;
     pairStepNames.forEach((name, index) => {
-      const step = element("li", null, name);
       let state = "todo";
       if (index < current || (current === last && !failed)) state = "done";
       else if (index === current) state = failed ? "failed" : "current";
+      const step = element("li");
       step.dataset.state = state;
       if (state === "current") step.setAttribute("aria-current", "step");
+      const marker = element("span", "pair-step-marker");
+      if (state === "done") marker.append(icon("check", 14));
+      else if (state === "failed") marker.append(icon("circle-alert", 14));
+      else marker.textContent = String(index + 1);
+      step.append(marker, element("span", null, name));
       steps.append(step);
     });
     return steps;
@@ -385,11 +416,14 @@
   // Shows a spinner on the button while its request runs and blocks double clicks.
   async function withBusy(button, operation) {
     if (!button) return operation();
+    const spinner = icon("loader-circle", 16, "rt-button-spinner");
     button.disabled = true;
     button.setAttribute("aria-busy", "true");
+    button.prepend(spinner);
     try {
       return await operation();
     } finally {
+      spinner.remove();
       button.disabled = false;
       button.removeAttribute("aria-busy");
     }
@@ -586,15 +620,6 @@
     $("loi-moi-dang-cho").textContent = offers.filter((offer) => offer.state === "PENDING").length;
     $("luot-truyen-da-xac-minh").textContent = jobs.filter((job) => job.progress.file_verified).length;
 
-    const overviewPeers = $("tong-quan-thiet-bi");
-    if (peers.length) {
-      const list = element("ul", "rt-list");
-      for (const peer of peers) list.append(element("li", null, peer.peer_name || peer.peer_device_id));
-      overviewPeers.replaceChildren(list);
-    } else {
-      overviewPeers.replaceChildren(element("p", "rt-hint", "Chưa có thiết bị đã ghép."));
-    }
-
     const overviewProgress = $("tong-quan-tien-do");
     const recent = jobs[0];
     const filename = $("tong-quan-ten-tep");
@@ -742,6 +767,7 @@
       if (session.digits) facts.append(element("dt", null, "Sáu chữ số đối chiếu"), element("dd", "rt-code", session.digits));
       box.append(facts);
     }
+    const actions = element("div", "rt-actions");
     if (session.status === "CONFIRM") {
       if (session.local_decision === "PENDING") {
         for (const [label, decision] of [["Xác nhận", "CONFIRM"], ["Từ chối", "REJECT"]]) {
@@ -752,7 +778,7 @@
               .then(renderDirect),
             decision === "CONFIRM" ? "Đã xác nhận. Chờ máy kia." : "Đã từ chối ghép.",
           ));
-          box.append(control);
+          actions.append(control);
         }
       }
     }
@@ -762,14 +788,16 @@
       cancel.addEventListener("click", () => act(
         () => withBusy(cancel, () => post("/api/device-pairing/cancel", { session: session.id })).then(renderDirect),
         "Đã hủy phiên ghép."));
-      box.append(cancel);
+      actions.append(cancel);
     }
+    if (actions.children.length) box.append(actions);
   }
 
   function renderDirect(state) {
     trackDirectNotifications(state);
     lastDirectState = state;
     $("ghep-truc-tiep").hidden = false;
+    $("the-cap-ghep").hidden = false;
     renderDirectSession(state.session);
     const list = $("cap-ghep-truc-tiep");
     const key = JSON.stringify(state.pairs.map(({ device_id, display_name, identity_code, state }) =>
@@ -777,9 +805,13 @@
     if (list.dataset.key === key) return;
     list.dataset.key = key;
     list.replaceChildren();
-    for (const pair of state.pairs.filter((item) => item.state === "ACTIVE")) {
-      const item = element("li");
-      item.append(element("strong", null, pair.display_name), ` · ${pair.identity_code} · Đã ghép `);
+    const active = state.pairs.filter((item) => item.state === "ACTIVE");
+    $("so-cap-ghep").textContent = active.length;
+    for (const pair of active) {
+      const item = element("li", "paired-row");
+      const name = element("div", "paired-name");
+      name.append(element("strong", null, pair.display_name), element("span", "rt-hint", pair.identity_code));
+      item.append(name);
       const revoke = element("button", "rt-button", "Hủy ghép");
       revoke.type = "button";
       revoke.addEventListener("click", () => {
@@ -814,6 +846,7 @@
         if (previous === lastDirectState) renderDirect(state);
       } else if (previous === lastDirectState) {
         $("ghep-truc-tiep").hidden = true;
+        $("the-cap-ghep").hidden = true;
       }
     } catch {
       // The next poll retries; the main status line reports a stopped Node.

@@ -127,11 +127,6 @@
         </dl>
         <div class="dashboard-panels">
           <article class="rt-card rt-stack">
-            <h2>Thiết bị đã ghép</h2>
-            <div id="tong-quan-thiet-bi"><p class="rt-hint">Chưa có thông tin thiết bị.</p></div>
-            <a class="rt-button" href="#thiet-bi">Quản lý thiết bị</a>
-          </article>
-          <article class="rt-card rt-stack">
             <h2>Tiến độ truyền tệp</h2>
             <p id="tong-quan-ten-tep" hidden></p>
             <div id="tong-quan-tien-do" class="rt-transfer">
@@ -187,7 +182,15 @@
             <button class="rt-button" type="submit">Ghép với máy kia</button>
           </form>
           <div id="phien-ghep" class="rt-stack" aria-live="polite"></div>
-          <h3>Thiết bị đã ghép trực tiếp</h3>
+        </div>
+        <details id="the-cap-ghep" class="rt-card paired-card" open hidden>
+          <summary>
+            <h2>Thiết bị đã ghép trực tiếp</h2>
+            <span class="paired-count" id="so-cap-ghep">0</span>
+            <svg class="rt-icon paired-chevron" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="m6 9 6 6 6-6"></path>
+            </svg>
+          </summary>
           <ul id="cap-ghep-truc-tiep" class="rt-list"></ul>
           <dialog class="rt-dialog" id="xac-nhan-huy-ghep" aria-labelledby="huy-ghep-tieu-de">
             <form method="dialog" class="rt-stack">
@@ -200,7 +203,7 @@
               </div>
             </form>
           </dialog>
-        </div>
+        </details>
       </section>
 
       <section class="view" id="gui" aria-labelledby="gui-tieu-de" hidden>

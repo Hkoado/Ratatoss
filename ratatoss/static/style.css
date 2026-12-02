@@ -292,7 +292,6 @@
   margin: 0;
   padding: 0;
   list-style: none;
-  counter-reset: pair-step;
   font-size: var(--rt-font-md);
 }
 
@@ -304,129 +303,99 @@
   padding-top: var(--rt-space-2);
   border-top: 3px solid var(--stroke);
   color: var(--muted);
-  counter-increment: pair-step;
 }
 
-.pair-steps li::before {
-  content: counter(pair-step);
-  display: inline-grid;
+.pair-step-marker {
+  display: inline-flex;
   flex: none;
-  place-items: center;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
   width: 22px;
   height: 22px;
   border: var(--rt-border-width) solid var(--stroke-strong);
   border-radius: 50%;
   font-size: var(--rt-font-xs);
+  line-height: 1;
 }
 
+.pair-step-marker .rt-icon { display: block; }
+
 .pair-steps li[data-state="done"] { border-top-color: var(--rt-transfer-success); color: var(--text); }
-.pair-steps li[data-state="done"]::before {
-  content: "✓";
+.pair-steps li[data-state="done"] .pair-step-marker {
   border-color: var(--rt-transfer-success);
   background: var(--rt-transfer-success);
   color: var(--panel);
 }
 
 .pair-steps li[data-state="current"] { border-top-color: var(--rt-brand-500); color: var(--text); font-weight: 600; }
-.pair-steps li[data-state="current"]::before { border-color: var(--rt-brand-500); color: var(--rt-accent-on-surface); }
+.pair-steps li[data-state="current"] .pair-step-marker { border-color: var(--rt-brand-500); color: var(--rt-accent-on-surface); }
 
 .pair-steps li[data-state="failed"] { border-top-color: var(--rt-transfer-danger); color: var(--rt-transfer-danger); }
-.pair-steps li[data-state="failed"]::before { content: "!"; border-color: var(--rt-transfer-danger); }
+.pair-steps li[data-state="failed"] .pair-step-marker { border: 0; }
 
+/* Plain status line: icon and text only, no frame. */
 .pair-progress {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   gap: var(--rt-space-3);
-  padding: var(--rt-space-3);
-  border: var(--rt-border-width) solid var(--stroke);
-  border-inline-start: 3px solid var(--rt-brand-500);
-  border-radius: var(--rt-radius-md);
-  background: var(--panel-2);
 }
+
+.pair-progress-icon { display: block; margin-top: 1px; color: var(--rt-accent-on-surface); }
+.pair-progress[data-kind="done"] .pair-progress-icon { color: var(--rt-transfer-success); }
+.pair-progress[data-kind="error"] .pair-progress-icon { color: var(--rt-transfer-danger); }
+.pair-progress[data-kind="busy"] .pair-progress-icon { animation: pair-spin .9s linear infinite; }
+.pair-progress[data-kind="wait"] .pair-progress-icon { animation: pair-breathe 1.6s ease-in-out infinite; }
 
 .pair-progress-body { display: grid; gap: 2px; min-width: 0; }
 .pair-progress-detail { color: var(--muted); font-size: var(--rt-font-md); }
 
-.pair-progress-icon {
-  position: relative;
-  flex: none;
-  box-sizing: border-box;
-  width: 20px;
-  height: 20px;
-  border-radius: 50%;
-}
-
-.pair-progress[data-kind="busy"] .pair-progress-icon {
-  border: 3px solid var(--stroke-strong);
-  border-top-color: var(--rt-brand-500);
-  animation: pair-spin .8s linear infinite;
-}
-
-.pair-progress[data-kind="wait"] .pair-progress-icon::before,
-.pair-progress[data-kind="wait"] .pair-progress-icon::after {
-  content: "";
-  position: absolute;
-  inset: 5px;
-  border-radius: 50%;
-  background: var(--rt-brand-500);
-}
-
-.pair-progress[data-kind="wait"] .pair-progress-icon::after {
-  inset: 0;
-  border: 2px solid var(--rt-brand-500);
-  background: transparent;
-  animation: pair-ping 1.6s ease-out infinite;
-}
-
-.pair-progress[data-kind="action"] { border-inline-start-color: var(--rt-transfer-warning); }
-.pair-progress[data-kind="action"] .pair-progress-icon::before { content: "!"; }
-
-.pair-progress[data-kind="done"] { border-inline-start-color: var(--rt-transfer-success); }
-.pair-progress[data-kind="done"] .pair-progress-icon::before { content: "✓"; }
-
-.pair-progress[data-kind="error"] { border-inline-start-color: var(--rt-transfer-danger); }
-.pair-progress[data-kind="error"] .pair-progress-icon::before { content: "×"; }
-
-.pair-progress[data-kind="action"] .pair-progress-icon,
-.pair-progress[data-kind="done"] .pair-progress-icon,
-.pair-progress[data-kind="error"] .pair-progress-icon {
-  display: grid;
-  place-items: center;
-  color: var(--panel);
-  font-size: var(--rt-font-md);
-  font-weight: 700;
-}
-
-.pair-progress[data-kind="action"] .pair-progress-icon { background: var(--rt-transfer-warning); }
-.pair-progress[data-kind="done"] .pair-progress-icon { background: var(--rt-transfer-success); }
-.pair-progress[data-kind="error"] .pair-progress-icon { background: var(--rt-transfer-danger); }
-
 .pair-timer { color: var(--muted); font-size: var(--rt-font-md); font-variant-numeric: tabular-nums; }
 
 .rt-button[aria-busy="true"] { cursor: progress; }
-.rt-button[aria-busy="true"]::before {
-  content: "";
+.rt-button-spinner {
   display: inline-block;
-  width: 12px;
-  height: 12px;
   margin-inline-end: var(--rt-space-2);
-  border: 2px solid currentColor;
-  border-top-color: transparent;
-  border-radius: 50%;
-  vertical-align: -1px;
-  animation: pair-spin .8s linear infinite;
+  vertical-align: -3px;
+  animation: pair-spin .9s linear infinite;
 }
 
-@keyframes pair-spin { to { transform: rotate(360deg); } }
-@keyframes pair-ping {
-  from { transform: scale(.6); opacity: .9; }
-  to { transform: scale(1.4); opacity: 0; }
+/* Paired devices: its own card that folds away. */
+.paired-card > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--rt-space-2);
+  cursor: pointer;
+  list-style: none;
 }
+
+.paired-card > summary::-webkit-details-marker { display: none; }
+.paired-card > summary h2 { margin: 0; }
+.paired-card[open] > summary { margin-bottom: var(--rt-space-4); }
+
+.paired-count {
+  padding: 0 var(--rt-space-2);
+  border: var(--rt-border-width) solid var(--stroke);
+  border-radius: var(--rt-radius-pill);
+  color: var(--muted);
+  font-size: var(--rt-font-md);
+}
+
+.paired-chevron { margin-inline-start: auto; color: var(--muted); transition: transform .15s ease; }
+.paired-card[open] .paired-chevron { transform: rotate(180deg); }
+
+.paired-row { display: flex; align-items: center; gap: var(--rt-space-3); }
+.paired-row > .paired-name { display: grid; flex: 1; min-width: 0; }
+.paired-row > .paired-name .rt-hint { font-size: var(--rt-font-md); }
+.rt-list > li.paired-row > :not(:first-child) { margin-top: 0; }
+
+@keyframes pair-spin { to { transform: rotate(360deg); } }
+@keyframes pair-breathe { 50% { opacity: .35; } }
 
 @media (prefers-reduced-motion: reduce) {
   .pair-progress-icon,
-  .pair-progress-icon::after,
-  .rt-button[aria-busy="true"]::before { animation: none; }
+  .rt-button-spinner { animation: none !important; }
+  .paired-chevron { transition: none; }
 }
 
 @media (max-width: 760px) {
