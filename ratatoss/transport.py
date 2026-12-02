@@ -1,4 +1,4 @@
-"""Pinned Windows Croc transport with operator-selected relay and Tailcat profiles."""
+"""Pinned Croc transport with operator-selected relay and Tailcat profiles."""
 
 import asyncio
 import errno
@@ -6,10 +6,12 @@ import hashlib
 import ipaddress
 import math
 import os
+import platform
 import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -19,14 +21,16 @@ from pathlib import Path
 from typing import Literal, Protocol
 from uuid import UUID
 
-from ._croc_process import JobCleanup, WindowsChild
+from ._croc_process import JobCleanup, start_croc_child
 from .lease_profile import evaluate_lease_budget
 
 CROC_VERSION = "11.6.5"
 WINDOWS_X64_SHA256 = "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
+DARWIN_ARM64_SHA256 = "56d4c1845f2638217c6e8fe2464e3db19db518a0772b570aafbe61af0125a54b"
 # Croc built by packaging/croc-direct with the direct-only patches (#89).
 DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.1"
 DIRECT_ONLY_WINDOWS_X64_SHA256 = "cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944"
+DIRECT_ONLY_DARWIN_ARM64_SHA256 = "a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747"
 # Reasons the direct-only profile reports for the target's UI (#9, ADR 0003).
 DIRECT_ONLY_REASONS = ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_UNAVAILABLE", "DIRECT_PATH_LOST",
                        "RELAY_PAYLOAD_DETECTED")
@@ -162,6 +166,8 @@ class RelayProfile:
     # ADR 0003: carry file data only over a verified direct path. Needs the
     # patched Croc from packaging/croc-direct on both peers.
     direct_only: bool = field(default=False, kw_only=True)
+    # Paired Nodes share the selected Croc rendezvous as a consented fallback.
+    public_relay: bool = field(default=False, kw_only=True)
 
     def __post_init__(self):
         if self.transport not in ("relay", "derp", "auto"):
@@ -178,13 +184,14 @@ class RelayProfile:
         except ipaddress.AddressValueError:
             labels = host.split(".")
             if (
-                self.transport == "relay" or len(host) > 253 or labels[-1].isdigit()
+                (self.transport == "relay" and not self.public_relay)
+                or len(host) > 253 or labels[-1].isdigit()
                 or not all(re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?", label) for label in labels)
             ):
                 raise ValueError("Invalid relay or rendezvous host for the Croc profile") from None
         if not re.fullmatch(r"[0-9]{1,5}", port) or not 1 <= int(port) <= 65535:
             raise ValueError("Expected a TCP port for the Croc profile")
-        public_default = self.password is None and self.transport != "relay"
+        public_default = self.password is None and (self.transport != "relay" or self.public_relay)
         if not public_default and (
             not isinstance(self.password, str) or not self.password or "\0" in self.password
         ):
@@ -258,6 +265,18 @@ def sha256_file(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _macos_arm64() -> bool:
+    return sys.platform == "darwin" and platform.machine() == "arm64"
+
+
+def direct_only_sha256() -> str | None:
+    if sys.platform == "win32":
+        return DIRECT_ONLY_WINDOWS_X64_SHA256
+    if _macos_arm64():
+        return DIRECT_ONLY_DARWIN_ARM64_SHA256
+    return None
+
+
 def child_environment(private: Path) -> dict[str, str]:
     config = private / "config"
     temp = private / "temp"
@@ -266,6 +285,7 @@ def child_environment(private: Path) -> dict[str, str]:
     return {
         **({"SystemRoot": os.environ["SystemRoot"]} if "SystemRoot" in os.environ else {}),
         "CROC_CONFIG_DIR": str(config),
+        "TMPDIR": str(temp),
         "TMP": str(temp),
         "TEMP": str(temp),
     }
@@ -303,13 +323,14 @@ class CrocAdapter:
     def _expected_binary(self) -> tuple[str, str, tuple[str, ...]]:
         """Return the pinned digest, version and extra flags for this profile."""
         if self.relay.direct_only:
-            if not DIRECT_ONLY_WINDOWS_X64_SHA256:
+            if not (digest := direct_only_sha256()):
                 raise CrocError("CROC_DIRECT_ONLY_NOT_PINNED")
-            return DIRECT_ONLY_WINDOWS_X64_SHA256, DIRECT_ONLY_VERSION, ("--direct-only",)
-        return WINDOWS_X64_SHA256, CROC_VERSION, ()
+            return digest, DIRECT_ONLY_VERSION, ("--direct-only",)
+        return DARWIN_ARM64_SHA256 if _macos_arm64() else WINDOWS_X64_SHA256, CROC_VERSION, ()
 
     def _verify_binary(self) -> None:
-        if os.name != "nt" or self.executable.suffix.lower() != ".exe":
+        windows_binary = sys.platform == "win32" and self.executable.suffix.lower() == ".exe"
+        if not (windows_binary or _macos_arm64()):
             raise CrocError("CROC_PLATFORM_UNSUPPORTED")
         digest, version, extra_flags = self._expected_binary()
         try:
@@ -548,7 +569,7 @@ class CrocAdapter:
         try:
             argv = self.argv(role, batch)
             if not (observe_progress or observe_tailcat):
-                child = WindowsChild(argv, cwd=stage, env=env)
+                child = start_croc_child(argv, cwd=stage, env=env)
             else:
                 read_fd, write_fd = os.pipe()
                 try:
@@ -556,7 +577,7 @@ class CrocAdapter:
                         handles = {"stderr": pipe}
                         if observe_tailcat:
                             handles["stdout"] = pipe
-                        child = WindowsChild(argv, cwd=stage, env=env, **handles)
+                        child = start_croc_child(argv, cwd=stage, env=env, **handles)
                 except BaseException:
                     os.close(read_fd)
                     raise

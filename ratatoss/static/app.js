@@ -510,6 +510,7 @@
 
   const errorMessages = {
     CONTROLLER_UNAVAILABLE: "Mất kết nối điều phối. Hãy thử lại khi kết nối được khôi phục.",
+    TRANSPORT_UNAVAILABLE: "Máy này chưa có bộ truyền tệp Croc.",
     SOURCE_TOO_LARGE: "Tệp vượt quá giới hạn dung lượng của Node.",
     SOURCE_NOT_AVAILABLE: "Không đọc được tệp nguồn. Hãy chọn lại tệp.",
     SOURCE_CHANGED: "Tệp nguồn đã thay đổi. Hãy chọn lại tệp.",

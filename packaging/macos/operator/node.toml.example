@@ -1,0 +1,18 @@
+[controller]
+url = "https://127.0.0.1:9443"
+ca_file = "controller.pem"
+
+[transfer]
+rx_slots = 1
+tx_slots = 1
+
+# Node dùng Croc direct-only đã đóng gói.
+[links.direct]
+endpoint = "1.getcroc.com:9009"
+transport = "derp"
+direct_only = true
+min_goodput_bps = 20000000
+setup_ms = 30000
+verify_commit_ms = 5000
+margin_ms = 10000
+adapter_timeout_ms = 180000

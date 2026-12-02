@@ -19,7 +19,7 @@ Workflow [Croc direct-only](../../.github/workflows/croc-direct.yml) chạy khi 
 
 1. [build.py](build.py) clone Croc tại commit đã ghim, kiểm Go `go1.27.3`, áp bản vá Croc, chạy `go mod vendor`, rồi áp bản vá magicsock vào `vendor/tailscale.com`.
 2. Chạy `go vet` cho các gói đã sửa cùng test của chúng, và test Go mới cho ràng buộc chính sách PAKE và ngưỡng mất đường trực tiếp.
-3. Dựng `windows-amd64/croc.exe` và `linux-amd64/croc` với `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`. Ghi `manifest.json` gồm commit, toolchain, SHA-256 của bản vá và từng binary. Job `pins` chạy `build.py --check-manifest` để so manifest với bản vá trong checkout và `PINNED_SHA256`, báo lỗi khi lệch hoặc chưa ghim.
+3. Dựng `windows-amd64/croc.exe`, `linux-amd64/croc` và `darwin-arm64/croc` với `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`. Ghi `manifest.json` gồm commit, toolchain, SHA-256 của bản vá và từng binary. Job `pins` chạy `build.py --check-manifest` để so manifest với bản vá trong checkout và `PINNED_SHA256`, báo lỗi khi lệch hoặc chưa ghim.
 4. Sau khi dựng xong Croc, chép `ratatoss-link/*.go` vào `cmd/ratatoss-link` và `ratatoss-link/tailcat/ratatoss_link.go` vào `internal/tailcat` của cùng cây nguồn, chạy `go vet` và `go test`, rồi dựng `ratatoss-link` cho `windows-amd64`, `linux-amd64` và `darwin-arm64` với cùng cờ dựng. Croc dựng trước khi chép nên digest Croc không đổi. Manifest ghi thêm khóa `ratatoss_link` gồm phiên bản, SHA-256 từng tệp nguồn và từng binary. `--check-manifest` so cả ba với `LINK_VERSION`, nguồn trong checkout và `PINNED_LINK_SHA256`.
 5. [e2e.py](e2e.py) chạy năm ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, peer thiếu khả năng bị từ chối ở bước PAKE, và mất UDP sau khi RX đã ghi dữ liệu. Ca mất đường dùng sudo không tương tác cho iptables/ip6tables trên runner Linux, chỉ chặn cổng UDP của RX và gỡ luật khi kết thúc. Báo cáo kiểm cả hai tiến trình tự kết thúc, không reconnect và hai bộ đếm DERP bằng 0. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
 
@@ -29,11 +29,12 @@ Digest đã ghim của bản dựng hiện tại:
 | --- | --- | --- |
 | `windows-amd64/croc.exe` | `cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944` | 24.074.752 |
 | `linux-amd64/croc` | `be440f6d2fbd25003b1f0260ebc00a010fd6387e3bb80f36ea9b7681d1977060` | 23.990.396 |
+| `darwin-arm64/croc` | `a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747` | 22.224.498 |
 | `ratatoss-link/windows-amd64/ratatoss-link.exe` | `52467015b9da8ca49fd6939af95afa517cde438c5705148bfd1a4b018540cb58` | 20.643.328 |
 | `ratatoss-link/linux-amd64/ratatoss-link` | `4d918b15a46aa5c6e114216e38ba5a21fc68c04de3d8187ecb4d1359042d904f` | 20.607.100 |
 | `ratatoss-link/darwin-arm64/ratatoss-link` | `21346a3034665a2305cc60228e2cee76ad08e463f7ae166d6f56996e7a8a3174` | 18.986.658 |
 
-Khi đổi bản vá hoặc toolchain, cập nhật `PINNED_SHA256` trong `build.py` và `DIRECT_ONLY_WINDOWS_X64_SHA256` trong `transport.py` cùng một commit.
+Khi đổi bản vá hoặc toolchain, cập nhật `PINNED_SHA256` trong `build.py` cùng digest tương ứng trong `transport.py`.
 
 Khi đổi nguồn `ratatoss-link`, bản vá hoặc toolchain, cập nhật `PINNED_LINK_SHA256` trong `build.py`, `LINK_WINDOWS_X64_SHA256` trong [link.py](../../ratatoss/link.py) và bảng trên cùng một commit. Đổi `Version` trong `main.go` thì đổi `LINK_VERSION` ở cả `build.py` và `link.py`.
 
@@ -48,7 +49,7 @@ python packaging/croc-direct/pairing_e2e.py --croc <croc 11.6.5> --link /tmp/cro
 
 ## Dùng trong adapter
 
-`RelayProfile(..., transport="derp", direct_only=True)` yêu cầu binary có digest `DIRECT_ONLY_WINDOWS_X64_SHA256` trong [transport.py](../../ratatoss/transport.py), báo đúng phiên bản trên và có cờ `--direct-only` trong help. Adapter thêm cờ cho cả TX và RX. Một lượt chỉ được công bố khi tóm tắt báo `direct_only=true` và `derp_data_bytes=0`, tiến trình thành công và batch qua kiểm SHA-256. Mẫu `path` khi đóng chỉ dùng để chẩn đoán. Lỗi được phân loại thành `DIRECT_ONLY_UNSUPPORTED`, `DIRECT_PATH_UNAVAILABLE`, `DIRECT_PATH_LOST` hoặc `RELAY_PAYLOAD_DETECTED` để #9 hiển thị lý do cho đúng đích. Xem [runbook adapter](../../spec/operations/croc-adapter-runbook.md#profile-chỉ-truyền-trực-tiếp).
+`RelayProfile(..., transport="derp", direct_only=True)` yêu cầu binary khớp digest của nền tảng trong [transport.py](../../ratatoss/transport.py), báo đúng phiên bản trên và có cờ `--direct-only` trong help. Adapter thêm cờ cho cả TX và RX. Một lượt chỉ được công bố khi tóm tắt báo `direct_only=true` và `derp_data_bytes=0`, tiến trình thành công và batch qua kiểm SHA-256. Mẫu `path` khi đóng chỉ dùng để chẩn đoán. Lỗi được phân loại thành `DIRECT_ONLY_UNSUPPORTED`, `DIRECT_PATH_UNAVAILABLE`, `DIRECT_PATH_LOST` hoặc `RELAY_PAYLOAD_DETECTED` để #9 hiển thị lý do cho đúng đích. Xem [runbook adapter](../../spec/operations/croc-adapter-runbook.md#profile-chỉ-truyền-trực-tiếp).
 
 ## Sidecar kênh điều khiển `ratatoss-link` · #98
 

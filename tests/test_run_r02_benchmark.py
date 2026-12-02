@@ -373,7 +373,7 @@ class TestR02BenchmarkLogic(unittest.TestCase):
                 plan = fault_timeout_receive_plan(profile, deadline, FAULT_TIMEOUT_S)
                 child = TimedOutChild()
 
-                with patch("ratatoss.transport.WindowsChild", return_value=child):
+                with patch("ratatoss.transport.start_croc_child", return_value=child):
                     with self.assertRaisesRegex(CrocError, "^TRANSPORT_TIMEOUT$") as failure:
                         await adapter.receive(
                             destination,

@@ -34,7 +34,7 @@ def pairing_manager(settings: NodeSettings, identity, *, bundled_croc: Path | No
                     bundled_link: Path | None = None):
     """Direct pairing (ADR 0004 §3) needs Croc and the ratatoss-link sidecar.
 
-    Windows installs ship both next to Ratatoss.exe and run only the pinned builds.
+    Windows and macOS paired installers ship both binaries with the app.
     Elsewhere RATATOSS_CROC_EXECUTABLE and RATATOSS_LINK_EXECUTABLE point at lab
     builds, optionally pinned with RATATOSS_CROC_SHA256 and RATATOSS_LINK_SHA256.
     Without both binaries the UI reports pairing as unavailable.
@@ -72,6 +72,8 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
     initialize_database(settings.data_dir / NODE_DATABASE_NAME, "node")
     pairing = pairing_manager(settings, identity, bundled_croc=bundled_croc, bundled_link=bundled_link)
     config = node_config_path(settings, config)
+    if direct_croc := os.environ.get("RATATOSS_CROC_DIRECT_EXECUTABLE"):
+        bundled_direct_croc = Path(direct_croc)
     if config is None:
         if pairing is None:
             return create_app(port, identity=identity)
@@ -99,7 +101,8 @@ def prepare_node(settings: NodeSettings, port: int, config: Path | None = None, 
     return create_app(port, agent, identity, pairing=pairing)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None, *, bundled_croc: Path | None = None,
+         bundled_direct_croc: Path | None = None, bundled_link: Path | None = None) -> int:
     parser = argparse.ArgumentParser(prog="ratatoss")
     commands = parser.add_subparsers(dest="command")
     serve = commands.add_parser("serve", help="Run the loopback UI")
@@ -134,7 +137,7 @@ def main() -> int:
     verify.add_argument("file", type=Path)
     verify.add_argument("manifest", type=Path)
     verify.add_argument("--batch", type=int, help="Zero-based batch index")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     try:
         if args.command == "controller":
@@ -156,8 +159,9 @@ def main() -> int:
             config = getattr(args, "config", None)
             import uvicorn
 
-            uvicorn.run(prepare_node(settings, settings.port, config), host=LOOPBACK, port=settings.port,
-                        proxy_headers=False)
+            app = prepare_node(settings, settings.port, config, bundled_croc=bundled_croc,
+                               bundled_direct_croc=bundled_direct_croc, bundled_link=bundled_link)
+            uvicorn.run(app, host=LOOPBACK, port=settings.port, proxy_headers=False)
             return 0
 
         if args.command == "manifest":
