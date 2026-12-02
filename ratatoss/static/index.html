@@ -183,9 +183,12 @@
         <div id="ghep-truc-tiep" class="rt-card rt-stack" hidden>
           <h2>Ghép trực tiếp</h2>
           <p class="rt-hint" id="ghep-truc-tiep-huong-dan">Không cần máy điều phối chung. Một máy tạo mã, máy kia nhập mã trong 10 phút. Hai người so cùng sáu chữ số rồi mới xác nhận.</p>
-          <label class="rt-field">
-            Tên thiết bị này <input class="rt-input" id="ten-ghep" required maxlength="64" autocomplete="off">
-          </label>
+          <div class="rt-field">
+            <label for="ten-ghep">Tên thiết bị này <span class="field-required" aria-hidden="true">*</span></label>
+            <input class="rt-input" id="ten-ghep" required aria-required="true" maxlength="64" autocomplete="off"
+                   aria-describedby="ten-ghep-loi">
+            <p class="field-error" id="ten-ghep-loi" hidden>Nhập tên thiết bị này trước khi tạo hoặc nhập mã ghép.</p>
+          </div>
           <button class="rt-button rt-button-primary" type="button" id="tao-ma-ghep">Tạo mã ghép</button>
           <form id="nhap-ma-ghep" class="rt-stack">
             <label class="rt-field">

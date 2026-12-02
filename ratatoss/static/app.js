@@ -709,9 +709,24 @@
     }
   }
 
+  // The device name is required before opening or joining a session: flag the field in red,
+  // say why next to it and move focus there instead of only failing in the status line.
+  function setNameError(show) {
+    const input = $("ten-ghep");
+    $("ten-ghep-loi").hidden = !show;
+    if (show) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  }
+
   function pairingName() {
-    const name = $("ten-ghep").value.trim();
-    if (!name) throw new Error("Nhập tên thiết bị này trước.");
+    const input = $("ten-ghep");
+    const name = input.value.trim();
+    if (!name) {
+      setNameError(true);
+      input.focus();
+      throw new Error("Nhập tên thiết bị này trước.");
+    }
+    setNameError(false);
     return name;
   }
 
@@ -935,6 +950,9 @@
       act(() => withBusy(event.submitter, () => post("/api/pairs/claim", { pair_code: form.get("pair_code") })),
         "Đã nhập mã ghép.");
       event.target.reset();
+    });
+    $("ten-ghep").addEventListener("input", (event) => {
+      if (event.target.value.trim()) setNameError(false);
     });
     $("tao-ma-ghep").addEventListener("click", (event) => {
       const button = event.currentTarget;

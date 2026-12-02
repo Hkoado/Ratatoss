@@ -284,6 +284,12 @@
 
 .demo-control select { max-width: 100%; }
 
+/* Required field left empty: red border and a message under the field. */
+.field-required { color: var(--rt-transfer-danger); }
+.rt-input[aria-invalid="true"] { border-color: var(--rt-transfer-danger); }
+.rt-input[aria-invalid="true"]:focus-visible { outline-color: var(--rt-transfer-danger); }
+.field-error { margin: 0; color: var(--rt-transfer-danger); font-size: var(--rt-font-md); font-weight: 400; }
+
 /* Pairing progress: shows the other machine is working instead of a static line. */
 .pair-steps {
   display: grid;
