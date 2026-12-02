@@ -67,6 +67,7 @@
 }
 
 .topbar {
+  position: relative;
   display: flex;
   min-height: var(--rt-topbar-height);
   gap: var(--rt-space-3);
@@ -87,6 +88,90 @@
   letter-spacing: 0.04em;
   white-space: nowrap;
 }
+
+.topbar-actions {
+  display: flex;
+  flex: none;
+  gap: var(--rt-space-2);
+  margin-inline-start: auto;
+}
+
+.topbar-actions .notification-toggle {
+  position: relative;
+  width: var(--rt-control-touch-target);
+  padding-inline: 0;
+}
+
+.notification-toggle[aria-expanded="true"] {
+  background: var(--orbon);
+  color: var(--rt-accent-on-surface);
+}
+
+.notification-count {
+  position: absolute;
+  inset: -5px -5px auto auto;
+  min-width: 20px;
+  padding: 2px var(--rt-space-1);
+  border: var(--rt-border-width) solid var(--bg);
+  border-radius: var(--rt-radius-pill);
+  background: var(--rt-brand-500);
+  color: var(--rt-on-accent);
+  font-size: var(--rt-font-xs);
+}
+
+.notification-panel {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: calc(100% + var(--rt-space-1));
+  inset-inline-end: var(--rt-content-inline);
+  width: min(22rem, calc(100% - 2 * var(--rt-content-inline)));
+  border: var(--rt-border-width) solid var(--stroke-strong);
+  border-radius: var(--rt-card-radius);
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgb(0 0 0 / 16%);
+}
+
+.notification-panel h2,
+.notification-empty {
+  padding: var(--rt-space-3) var(--rt-space-4);
+}
+
+.notification-list {
+  max-height: min(20rem, 50vh);
+  margin: 0;
+  padding: 0;
+  overflow: auto;
+  border-radius: 0 0 var(--rt-card-radius) var(--rt-card-radius);
+  list-style: none;
+}
+
+.notification-list li {
+  border-block-start: var(--rt-border-width) solid var(--stroke);
+}
+
+.notification-list a {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: baseline;
+  gap: var(--rt-space-1) var(--rt-space-2);
+  padding: var(--rt-space-2) var(--rt-space-4);
+  color: var(--text);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
+.notification-list a:hover,
+.notification-list a:focus-visible {
+  background: var(--hover);
+}
+
+.notification-list a:focus-visible { outline-offset: calc(-1 * var(--rt-focus-width)); }
+.notification-list strong,
+.notification-list .rt-hint { grid-column: 1 / -1; }
+.notification-kind { color: var(--rt-accent-on-surface); }
+.notification-list time { color: var(--muted); }
+.notification-kind,
+.notification-list time { font-size: var(--rt-font-md); }
 
 .content {
   max-width: var(--rt-content-max);
@@ -227,4 +312,5 @@
   }
 
   .topbar { flex-wrap: wrap; }
+  .topbar > .rt-status { flex: 0 0 100%; order: 1; }
 }
