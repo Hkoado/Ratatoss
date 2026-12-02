@@ -99,4 +99,14 @@ Sau ca, dữ liệu, mục đăng ký và hai shortcut của bản cũ đều đ
 | Ca còn lại của #125 | Trạng thái |
 | --- | --- |
 | Hai máy cài cùng ứng viên, mở thấy mã nhận diện, ghép bằng mã một lần, đối chiếu sáu chữ số, hủy ghép rồi ghép lại | `not_run`: cần máy thứ hai |
-| A gửi B và B gửi A qua UI, SHA-256 khớp | `blocked`: chờ #123 và #124, sau đó build lại ứng viên |
+| A gửi B và B gửi A qua UI, SHA-256 khớp | `not_run` trên hai máy. Ca một runner đã đạt với ứng viên `ddf7787` bên dưới |
+
+## Ứng viên `ddf7787` · #125
+
+Dựng ngày 2026-12-02 từ checkout sạch của `main` tại `ddf7787`, sau khi #123 và #124 đã merge. Recipe dùng Python 3.14.2, Inno Setup 6.7.4, Croc 11.6.5, Croc direct-only `11.6.5-ratatoss.direct.1` và `ratatoss-link` `1.0.0-ratatoss.1`. [Manifest](candidate-ddf7787.manifest.json) · [Commit nguồn và SHA-256 bộ cài](revision-ddf7787.json) · [Bộ cài Windows x64](https://github.com/Hkoado/Ratatoss/actions/runs/46801886813/artifacts/15566173837)
+
+- Windows Server 2025 cài im lặng thành công. SHA-256 của bộ cài và cả ba binary đã cài khớp manifest. Bộ cài tải lại từ artifact có SHA-256 `57a6f0a114f6d895a570ca6ae0c29401e6098451a2234607f26263de4713c2b0` và manifest ghi Authenticode `NotSigned`.
+- Cả 18 test launcher đạt, gồm shortcut và đối chiếu schema SQLite trong bản cài.
+- Trên cùng runner, một Node từ bộ cài và một Node chạy từ source cùng commit ghép qua UI bằng mã một lần và xác nhận sáu chữ số. Mỗi chiều gửi 1 MiB qua profile `direct`, khớp SHA-256, có một assignment `ACKED` và một receipt. Hai Node đều ghi nhận hủy ghép, sau đó ghép lại thành công. Chromium ghi 0 lỗi JavaScript chưa xử lý. [Báo cáo smoke](paired-ui-smoke-ddf7787.json) · [Lượt chạy](https://github.com/Hkoado/Ratatoss/actions/runs/46801886813)
+
+Ca nghiệm thu trên hai máy Windows 11 x64 với cùng ứng viên còn chờ #125. Hồ sơ `readiness.json` tiếp tục trỏ tới ca nghiệm thu cài đặt của `dc219fa` trên Windows 11 x64.

@@ -1,0 +1,63 @@
+{
+  "revision": "ddf7787ff1a3a103b3705bad35044e01775acafe",
+  "status": "pass",
+  "repair": {
+    "code_rendered": true,
+    "join_submitted": true,
+    "comparison_matches": true,
+    "two_active_pairs": true
+  },
+  "stage": "complete",
+  "installed_and_source_paired_mode": true,
+  "code_rendered": true,
+  "join_submitted": true,
+  "comparison_matches": true,
+  "two_active_pairs": true,
+  "a_to_b": {
+    "status": "pass",
+    "relay_confirmed": false,
+    "step": "verify_transfer",
+    "upload_status": 200,
+    "uploaded": true,
+    "accepted": true,
+    "sha256": "767297707e7a559edd23bd04ba7eb4d9c0107f2d1df70b1468f59aecdffd793f",
+    "received_bytes": 1048576,
+    "assignments": [
+      {
+        "state": "ACKED",
+        "profile": "direct",
+        "count": 1
+      }
+    ],
+    "receipts": 1,
+    "assignment_results": [
+      "ACKED"
+    ],
+    "node_errors": []
+  },
+  "b_to_a": {
+    "status": "pass",
+    "relay_confirmed": false,
+    "step": "verify_transfer",
+    "upload_status": 200,
+    "uploaded": true,
+    "accepted": true,
+    "sha256": "706617351c4cc949c357df758965ffc9570bcc19e29042c8928b8c0ca4b84940",
+    "received_bytes": 1048576,
+    "assignments": [
+      {
+        "state": "ACKED",
+        "profile": "direct",
+        "count": 1
+      }
+    ],
+    "receipts": 1,
+    "assignment_results": [
+      "ACKED"
+    ],
+    "node_errors": []
+  },
+  "unpair_status": 200,
+  "unpair_notice": true,
+  "page_error_count": 0
+}
