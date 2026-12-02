@@ -71,10 +71,10 @@ class TransferUITests(unittest.TestCase):
                 self.assertTrue((preview / path).is_file())
 
     def test_javascript_uses_no_markup_insertion_sinks(self):
-        sources = [STATIC.joinpath("transfer-ui.js")]
+        sources = [STATIC.joinpath("transfer-ui.js"), STATIC.joinpath("transfer-flow.js")]
         if IN_CHECKOUT:
             sources.extend(PREVIEW.joinpath(name) for name in
-                           ("demo-data.js", "paired-transfer-demo.js", "transfer-flow.js"))
+                           ("demo-data.js", "paired-transfer-demo.js", "transfer-flow-demo.js"))
         for path in sources:
             with self.subTest(path=path.name):
                 self.assertNotRegex(path.read_text(encoding="utf-8"),
@@ -83,7 +83,8 @@ class TransferUITests(unittest.TestCase):
     def test_wheel_asset_globs_include_renderers_and_exclude_preview_files(self):
         names = {
             "index.html", "app.js", "style.css", "theme.css", "theme-init.js", "elements.css",
-            "transfer-ui.js", "transfer-ui.css", "ratatoss-logo.webp", "ratatoss-favicon.png",
+            "transfer-ui.js", "transfer-ui.css", "transfer-flow.js", "transfer-flow.css",
+            "ratatoss-logo.webp", "ratatoss-favicon.png",
         }
         for name in names:
             with self.subTest(name=name):
@@ -126,7 +127,8 @@ class TransferUITests(unittest.TestCase):
         parser.feed(STATIC.joinpath("index.html").read_text(encoding="utf-8"))
         parser.close()
         self.assertEqual(parser.violations, [])
-        self.assertEqual(parser.stylesheets, ["/theme.css", "/elements.css", "/transfer-ui.css", "/style.css"])
+        self.assertEqual(parser.stylesheets,
+                         ["/theme.css", "/elements.css", "/transfer-ui.css", "/style.css", "/transfer-flow.css"])
         # theme-init.js comes first so the saved theme applies before the page paints.
         self.assertEqual(parser.scripts, ["/theme-init.js", "/transfer-ui.js", "/app.js"])
         self.assertEqual(parser.images, ["/ratatoss-logo.webp"])
@@ -145,3 +147,34 @@ class TransferUITests(unittest.TestCase):
         self.assertIn('button.setAttribute("aria-checked"', script)
         elements = STATIC.joinpath("elements.css").read_text(encoding="utf-8")
         self.assertIn('[aria-checked="true"] > .rt-switch', elements)
+
+    def test_live_transfer_flow_ships_without_synthetic_data(self):
+        from ratatoss.app import ASSETS
+
+        self.assertEqual(ASSETS["/transfer-flow.js"][0], "transfer-flow.js")
+        self.assertEqual(ASSETS["/transfer-flow.css"][0], "transfer-flow.css")
+        module = STATIC.joinpath("transfer-flow.js").read_text(encoding="utf-8")
+        self.assertIn("export function mountTransferFlow", module)
+        self.assertNotIn("DEMO-129", module)
+        self.assertNotRegex(module, r"\b(?:fetch|XMLHttpRequest|WebSocket)\s*\(")
+        app = STATIC.joinpath("app.js").read_text(encoding="utf-8")
+        self.assertIn('import("/transfer-flow.js")', app)
+        self.assertIn("flow?.update(state.jobs)", app)
+        if IN_CHECKOUT:
+            demo = PREVIEW.joinpath("transfer-flow-demo.js").read_text(encoding="utf-8")
+            self.assertIn('from "../transfer-flow.js"', demo)
+
+    def test_transfer_flow_diagram_scales_with_node_count(self):
+        # UI Kit UI-05: node cards carry a progress bar and percentage, and the layout is computed from the
+        # number of Nodes instead of a fixed A/B/C/D grid. Cards never shrink below the UI Kit 117px floor.
+        module = STATIC.joinpath("transfer-flow.js").read_text(encoding="utf-8")
+        style = STATIC.joinpath("transfer-flow.css").read_text(encoding="utf-8")
+        self.assertNotIn("grid-template-areas", style)
+        self.assertNotRegex(module, r'\["A", "B", "C", "D"\]')
+        self.assertRegex(module, r"const NODE_MIN_MINI = 117;")
+        self.assertIn('bar(amount.fraction, "Tiến độ " + node.name)', module)
+        self.assertIn('track.setAttribute("role", "progressbar")', module)
+        self.assertIn("new ResizeObserver", module)
+        if IN_CHECKOUT:
+            demo = PREVIEW.joinpath("transfer-flow-demo.js").read_text(encoding="utf-8")
+            self.assertIn("const scaleCounts = [8, 16];", demo)
