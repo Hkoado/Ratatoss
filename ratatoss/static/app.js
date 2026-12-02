@@ -620,6 +620,20 @@
     $("loi-moi-dang-cho").textContent = offers.filter((offer) => offer.state === "PENDING").length;
     $("luot-truyen-da-xac-minh").textContent = jobs.filter((job) => job.progress.file_verified).length;
 
+    $("tong-quan-so-cap-ghep").textContent = peers.length;
+    const overviewPeers = $("tong-quan-thiet-bi");
+    const overviewKey = JSON.stringify(peers.map((peer) => [peer.peer_device_id, peer.peer_name]));
+    if (overviewPeers.dataset.key !== overviewKey) {
+      overviewPeers.dataset.key = overviewKey;
+      if (peers.length) {
+        const list = element("ul", "rt-list");
+        for (const peer of peers) list.append(element("li", null, peer.peer_name || peer.peer_device_id));
+        overviewPeers.replaceChildren(list);
+      } else {
+        overviewPeers.replaceChildren(element("p", "rt-hint", "Chưa có thiết bị đã ghép."));
+      }
+    }
+
     const overviewProgress = $("tong-quan-tien-do");
     const recent = jobs[0];
     const filename = $("tong-quan-ten-tep");
