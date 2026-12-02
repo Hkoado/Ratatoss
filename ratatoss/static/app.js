@@ -39,6 +39,7 @@
     connection: { label: "Kết nối", destination: "#thiet-bi" },
   };
   const notificationLimit = 30;
+  const notificationPreviewLimit = 10;
   const notificationTime = new Intl.DateTimeFormat("vi-VN", { hour: "2-digit", minute: "2-digit" });
 
   function setUnreadNotifications(count) {
@@ -47,6 +48,17 @@
     badge.hidden = count === 0;
     badge.textContent = String(count);
     $("mo-thong-bao").setAttribute("aria-label", count ? `Thông báo (${count} chưa đọc)` : "Thông báo");
+  }
+
+  function updateNotificationList(showAll = $("xem-tat-ca-thong-bao").getAttribute("aria-expanded") === "true") {
+    const button = $("xem-tat-ca-thong-bao");
+    const items = $("danh-sach-thong-bao").children;
+    button.disabled = items.length <= notificationPreviewLimit;
+    button.setAttribute("aria-expanded", String(showAll));
+    button.textContent = showAll ? "Thu gọn" : "Xem tất cả thông báo";
+    for (const [index, item] of Array.from(items).entries()) {
+      item.hidden = !showAll && index >= notificationPreviewLimit;
+    }
   }
 
   function notify(kind, title, detail, destination = notificationKinds[kind].destination) {
@@ -65,17 +77,21 @@
     if (list.children.length > notificationLimit) list.lastElementChild.remove();
     list.hidden = false;
     $("chua-co-thong-bao").hidden = true;
+    updateNotificationList();
     if ($("bang-thong-bao").hidden) setUnreadNotifications(Math.min(unreadNotifications + 1, notificationLimit));
   }
 
   function bindNotifications() {
     const button = $("mo-thong-bao");
     const panel = $("bang-thong-bao");
+    const viewAll = $("xem-tat-ca-thong-bao");
+    viewAll.addEventListener("click", () => updateNotificationList(viewAll.getAttribute("aria-expanded") === "false"));
     const setOpen = (open) => {
       panel.hidden = !open;
       button.setAttribute("aria-expanded", String(open));
       if (open) {
         setUnreadNotifications(0);
+        updateNotificationList(false);
         $("danh-sach-thong-bao").scrollTop = 0;
       }
     };

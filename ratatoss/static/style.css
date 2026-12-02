@@ -100,18 +100,22 @@
   position: relative;
   width: var(--rt-control-touch-target);
   padding-inline: 0;
+  border: 0;
+  background: transparent;
 }
 
+.notification-toggle:hover,
 .notification-toggle[aria-expanded="true"] {
-  background: var(--orbon);
   color: var(--rt-accent-on-surface);
 }
 
 .notification-count {
   position: absolute;
   inset: -5px -5px auto auto;
-  min-width: 20px;
-  padding: 2px var(--rt-space-1);
+  display: grid;
+  place-items: center;
+  inline-size: 20px;
+  block-size: 20px;
   border: var(--rt-border-width) solid var(--bg);
   border-radius: var(--rt-radius-pill);
   background: var(--rt-brand-500);
@@ -141,12 +145,19 @@
   margin: 0;
   padding: 0;
   overflow: auto;
-  border-radius: 0 0 var(--rt-card-radius) var(--rt-card-radius);
   list-style: none;
 }
 
 .notification-list li {
   border-block-start: var(--rt-border-width) solid var(--stroke);
+}
+
+.notification-panel .notification-view-all {
+  width: 100%;
+  border: 0;
+  border-block-start: var(--rt-border-width) solid var(--stroke);
+  border-radius: 0 0 var(--rt-card-radius) var(--rt-card-radius);
+  color: var(--rt-accent-on-surface);
 }
 
 .notification-list a {
