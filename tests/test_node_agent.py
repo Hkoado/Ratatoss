@@ -1033,7 +1033,7 @@ class RelayConfirmationTests(EnrolledLab):
                          ("127.0.0.1:9009", "relay", False))
         self.assertEqual(config.read_text(encoding="utf-8"), legacy)
 
-    def test_failed_direct_attempts_offer_relay_only_to_the_affected_target(self):
+    def test_one_direct_path_failure_offers_relay_only_to_the_affected_target(self):
         async def scenario():
             factories = {
                 "b": lambda link: _NoDirectPath() if link == LINK else self.croc.node("b"),
@@ -1055,7 +1055,7 @@ class RelayConfirmationTests(EnrolledLab):
             await drive([a, b, c], lambda: c.store.local_job(job_id)["delivery_state"] == "PUBLISHED")
             self.assertIsNone(self.status(c, job_id)["target"]["relay_proposal"])
             self.assertEqual(self.row("SELECT count(*) FROM assignments WHERE target_device_id = ? "
-                                      "AND state = 'FAILED'", (ids["b"],))[0], 3)
+                                      "AND state = 'FAILED'", (ids["b"],))[0], 1)
             self.assertIsNone(self.row("SELECT 1 FROM assignments WHERE relay_profile = ?", (RELAY,)))
             self.assertEqual(self.croc.spawns["b", "RX"], 0)
 
