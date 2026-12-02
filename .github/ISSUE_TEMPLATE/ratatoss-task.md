@@ -10,7 +10,7 @@ about: Giao ticket hoặc tuyến tài liệu, phạm vi và tiêu chí nghiệm
 
 <!-- Ghi Ticket nếu có mã backlog, ví dụ R1.1. Với việc ngoài backlog, ghi một Tuyến từ MAPDOCS. Gán người phụ trách ở Assignees. -->
 
-Tra tài liệu theo ticket tại [MAPDOCS](https://github.com/Hkoado/Ratatoss/blob/main/MAPDOCS.md).
+Tra tài liệu theo ticket tại [MAPDOCS](https://github.com/Hkoado/Ratatoss/blob/dev/MAPDOCS.md).
 
 ## Mục tiêu
 
@@ -20,7 +20,7 @@ Tra tài liệu theo ticket tại [MAPDOCS](https://github.com/Hkoado/Ratatoss/b
 
 <!-- Liệt kê tệp hoặc thành phần dự kiến sửa và đầu vào cần có. Ghi rõ đầu vào nào còn thiếu. Khai báo issue tiền nhiệm trong mục Relationships → Blocked by để workflow đọc được. -->
 
-[Điều kiện kiểm tự động để gỡ `blocked`](https://github.com/Hkoado/Ratatoss/blob/main/spec/operations/issue-readiness.md).
+[Điều kiện kiểm tự động để gỡ `blocked`](https://github.com/Hkoado/Ratatoss/blob/dev/spec/operations/issue-readiness.md).
 
 ## Điều kiện nghiệm thu
 
