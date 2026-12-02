@@ -835,6 +835,9 @@ class NodeAgent:
         result = await self._action("POST", f"/v1/jobs/{job_id}/cancel", key=str(uuid4()))
         await self._stop_job_workers(job_id)
         await asyncio.to_thread(self.store.close_job, job_id)
+        # The closed job is no longer polled, so keep the controller's answer for the UI.
+        if isinstance(result, dict) and result.get("state"):
+            self.statuses[job_id] = {**self.statuses.get(job_id, {}), **result}
         self._next_status = 0
         return result
 
@@ -892,11 +895,17 @@ class NodeAgent:
             view["pair_code"] = opened.get("pair_code")
         return view
 
-    def _target_view(self, job_id: str, total: int, target: dict) -> dict:
+    def _target_view(self, job_id: str, total: int, target: dict, *, closed: bool = False) -> dict:
         """Progress of one target as the source sees it, kept apart from the others."""
         verified = bool(target.get("receipt"))
         state = target.get("state")
-        if not self.online:
+        if closed and state in ("PENDING", "ACCEPTED"):
+            # A stale answer from before the job closed; the target can no longer act on it.
+            state = "CLOSED"
+        if closed:
+            # Connection state only matters while the job can still move.
+            connection = "ok"
+        elif not self.online:
             connection = "controller_offline"
         elif target.get("connection") == "OFFLINE":
             connection = "peer_offline"
@@ -931,6 +940,9 @@ class NodeAgent:
                 and len(job["inventory"]) == len(manifest.batches):
             activity.append("assembling")
         state = status.get("state", "OPEN")
+        if job["closed"] and state == "OPEN":
+            # The job closed locally before a final status arrived; never show it as open.
+            state = "CLOSED"
         if job["role"] == "TARGET":
             mine = status.get("target") or {}
             receipt = "sent" if mine.get("receipt") else "pending"
@@ -955,7 +967,9 @@ class NodeAgent:
                 **({} if target.get("receipt") else {"reason": target.get("state")}),
             } for target in targets]
         missing = len(job["inventory"]) < len(manifest.batches)
-        if not self.online:
+        if job["closed"]:
+            connection = "ok"
+        elif not self.online:
             connection = "controller_offline"
         elif job["role"] == "SOURCE" and any(target.get("connection") == "OFFLINE"
                                              for target in status.get("targets") or []):
@@ -982,7 +996,7 @@ class NodeAgent:
             extra["relay_proposal"] = proposal if job["consent"] == "ACCEPT" and state == "OPEN" else None
             extra["offer_id"] = job["offer_id"]
         else:
-            extra["targets"] = [self._target_view(job_id, manifest.size, target)
+            extra["targets"] = [self._target_view(job_id, manifest.size, target, closed=job["closed"])
                                 for target in status.get("targets") or []]
         return {**extra,
             "job_id": job_id, "role": job["role"], "file_name": manifest.name,

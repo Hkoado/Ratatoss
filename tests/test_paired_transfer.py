@@ -119,6 +119,45 @@ class PairedTransferTests(Fixture):
 
         asyncio.run(run())
 
+    def test_canceled_pending_job_stays_canceled_after_the_controller_stops(self):
+        # Regression: a job canceled before the target accepted kept showing OPEN,
+        # PENDING and "controller offline" once the idle embedded controller stopped.
+        croc = self.paired_adapters()
+        a, b = self.paired_node(self.a, "A", croc), self.paired_node(self.b, "B", croc)
+
+        async def run():
+            await a.start()
+            await b.start()
+            try:
+                path = self.root / "cancel-me.txt"
+                path.write_bytes(b"x" * 4096)
+                job_id = (await a.create_job(path, [b.pairing.identity.device_id]))["job_id"]
+                async with asyncio.timeout(20):
+                    while not (await b.snapshot())["offers"]:
+                        await asyncio.sleep(0.1)
+                await a.cancel_job(job_id)
+
+                def view(snapshot):
+                    return next(job for job in snapshot["jobs"] if job["job_id"] == job_id)
+
+                for snapshot in (await a.snapshot(),):
+                    job = view(snapshot)
+                    self.assertEqual(job["state"], "CANCELED")
+                    self.assertEqual(job["progress"]["outcome"], "canceled")
+                    self.assertEqual(job["progress"]["connection"], "ok")
+                    self.assertEqual([target["state"] for target in job["targets"]], ["REVOKED"])
+                    self.assertEqual(job["targets"][0]["progress"]["outcome"], "closed")
+                # The embedded controller stops after 8 idle seconds; the view must not change.
+                await a._stop_controller()
+                job = view(await a.snapshot())
+                self.assertEqual(job["state"], "CANCELED")
+                self.assertEqual(job["progress"]["connection"], "ok")
+                self.assertEqual(job["targets"][0]["progress"]["connection"], "ok")
+            finally:
+                await asyncio.gather(a.stop(), b.stop())
+
+        asyncio.run(run())
+
     def test_target_recovers_a_receipt_whose_response_was_lost(self):
         croc = self.paired_adapters()
         a, b = self.paired_node(self.a, "A", croc), self.paired_node(self.b, "B", croc)
