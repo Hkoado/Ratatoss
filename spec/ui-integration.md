@@ -55,7 +55,12 @@ Màn Tổng quan có sơ đồ thu nhỏ và tiến độ trung bình. ETA và g
 Ngoài chế độ demo, Node luôn có mục **Luồng truyền**. `static/transfer-flow.js` đọc
 `jobs[].transfer_flow` từ mỗi lần poll `GET /api/state` theo [hợp đồng #131](api/README.md#luồng-truyền-nhiều-node-129)
 và chỉ vẽ lại khi ảnh chụp đổi. Khi có nhiều lượt, ô chọn **Lượt truyền** mặc định lấy lượt đang
-mở. Nguồn đứng ở ô A, các node còn lại theo tên; node thứ năm trở đi xuống hàng mới. Khi chưa
+mở. Nguồn mang chữ A, các node còn lại theo tên. Sơ đồ xếp node theo tầng truyền: nguồn ở
+hàng đầu, mỗi tầng tiếp theo là các máy nhận qua thêm một bước theo tuyến hoặc assignment đã ghi
+nhận. Trong một tầng, node đứng gần máy gửi cho nó. Thẻ node co từ 168 px xuống 140 px theo số
+node (117 px ở khung hẹp và sơ đồ thu nhỏ). Khi không đủ chỗ, tầng chia thành các hàng cân bằng và
+canvas cao thêm. Từ bảy node trở lên, sơ đồ chiếm toàn bộ chiều rộng. Mỗi node có thanh tiến độ và
+phần trăm. Khi chưa
 có số byte nhận, UI hiện phần trăm đã xác minh. Trên máy nhận, đích chưa ghép với máy đó hiện
 “Thiết bị khác …” kèm 6 ký tự cuối định danh, và dòng tiến độ của chính máy lấy từ `progress`
 của lượt. [Ảnh kiểm thử với dữ liệu thật](ui-evidence/issue-124/live-flow/README.md).

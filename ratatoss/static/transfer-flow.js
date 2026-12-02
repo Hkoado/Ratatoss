@@ -22,13 +22,30 @@ export function transferFlowView(job, { fresh = false } = {}) {
   // A target only learns names of devices it is paired with; the rest arrive as null.
   const nodeNames = new Map(flow.nodes.map((node) => [node.device_id,
     node.display_name ?? "Thiết bị khác …" + node.device_id.slice(-6)]));
-  // The source takes slot A so the diagram reads from the sender outwards, then named nodes by name.
-  // Nodes past the fourth flow into extra rows.
+  // The source takes letter A so the diagram reads from the sender outwards, then named nodes by name.
   const ordered = [...flow.nodes].sort((a, b) => (b.role === "SOURCE") - (a.role === "SOURCE")
     || (a.display_name == null) - (b.display_name == null)
     || (a.display_name ?? a.device_id).localeCompare(b.display_name ?? b.device_id, "vi"));
-  const positions = new Map(ordered.map((node, index) => [node.device_id, ["A", "B", "C", "D"][index] ?? "N" + index]));
+  const positions = new Map(ordered.map((node, index) => [node.device_id, nodeLetter(index)]));
   const byId = new Map(flow.nodes.map((node) => [node.device_id, node]));
+  // Tier = hops from the source along recorded links and assignments, so A → B → C reads top to bottom.
+  // Targets the source has no recorded route to yet sit on the first target tier.
+  const next = new Map();
+  for (const edge of [...flow.links, ...flow.assignments]) {
+    if (!next.has(edge.from)) next.set(edge.from, new Set());
+    next.get(edge.from).add(edge.to);
+  }
+  const tiers = new Map(ordered.filter((node) => node.role === "SOURCE").map((node) => [node.device_id, 0]));
+  const queue = [...tiers.keys()];
+  while (queue.length) {
+    const from = queue.shift();
+    for (const to of next.get(from) ?? []) {
+      if (!tiers.has(to) && byId.has(to)) {
+        tiers.set(to, tiers.get(from) + 1);
+        queue.push(to);
+      }
+    }
+  }
   const targetProgress = new Map((job.targets ?? []).map((target) => [target.device_id, target.progress]));
   // On a receiving Node, file_verified is a boolean only for the viewer itself, so its own row uses job.progress.
   const own = job.role === "TARGET"
@@ -41,6 +58,7 @@ export function transferFlowView(job, { fresh = false } = {}) {
       .map((a) => "Batch " + (a.batch_index + 1) + " " + direction + " " + nodeNames.get(a[other])).join(", ") || null;
     return {
       id: positions.get(node.device_id), name: nodeNames.get(node.device_id), source: node.role === "SOURCE",
+      tier: tiers.get(node.device_id) ?? (node.role === "SOURCE" ? 0 : 1),
       role: node.role === "SOURCE" ? "Nguồn" : node.forwarding_batches?.length ? "Đích · chuyển tiếp" : "Đích",
       presence: node.connection, received: node.received_bytes, verified: node.verified_bytes, completed: node.file_verified,
       batches: node.held_batches == null ? null : node.held_batches.map((batch) => batch + 1).join(", ") || "Không có batch",
@@ -63,7 +81,8 @@ export function transferFlowView(job, { fresh = false } = {}) {
         const live = assignments.some(active);
         return {
           from: positions.get(link.from), to: positions.get(link.to), fromName: nodeNames.get(link.from),
-          toName: nodeNames.get(link.to), link: { lan: "LAN", wan: "WAN", relay: "Relay" }[link.kind] ?? "Loại đường chưa đo",
+          toName: nodeNames.get(link.to), kind: { lan: "LAN", wan: "WAN", relay: "Relay" }[link.kind] ?? null,
+          link: { lan: "LAN", wan: "WAN", relay: "Relay" }[link.kind] ?? "Loại đường chưa đo",
           status: offline ? "error" : live ? "active" : link.kind === "lan" && link.measured_at != null ? "lan" : "candidate",
           batches: assignments.map((entry) => entry.batch_index + 1), animate: live,
           goodput: link.goodput_bps == null ? "Goodput chưa đo" : "Goodput " + format.format(link.goodput_bps) + " bit/s",
@@ -77,12 +96,63 @@ export function transferFlowView(job, { fresh = false } = {}) {
   };
 }
 
+function nodeLetter(index) {
+  return index < 26 ? String.fromCharCode(65 + index) : "N" + (index + 1);
+}
+
 // Received bytes when the Node counts them, otherwise hash-verified bytes. Never guessed from assignments.
+// Returns the bar fraction (null when unknown) and the label shown under it.
 function share(node, total) {
-  if (!total) return "Chưa có số byte nhận";
-  if (node.received != null) return format.format(node.received / total * 100) + "% đã nhận";
-  if (node.verified != null) return format.format(Math.round(node.verified / total * 100)) + "% đã xác minh";
-  return "Chưa có số byte nhận";
+  if (node.source) return { fraction: 1, text: "Tệp nguồn · 100%" };
+  const own = node.progress?.verified_bytes;
+  const counted = node.received != null ? ["received", node.received]
+    : node.verified != null ? ["verified", node.verified] : own != null ? ["verified", own] : null;
+  if (!total || !counted) return { fraction: null, text: "Chưa có số byte nhận" };
+  const fraction = Math.min(1, Math.max(0, counted[1] / total));
+  return {
+    fraction, bytes: counted[1],
+    text: format.format(Math.floor(fraction * 100)) + "% " + (counted[0] === "received" ? "đã nhận" : "đã xác minh"),
+  };
+}
+
+function verification(node) {
+  if (node.source) return "Tệp nguồn";
+  return node.completed ? "Đã xác minh" : node.completed == null ? "Chưa rõ trạng thái xác minh" : "Chưa xác minh toàn tệp";
+}
+
+const SVG = "http://www.w3.org/2000/svg";
+
+function icon(path) {
+  const svg = document.createElementNS(SVG, "svg");
+  svg.setAttribute("class", "rt-icon");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  const line = document.createElementNS(SVG, "path");
+  line.setAttribute("d", path);
+  svg.append(line);
+  return svg;
+}
+
+// UI Kit icons: "hard-drive" for the source, "monitor" for every other Node.
+const sourceIcon = "M3 12h18M5 5h14l2 7v6a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-6zM7 16h.01M11 16h.01";
+const deviceIcon = "M3 4h18v12H3zM8 20h8M12 16v4";
+
+function bar(fraction, label) {
+  const track = element("div", "flow-bar");
+  track.setAttribute("role", "progressbar");
+  track.setAttribute("aria-label", label);
+  track.setAttribute("aria-valuemin", "0");
+  track.setAttribute("aria-valuemax", "100");
+  const fill = element("span");
+  if (fraction == null) {
+    track.dataset.unknown = "true";
+    track.setAttribute("aria-valuetext", "Chưa có dữ liệu");
+  } else {
+    fill.style.width = (fraction * 100).toFixed(1) + "%";
+    track.setAttribute("aria-valuenow", String(Math.floor(fraction * 100)));
+  }
+  track.append(fill);
+  return track;
 }
 
 function element(tag, className, text) {
@@ -106,52 +176,205 @@ function facts(entries) {
   return list;
 }
 
-function diagram(job, select) {
+// Node cards shrink with the number of Nodes between these widths (UI Kit: 148px desktop, never below 117px;
+// wider canvases keep 140px so the percentage line stays on one row). With more Nodes than fit on one
+// row at the minimum width, a tier wraps to the next row and the canvas grows taller.
+const NODE_MAX = 168;
+const NODE_MIN = 140;
+const NODE_MIN_MINI = 117;
+
+function diagram(job, select, { mini = false } = {}) {
   const map = element("div", "flow-map");
-  const lines = element("div", "flow-lines");
+  if (mini) map.classList.add("flow-mini");
+  const lines = document.createElementNS(SVG, "svg");
+  lines.setAttribute("class", "flow-lines");
   lines.setAttribute("aria-hidden", "true");
-  map.append(lines);
+  const marker = document.createElementNS(SVG, "marker");
+  const markerId = "flow-arrow-" + Math.random().toString(36).slice(2, 8);
+  marker.id = markerId;
+  marker.setAttribute("viewBox", "0 0 10 10");
+  marker.setAttribute("refX", "9");
+  marker.setAttribute("refY", "5");
+  marker.setAttribute("markerWidth", "7");
+  marker.setAttribute("markerHeight", "7");
+  marker.setAttribute("orient", "auto-start-reverse");
+  marker.setAttribute("markerUnits", "userSpaceOnUse");
+  const tip = document.createElementNS(SVG, "path");
+  tip.setAttribute("d", "M0 0L10 5L0 10z");
+  tip.setAttribute("fill", "context-stroke");
+  marker.append(tip);
+  const defs = document.createElementNS(SVG, "defs");
+  defs.append(marker);
+  lines.append(defs);
+  const labels = element("div", "flow-labels");
+  labels.setAttribute("aria-hidden", "true");
+  map.append(lines, labels);
+
   const nodes = new Map();
   for (const node of job.nodes) {
     const control = element(select ? "button" : "div", "flow-node");
     control.dataset.node = node.id;
     control.dataset.presence = node.presence;
-    control.append(element("strong", null, node.name), element("span", null, node.role));
+    if (node.source) control.dataset.source = "true";
+    if (node.completed) control.dataset.verified = "true";
+    const head = element("div", "flow-node-head");
+    const badge = element("span", "flow-node-icon");
+    badge.append(icon(node.source ? sourceIcon : deviceIcon));
+    const title = element("div", "flow-node-title");
+    title.append(element("strong", null, node.name), element("span", null, node.role));
+    title.title = node.name + " · " + node.role;
+    head.append(badge, title);
+    const amount = share(node, job.total);
+    const foot = element("div", "flow-node-foot");
+    foot.append(element("span", null, amount.text), element("span", "flow-node-id", node.id));
+    control.append(head, bar(amount.fraction, "Tiến độ " + node.name), foot);
+    if (!mini) {
+      const status = element("small", "flow-node-status", presence[node.presence] + " · " + verification(node));
+      control.append(status);
+    }
     if (select) {
       control.type = "button";
       control.setAttribute("aria-pressed", "false");
-      control.append(element("span", null, share(node, job.total)),
-        element("small", null, presence[node.presence]), element("small", null,
-          node.source ? "Tệp nguồn" : node.completed ? "Đã xác minh"
-            : node.completed == null ? "Chưa rõ trạng thái xác minh" : "Chưa xác minh toàn tệp"));
       control.addEventListener("click", () => select(node, nodes));
     }
     nodes.set(node.id, control);
     map.append(control);
   }
-  for (const route of job.routes) {
-    const line = element("span", "flow-edge");
-    line.dataset.status = route.status;
-    line.dataset.active = String(route.animate);
-    lines.append(line);
-    const layout = () => {
-      if (!map.clientWidth) return;
-      const center = (id) => {
-        const n = nodes.get(id);
-        return [n.offsetLeft + n.offsetWidth / 2, n.offsetTop + n.offsetHeight / 2];
-      };
-      const [x, y] = center(route.from);
-      const [endX, endY] = center(route.to);
-      const angle = Math.atan2(endY - y, endX - x);
-      const offset = job.routes.some((other) => other.from === route.to && other.to === route.from) ? 6 : 0;
-      line.style.left = (x - Math.sin(angle) * offset) + "px";
-      line.style.top = (y + Math.cos(angle) * offset) + "px";
-      line.style.width = Math.hypot(endX - x, endY - y) + "px";
-      line.style.transform = "rotate(" + angle + "rad)";
+
+  // Draws only route labels for small graphs; the route list below the canvas always names every route.
+  const showLabels = !mini && job.routes.length <= 8;
+  const edges = job.routes.map((route) => {
+    const path = document.createElementNS(SVG, "path");
+    path.setAttribute("class", "flow-edge");
+    path.dataset.status = route.status;
+    path.dataset.active = String(route.animate);
+    path.setAttribute("marker-end", "url(#" + markerId + ")");
+    lines.append(path);
+    const kind = route.kind ? route.kind + " · " : "";
+    const label = showLabels ? element("span", "flow-edge-label", kind + route.from + " → " + route.to) : null;
+    if (label) {
+      label.dataset.status = route.status;
+      labels.append(label);
+    }
+    return { route, path, label };
+  });
+
+  map.addEventListener("flow:layout", () => {
+    const width = map.clientWidth;
+    if (!width) return;
+    const narrow = mini || width < 520;
+    const pad = narrow ? 12 : 20;
+    const gapX = narrow ? 16 : 28;
+    const gapY = mini ? 36 : showLabels ? 84 : 64;
+    const usable = width - 2 * pad;
+    const least = narrow ? NODE_MIN_MINI : NODE_MIN;
+    const columns = Math.max(1, Math.floor((usable + gapX) / (least + gapX)));
+    const tierSizes = new Map();
+    job.nodes.forEach((node) => tierSizes.set(node.tier, (tierSizes.get(node.tier) ?? 0) + 1));
+    const widest = Math.min(columns, Math.max(...tierSizes.values()));
+    const nodeWidth = Math.max(Math.min(NODE_MAX, (usable - (widest - 1) * gapX) / widest), Math.min(least, usable));
+    for (const control of nodes.values()) control.style.width = nodeWidth + "px";
+    const boxes = new Map();
+    let top = pad;
+    // Each tier is ordered by where its senders sit (barycenter) so children stay under their parent and
+    // routes cross less, then split into balanced rows of at most `columns` cards, each row centered.
+    const senders = new Map();
+    for (const route of job.routes) {
+      if (!senders.has(route.to)) senders.set(route.to, []);
+      senders.get(route.to).push(route.from);
+    }
+    const anchor = (node) => {
+      const placed = (senders.get(node.id) ?? []).map((id) => boxes.get(id)?.x).filter((x) => x != null);
+      return placed.length ? placed.reduce((sum, x) => sum + x, 0) / placed.length : Infinity;
     };
-    map.addEventListener("flow:layout", layout);
-  }
+    for (const tier of [...tierSizes.keys()].sort((a, b) => a - b)) {
+      const members = job.nodes.filter((node) => node.tier === tier)
+        .map((node, index) => ({ node, index, key: anchor(node) }))
+        .sort((a, b) => a.key - b.key || a.index - b.index).map((entry) => entry.node);
+      const count = Math.ceil(members.length / columns);
+      const rows = Array.from({ length: count }, (_, r) => members.slice(
+        Math.round(r * members.length / count), Math.round((r + 1) * members.length / count)));
+      for (const row of rows) {
+        const height = Math.max(...row.map((node) => nodes.get(node.id).offsetHeight));
+        const span = row.length * nodeWidth + (row.length - 1) * gapX;
+        let left = pad + Math.max(0, (usable - span) / 2);
+        for (const node of row) {
+          const control = nodes.get(node.id);
+          control.style.left = left + "px";
+          control.style.top = top + (height - control.offsetHeight) / 2 + "px";
+          boxes.set(node.id, { x: left + nodeWidth / 2, y: top + height / 2, w: nodeWidth / 2, h: control.offsetHeight / 2 });
+          left += nodeWidth + gapX;
+        }
+        top += height + gapY;
+      }
+    }
+    const height = top - gapY + pad;
+    map.style.height = height + "px";
+    lines.setAttribute("viewBox", "0 0 " + width + " " + height);
+    lines.setAttribute("width", String(width));
+    lines.setAttribute("height", String(height));
+
+    // Leave the card at its border so the arrow head stays visible.
+    const exit = (box, dx, dy) => {
+      const scale = Math.min(dx ? box.w / Math.abs(dx) : Infinity, dy ? box.h / Math.abs(dy) : Infinity);
+      const length = Math.hypot(dx, dy) || 1;
+      return [box.x + dx * scale + dx / length * 3, box.y + dy * scale + dy / length * 3];
+    };
+    for (const { route, path, label } of edges) {
+      const a = boxes.get(route.from);
+      const b = boxes.get(route.to);
+      if (!a || !b) continue;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const length = Math.hypot(dx, dy) || 1;
+      // Bend routes between cards on the same row, and split the two directions of a pair apart.
+      const paired = job.routes.some((other) => other.from === route.to && other.to === route.from);
+      const sameRow = Math.abs(dy) < 1;
+      const bend = (sameRow ? Math.min(60, 18 + length / 6) : 0) + (paired ? 16 : 0);
+      const cx = (a.x + b.x) / 2 - dy / length * bend;
+      const cy = (a.y + b.y) / 2 + dx / length * bend;
+      const [x1, y1] = exit(a, cx - a.x, cy - a.y);
+      const [x2, y2] = exit(b, cx - b.x, cy - b.y);
+      path.setAttribute("d", `M${x1.toFixed(1)} ${y1.toFixed(1)}Q${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`);
+      if (label) {
+        label.style.left = (0.25 * x1 + 0.5 * cx + 0.25 * x2) + "px";
+        label.style.top = (0.25 * y1 + 0.5 * cy + 0.25 * y2) + "px";
+      }
+    }
+    // Nudge labels apart (and off the cards) so two routes never print on top of each other.
+    const placed = [...nodes.values()].map((control) => control.getBoundingClientRect());
+    for (const { label } of edges) {
+      if (!label) continue;
+      for (let attempt = 0; attempt < 12; attempt++) {
+        const box = label.getBoundingClientRect();
+        const hit = placed.find((other) => box.left < other.right && other.left < box.right
+          && box.top < other.bottom + 2 && other.top < box.bottom + 2);
+        if (!hit) break;
+        const step = attempt % 2 ? -(attempt + 1) : attempt + 1;
+        label.style.left = parseFloat(label.style.left) + step * (box.width / 2 + 4) + "px";
+      }
+      placed.push(label.getBoundingClientRect());
+    }
+  });
+  // Re-run the layout when the canvas width changes (window resize, sidebar, a hidden view shown again).
+  let observedWidth = 0;
+  new ResizeObserver(() => {
+    if (map.clientWidth === observedWidth) return;
+    observedWidth = map.clientWidth;
+    map.dispatchEvent(new Event("flow:layout"));
+  }).observe(map);
   return { map, nodes };
+}
+
+function legend() {
+  const list = element("ul", "flow-legend");
+  for (const [status, text] of [["active", edgeStatus.active], ["lan", edgeStatus.lan],
+    ["candidate", edgeStatus.candidate], ["error", edgeStatus.error]]) {
+    const item = element("li", null, text);
+    item.dataset.status = status;
+    list.append(item);
+  }
+  return list;
 }
 
 function drawInspector(inspector, node, job) {
@@ -171,14 +394,20 @@ function recipientRows(job) {
   const section = panel("Xác minh từng đích");
   for (const node of job.nodes.filter((node) => !node.source)) {
     const row = element("article", "flow-recipient");
+    const amount = share(node, job.total);
     const state = node.completed ? "Đã xác minh"
-      : node.received == null ? (node.verified == null ? "Chưa có số byte nhận" : "Chưa xác minh toàn tệp")
+      : node.received == null ? (amount.fraction == null ? "Chưa có số byte nhận" : "Chưa xác minh toàn tệp")
         : node.received === job.total ? "Đã nhận đủ · chờ xác minh" : "Chưa nhận đủ";
-    row.append(element("h3", null, node.name + " · " + state));
-    const body = element("div", "rt-transfer");
-    row.append(body);
-    if (node.progress) window.RatatossTransferUI.renderProgress(body, node.progress);
-    else body.append(element("p", "rt-hint", "Chưa có dữ liệu tiến độ"));
+    if (node.completed) row.dataset.verified = "true";
+    const badge = element("span", "flow-node-icon");
+    badge.append(icon(deviceIcon));
+    const title = element("div", "flow-recipient-title");
+    title.append(element("h3", null, node.name), element("span", null, state + " · " + presence[node.presence]));
+    const percent = element("strong", "flow-recipient-percent",
+      amount.fraction == null ? "—" : format.format(Math.floor(amount.fraction * 100)) + "%");
+    const bytes = amount.bytes == null ? amount.text
+      : amount.text + " · " + format.format(amount.bytes) + " / " + format.format(job.total) + " byte";
+    row.append(badge, title, percent, bar(amount.fraction, "Tiến độ " + node.name), element("small", null, bytes));
     section.append(row);
   }
   return section;
@@ -191,17 +420,10 @@ export function mountTransferFlow({ sample = null } = {}) {
   const navigation = element("a");
   navigation.href = "#luong-truyen";
   // Same icon size and stroke as the other sidebar links (UI Kit "activity").
-  const svg = "http://www.w3.org/2000/svg";
-  const icon = document.createElementNS(svg, "svg");
-  icon.setAttribute("class", "rt-icon");
-  icon.setAttribute("width", "20");
-  icon.setAttribute("height", "20");
-  icon.setAttribute("viewBox", "0 0 24 24");
-  icon.setAttribute("aria-hidden", "true");
-  const line = document.createElementNS(svg, "path");
-  line.setAttribute("d", "M3 12h4l3-8 4 16 3-8h4");
-  icon.append(line);
-  navigation.append(icon, "Luồng truyền");
+  const activity = icon("M3 12h4l3-8 4 16 3-8h4");
+  activity.setAttribute("width", "20");
+  activity.setAttribute("height", "20");
+  navigation.append(activity, "Luồng truyền");
   document.querySelector(".side-nav").append(navigation);
   document.querySelector(".node-shell").classList.add("flow-enabled");
 
@@ -283,7 +505,7 @@ export function mountTransferFlow({ sample = null } = {}) {
       drawInspector(inspector, node, job);
     };
     const full = diagram(job, select);
-    graph.append(full.map);
+    graph.append(full.map, legend());
     const routeList = element("ul", "flow-routes");
     routeList.setAttribute("aria-label", "Các tuyến của lượt truyền");
     for (const route of job.routes) {
@@ -301,6 +523,8 @@ export function mountTransferFlow({ sample = null } = {}) {
       ?? job.nodes.find((node) => !node.source) ?? job.nodes[0];
     if (selectedNode) select(selectedNode, full.nodes);
     const layout = element("div", "flow-layout");
+    // Past six Nodes the canvas takes the full width so more cards fit per row; the inspector moves below.
+    if (job.nodes.length > 6) layout.classList.add("flow-layout-wide");
     layout.append(graph, inspector);
     const history = panel("Sự kiện gần đây và khôi phục");
     const events = element("ol", "rt-list");
@@ -309,8 +533,7 @@ export function mountTransferFlow({ sample = null } = {}) {
     history.append(events);
     output.replaceChildren(summary, layout, recipientRows(job), history);
     full.nodes.get(focused)?.focus({ preventScroll: true });
-    const mini = diagram(job);
-    mini.map.classList.add("flow-mini");
+    const mini = diagram(job, null, { mini: true });
     const average = element("dl", "rt-card rt-metric");
     average.append(element("dt", null, "Tiến độ trung bình"), element("dd", null, percent));
     overviewBody.replaceChildren(element("p", "rt-hint", job.filename), average, mini.map);

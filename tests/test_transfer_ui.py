@@ -163,3 +163,18 @@ class TransferUITests(unittest.TestCase):
         if IN_CHECKOUT:
             demo = PREVIEW.joinpath("transfer-flow-demo.js").read_text(encoding="utf-8")
             self.assertIn('from "../transfer-flow.js"', demo)
+
+    def test_transfer_flow_diagram_scales_with_node_count(self):
+        # UI Kit UI-05: node cards carry a progress bar and percentage, and the layout is computed from the
+        # number of Nodes instead of a fixed A/B/C/D grid. Cards never shrink below the UI Kit 117px floor.
+        module = STATIC.joinpath("transfer-flow.js").read_text(encoding="utf-8")
+        style = STATIC.joinpath("transfer-flow.css").read_text(encoding="utf-8")
+        self.assertNotIn("grid-template-areas", style)
+        self.assertNotRegex(module, r'\["A", "B", "C", "D"\]')
+        self.assertRegex(module, r"const NODE_MIN_MINI = 117;")
+        self.assertIn('bar(amount.fraction, "Tiến độ " + node.name)', module)
+        self.assertIn('track.setAttribute("role", "progressbar")', module)
+        self.assertIn("new ResizeObserver", module)
+        if IN_CHECKOUT:
+            demo = PREVIEW.joinpath("transfer-flow-demo.js").read_text(encoding="utf-8")
+            self.assertIn("const scaleCounts = [8, 16];", demo)

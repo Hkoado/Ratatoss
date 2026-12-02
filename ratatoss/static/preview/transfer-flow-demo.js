@@ -93,6 +93,41 @@ function sampleState(index) {
   };
 }
 
+// Larger synthetic fans to check that the diagram scales with the number of Nodes: the source feeds three
+// targets directly and every other target receives through a forwarding target.
+const scaleCounts = [8, 16];
+
+function scaleState(count) {
+  const asOf = sampleTime(0);
+  const ids = Array.from({ length: count + 1 }, (_, i) => i === 0 ? "S" : "T" + String(i).padStart(2, "0"));
+  const upstream = (i) => i <= 3 ? "S" : ids[((i - 1) % 3) + 1];
+  const nodes = ids.map((id, i) => {
+    const verified = i === 0 ? 64 : Math.max(0, 64 - i * 4 - (i > 3 ? 8 : 0));
+    return {
+      device_id: id, display_name: i === 0 ? "Máy nguồn" : "Máy " + String(i).padStart(2, "0"),
+      role: i === 0 ? "SOURCE" : "TARGET", connection: i === 6 ? "offline" : i === 9 ? "stale" : "online",
+      updated_at: asOf, received_bytes: null, verified_bytes: verified * MiB, file_verified: i !== 0 && verified === 64,
+      held_batches: Array.from({ length: Math.floor(verified / 8) }, (_, b) => b),
+      forwarding_batches: i >= 1 && i <= 3 && count > 3 ? [Math.floor(verified / 8)] : [], error: i === 6 ? "PEER_OFFLINE" : null,
+    };
+  });
+  const links = ids.slice(1).map((id, k) => ({ from: upstream(k + 1), to: id, kind: k < 3 ? "wan" : "lan",
+    measured_at: k < 3 ? null : asOf, goodput_bps: null }));
+  return {
+    job_id: "DEMO-129-" + count, file_name: "ratatoss-demo-" + count + "-dich.bin", state: "OPEN",
+    progress: { total_bytes: total, eta: null }, targets: [],
+    transfer_flow: {
+      as_of: asOf, strategy: "plars", nodes, links,
+      assignments: links.filter((_, k) => k % 2 === 0 && k !== 5).map((link, k) => ({
+        assignment_id: "scale-" + k, from: link.from, to: link.to, batch_index: k, state: "RUNNING",
+      })),
+      events: [{ event_id: "scale", at: asOf, kind: "BATCH_VERIFIED", device_id: "T01", batch_index: 0, code: null }],
+    },
+  };
+}
+
 export function mountSampleTransferFlow() {
-  return mountTransferFlow({ sample: { choices: phases.map((phase) => phase.label), state: sampleState } });
+  const choices = [...phases.map((phase) => phase.label), ...scaleCounts.map((n) => "Mở rộng · " + n + " đích")];
+  const state = (index) => index < phases.length ? sampleState(index) : scaleState(scaleCounts[index - phases.length]);
+  return mountTransferFlow({ sample: { choices, state } });
 }
