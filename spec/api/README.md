@@ -135,7 +135,7 @@ Route và view model giữ nguyên như chế độ có controller chung, trừ 
 | `POST /api/jobs/upload` | Như trên. `X-Ratatoss-Targets` chỉ gồm `device_id` của cặp `ACTIVE`. Đích không phải cặp `ACTIVE` trả `409 NOT_PAIRED`. Controller nhúng tự bật khi có job đầu tiên và tắt khi không còn job mở. |
 | `POST /api/offers/{offer_id}/decision`, `/withdraw`, `/relay`, `POST /api/jobs/{job_id}/cancel` | Như trên. Node gửi lệnh tới controller của máy gửi qua sidecar. |
 
-Mã lỗi riêng: `503 PAIRING_UNAVAILABLE` (thiếu Croc hoặc `ratatoss-link`), `409 NOT_PAIRED`, `409 PAIR_REVOKED` (cặp bị hủy giữa chừng: offer mới bị chặn, offer `PENDING` sang `REVOKED`, job đã chấp nhận vẫn chạy tiếp bằng token theo job). `GET /api/state` và các view không chứa token, mã Croc, bí mật ghép hay khóa riêng.
+API ghép trả `503 PAIRING_UNAVAILABLE` khi thiếu Croc hoặc `ratatoss-link`. Tạo lượt gửi hoặc chấp nhận lượt nhận trả `503 TRANSPORT_UNAVAILABLE` khi Node thiếu tuyến direct-only. Lỗi `409 NOT_PAIRED` báo đích chưa ghép, còn `409 PAIR_REVOKED` báo cặp bị hủy giữa chừng. Khi cặp bị hủy, offer mới bị chặn, offer `PENDING` sang `REVOKED` và job đã chấp nhận vẫn chạy tiếp bằng token theo job. `GET /api/state` và các view không chứa token, mã Croc, bí mật ghép hay khóa riêng.
 
 #### Luồng truyền nhiều Node (#129)
 

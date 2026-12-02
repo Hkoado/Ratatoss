@@ -2,7 +2,7 @@
 
 Steps: clone Croc at the pinned commit, apply the Croc patch, vendor the Go
 modules, apply the magicsock patch to the vendored Tailscale tree, vet and test
-the patched packages, then build reproducible Windows and Linux binaries.
+the patched packages, then build reproducible Windows, Linux and macOS binaries.
 
 The same tree then builds the ratatoss-link control-channel sidecar (#98,
 ADR 0004 §2): its sources are copied to cmd/ratatoss-link and its Tailcat
@@ -37,11 +37,13 @@ PATCHES = HERE / "patches"
 TARGETS = {
     "windows-amd64": ("windows", "amd64", "croc.exe"),
     "linux-amd64": ("linux", "amd64", "croc"),
+    "darwin-arm64": ("darwin", "arm64", "croc"),
 }
 # Digests of the reproducible build, first produced by CI for PR #92.
 PINNED_SHA256 = {
     "windows-amd64": "cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944",
     "linux-amd64": "be440f6d2fbd25003b1f0260ebc00a010fd6387e3bb80f36ea9b7681d1977060",
+    "darwin-arm64": "a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747",
 }
 LINK_SOURCE = HERE / "ratatoss-link"
 LINK_VERSION = "1.0.0-ratatoss.1"

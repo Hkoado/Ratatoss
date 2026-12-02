@@ -54,6 +54,7 @@ class RelayLink:
     # Every other link may carry file data through a relay, so RX on it needs
     # the target's own confirmation (ADR 0003).
     direct_only: bool = False
+    public_relay: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -188,7 +189,8 @@ class NodeConfig:
             budget = link.budget
             profile = RelayProfile(link.endpoint, password, budget.min_goodput_bps, budget.setup_ms,
                                    budget.verify_commit_ms, budget.margin_ms,
-                                   transport=link.transport, direct_only=link.direct_only)
+                                   transport=link.transport, direct_only=link.direct_only,
+                                   public_relay=link.public_relay)
             work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
             cache[link_name] = CrocAdapter(executable, work_root, profile)
             return cache[link_name]
