@@ -100,10 +100,12 @@
   position: relative;
   width: var(--rt-control-touch-target);
   padding-inline: 0;
+  border: 0;
+  background: transparent;
 }
 
+.notification-toggle:hover,
 .notification-toggle[aria-expanded="true"] {
-  background: var(--orbon);
   color: var(--rt-accent-on-surface);
 }
 
