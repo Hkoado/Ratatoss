@@ -25,6 +25,7 @@ from .transport import direct_only_sha256, sha256_file
 
 LOGGER = logging.getLogger(__name__)
 BATCH_SIZE = 8 * 1024**2
+CONTROLLER_IDLE_S = 8
 # Conservative planning inputs, not telemetry or goodput measurements.
 LINK_BUDGET = LinkBudget(1_000_000, 30_000, 5_000, 10_000, 180_000)
 
@@ -392,7 +393,11 @@ class PairedNode:
         open_sources = [job for job in jobs if not job["closed"] and self.source.owns_job(job)]
         open_targets = [job for job in jobs if not job["closed"] and job["role"] == "TARGET"
                         and job["consent"] == "ACCEPT"]
-        if open_sources:
+        # The sender can reboot after committing a receipt but before the
+        # recipient sees the response. Restore its replay path while it is recent.
+        if open_sources or (
+            self._controller is None and await asyncio.to_thread(self.runtime.has_recent_receipts)
+        ):
             async with self._submit:
                 await self._ensure_controller()
                 for job in open_sources:
@@ -406,10 +411,10 @@ class PairedNode:
                 self._idle_since = None
         elif self._controller is not None:
             self._idle_since = self._idle_since or time.monotonic()
-            if time.monotonic() - self._idle_since >= 8:
+            if time.monotonic() - self._idle_since >= CONTROLLER_IDLE_S:
                 async with self._submit:
                     latest = await asyncio.to_thread(self.source._open_jobs)
-                    if not latest:
+                    if not latest and not await asyncio.to_thread(self.runtime.has_recent_receipts):
                         await self._stop_controller()
         await asyncio.gather(self.source.tick(), *(self._run_target(job) for job in open_targets),
                              *(self._discover(pair) for pair in await asyncio.to_thread(self.pairs)))

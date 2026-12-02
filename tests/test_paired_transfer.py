@@ -4,13 +4,15 @@ import asyncio
 import hashlib
 import json
 import secrets
+import time
 from dataclasses import replace
 from unittest.mock import patch
 from uuid import uuid4
 
+from ratatoss.controller.common import HEARTBEAT_TIMEOUT_MS
 from ratatoss.controller_client import ControllerError, ControllerUnavailable
 from ratatoss.job_roster import CredentialPackage, Member, Roster, secret_digest
-from ratatoss.paired_node import PairedNode, TargetClient
+from ratatoss.paired_node import CONTROLLER_IDLE_S, PairedNode, TargetClient
 from ratatoss.store import NodeStore
 from test_node_agent import BUDGET, Browser, FakeCroc, NodeServer, wait
 from test_pairing import Fixture, wait_for
@@ -227,6 +229,30 @@ class PairedTransferTests(Fixture):
                         self.assertEqual(denied.exception.status, status)
             finally:
                 await asyncio.gather(a.stop(), b.stop())
+
+            restarted = self.paired_node(self.a, "A", croc)
+            try:
+                self.assertTrue(restarted.store.local_job(job_id)["closed"])
+                await restarted.tick()
+                self.assertIsNotNone(restarted._controller)
+
+                # The usual idle delay has passed, but the receipt is still recent.
+                restarted._idle_since = time.monotonic() - CONTROLLER_IDLE_S - 1
+                await restarted.tick()
+                source_peer = b.pair(a.pairing.identity.device_id)
+                replay_client = b.remote_client(source_peer, client.token)
+                replay = await asyncio.to_thread(replay_client.request, "POST", receipt_path,
+                                                 body=body, key=key, job_scope=job_id)
+                self.assertEqual(replay.body, responses[0])
+
+                expired = restarted.runtime.clock() + HEARTBEAT_TIMEOUT_MS + 1
+                restarted.runtime.clock = lambda: expired
+                await restarted.tick()
+                self.assertIsNone(restarted._controller)
+                await restarted.tick()
+                self.assertIsNone(restarted._controller)
+            finally:
+                await restarted.stop()
 
         with patch.object(TargetClient, "request", lose_first_receipt_response):
             asyncio.run(run())
