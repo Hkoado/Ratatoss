@@ -136,6 +136,8 @@ def exercise_cli(home, binary, operator, common):
 
 
 def exercise(home, app, manifest):
+    static = app / "Contents/Resources/ratatoss/static"
+    assert static.is_dir() and not (static / "preview").exists()
     binary = app / "Contents/MacOS/Ratatoss"
     croc = binary.with_name("croc")
     mode = manifest["mode"]
@@ -181,9 +183,11 @@ def exercise(home, app, manifest):
         assert status() == urls[0]
         menu = subprocess.check_output([*OFFLINE, binary, "--terminal"], input="2\n3\n", **common)
         assert urls[0] in menu
-        for path, fragment in (("/", b"Ratatoss"), ("/style.css", b"{")):
+        for path, fragment in (("/", b"Ratatoss"), ("/style.css", b"{"),
+                               ("/transfer-flow.js", b"mountTransferFlow"), ("/transfer-flow.css", b"{")):
             code, data = request(url.port, path, {"Origin": urls[0].rstrip("/")})
             assert code == 200 and fragment in data, (path, code)
+        assert request(url.port, "/preview/transfer.html")[0] == 404
         code, health = request(url.port, "/api/health")
         assert code == 200 and json.loads(health)["mode"] == mode
         assert json.loads(health)["transport_enabled"] == (mode == "paired")

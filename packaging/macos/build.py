@@ -105,12 +105,16 @@ def build(archive, link_binary=None, direct_binary=None):
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=work) as tmp:
         stage = Path(tmp)
+        static = ROOT / "ratatoss" / "static"
+        # Package the runtime assets at the top level, as the wheel does.
+        static_args = [arg for path in sorted(static.iterdir()) if path.is_file()
+                       for arg in ("--add-data", f"{path}:ratatoss/static")]
         subprocess.run([
             sys.executable, "-m", "PyInstaller", "--windowed", "--onedir", "--noupx",
             "--target-architecture", "arm64", "--name", "Ratatoss", "--osx-bundle-identifier",
             f"com.ratatoss.{mode}", "--paths", str(ROOT), "--specpath", str(stage),
             "--workpath", str(stage / "work"), "--distpath", str(stage / "dist"),
-            "--add-data", f"{ROOT / 'ratatoss/static'}:ratatoss/static",
+            *static_args,
             "--add-data", f"{ROOT / 'spec/db/node.sql'}:ratatoss/_sql",
             "--add-data", f"{ROOT / 'spec/db/controller.sql'}:ratatoss/_sql", HERE / "launcher.py",
         ], cwd=ROOT, check=True)
@@ -140,8 +144,7 @@ def build(archive, link_binary=None, direct_binary=None):
         manifest = {
             "application_version": version, "mode": mode, "architecture": "arm64",
             "source_commit": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(),
-            "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"],
-                                                         cwd=ROOT)),
+            "source_dirty": bool(subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT)),
             "build_os": platform.mac_ver()[0], "build_os_version": platform.version(),
             "python_runtime": platform.python_version(), "python_packages": packages,
             "croc": {"version": CROC_VERSION, "archive_sha256": ARCHIVE_SHA256,

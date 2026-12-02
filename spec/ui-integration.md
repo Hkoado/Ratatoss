@@ -115,9 +115,8 @@ trong snapshot mới nếu muốn khôi phục lựa chọn đó.
 - #9 cần phục vụ JS và CSS theo route cùng origin qua loopback, rồi thêm
   `script-src 'self'` vào CSP hiện có. DOM nhận tên thiết bị, tên tệp, đường dẫn
   và lý do dưới dạng văn bản. Hai renderer chỉ hiển thị snapshot và phát sự kiện.
-- Wheel lấy hai asset dùng thật từ glob `static/*`. Hai tệp dưới
-  `static/preview/` nằm ngoài glob này. PyInstaller của macOS chép cả
-  thư mục `ratatoss/static/`, gồm preview **DEMO**. Node phục vụ `/`,
+- Wheel và bộ cài macOS đóng gói các tệp ngay dưới `static/`. Dữ liệu mẫu
+  trong `static/preview/` chỉ có trong checkout. Node phục vụ `/`,
   `/theme.css`, `/elements.css`, `/style.css`, `/app.js`, `/transfer-ui.css`,
   `/transfer-ui.js`, logo và favicon cùng origin.
   [`app.js`](../ratatoss/static/app.js) đọc `GET /api/state` mỗi giây, giữ một
