@@ -295,23 +295,72 @@
     $("ghep").hidden = Boolean(demo) || device.controller === "local" || !device.enrolled;
   }
 
-  function pairState(pair) {
-    return {
-      OPEN: "Đang chờ máy kia nhập mã",
-      CLAIMED: "Chờ hai máy xác nhận",
-      ACTIVE: "Đã ghép",
-      EXPIRED: "Đã hết hạn",
-      DECLINED: "Đã từ chối",
-      REVOKED: "Đã hủy",
-    }[pair.state] || pair.state;
+  // A live line for the pairing flow: kind picks the indicator (busy spins, wait pulses,
+  // action asks the user, done/error settle) so people see the other machine is working.
+  function pairProgress(kind, text, detail) {
+    const box = element("div", "pair-progress");
+    box.dataset.kind = kind;
+    const icon = element("span", "pair-progress-icon");
+    icon.setAttribute("aria-hidden", "true");
+    const body = element("div", "pair-progress-body");
+    body.append(element("strong", null, text));
+    if (detail) body.append(element("span", "pair-progress-detail", detail));
+    box.append(icon, body);
+    return box;
+  }
+
+  const pairStepNames = ["Mã ghép", "Kết nối", "Đối chiếu", "Đã ghép"];
+
+  function pairSteps(current, failed) {
+    const steps = element("ol", "pair-steps");
+    steps.setAttribute("aria-label", "Các bước ghép");
+    const last = pairStepNames.length - 1;
+    pairStepNames.forEach((name, index) => {
+      const step = element("li", null, name);
+      let state = "todo";
+      if (index < current || (current === last && !failed)) state = "done";
+      else if (index === current) state = failed ? "failed" : "current";
+      step.dataset.state = state;
+      if (state === "current") step.setAttribute("aria-current", "step");
+      steps.append(step);
+    });
+    return steps;
+  }
+
+  function remaining(expiresAtMs) {
+    const seconds = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000));
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  }
+
+  // Returns [step, progress line] for a controller pair.
+  function controllerPairProgress(pair) {
+    if (pair.state === "OPEN") {
+      return [0, pairProgress("wait", "Đang chờ máy kia nhập mã", "Gửi mã bên dưới cho máy kia.")];
+    }
+    if (pair.state === "CLAIMED" && pair.confirmed_by_me) {
+      return [2, pairProgress("busy", "Đã xác nhận trên máy này", "Đang chờ máy kia xác nhận…")];
+    }
+    if (pair.state === "CLAIMED") {
+      return [2, pairProgress("action", "Máy kia đã nhận mã", "So mã đối chiếu trên hai máy rồi xác nhận.")];
+    }
+    return [3, pairProgress("done", "Đã ghép")];
   }
 
   function renderPairs(pairs) {
     const list = $("danh-sach-ghep");
+    const shown = pairs.filter((item) => ["OPEN", "CLAIMED", "ACTIVE"].includes(item.state));
+    // Rebuild only on change so the spinner keeps turning and buttons keep focus between polls.
+    const key = JSON.stringify(shown.map((pair) => [pair.pair_id, pair.state, pair.peer_name,
+      pair.pair_code, pair.comparison_code, pair.confirmed_by_me]));
+    if (list.dataset.key === key) return;
+    list.dataset.key = key;
     list.replaceChildren();
-    for (const pair of pairs.filter((item) => ["OPEN", "CLAIMED", "ACTIVE"].includes(item.state))) {
+    for (const pair of shown) {
       const item = element("li");
-      item.append(element("strong", null, pair.peer_name || "Thiết bị chưa rõ"), " · ", pairState(pair));
+      const [step, progress] = controllerPairProgress(pair);
+      item.append(element("strong", null, pair.peer_name || "Thiết bị chưa rõ"));
+      if (pair.state !== "ACTIVE") item.append(pairSteps(step));
+      item.append(progress);
       if (pair.pair_code) {
         item.append(element("p", null, "Mã ghép gửi cho máy kia:"), element("code", "rt-code", pair.pair_code));
       }
@@ -322,15 +371,27 @@
             const control = element("button", "rt-button", label);
             control.type = "button";
             control.addEventListener("click", () => act(
-              () => post(`/api/pairs/${pair.pair_id}/decision`, { decision }), "Đã gửi quyết định ghép.",
+              () => withBusy(control, () => post(`/api/pairs/${pair.pair_id}/decision`, { decision })),
+              "Đã gửi quyết định ghép.",
             ));
             item.append(" ", control);
           }
-        } else {
-          item.append(element("p", "rt-hint", "Đã xác nhận trên máy này. Chờ máy kia."));
         }
       }
       list.append(item);
+    }
+  }
+
+  // Shows a spinner on the button while its request runs and blocks double clicks.
+  async function withBusy(button, operation) {
+    if (!button) return operation();
+    button.disabled = true;
+    button.setAttribute("aria-busy", "true");
+    try {
+      return await operation();
+    } finally {
+      button.disabled = false;
+      button.removeAttribute("aria-busy");
     }
   }
 
@@ -615,15 +676,62 @@
     return name;
   }
 
+  const directStep = { WAITING_PEER: 0, EXCHANGING: 1, CONFIRM: 2, ACTIVE: 3 };
+
+  // Returns [kind, title, detail] for the live progress line of a direct session.
+  function directProgress(session) {
+    const peer = session.peer?.display_name;
+    switch (session.status) {
+      case "WAITING_PEER":
+        return ["wait", "Đang chờ máy kia nhập mã", "Gửi mã bên dưới cho máy kia."];
+      case "EXCHANGING":
+        return session.role === "opener"
+          ? ["busy", "Máy kia đã nhận mã", "Đang kết nối và trao thông tin ghép…"]
+          : ["busy", "Đã gửi mã cho máy kia", "Đang kết nối và trao thông tin ghép…"];
+      case "CONFIRM":
+        if (session.local_decision === "CONFIRM") {
+          return ["busy", "Đã xác nhận trên máy này", `Đang chờ ${peer || "máy kia"} xác nhận…`];
+        }
+        return ["action", demo ? "Xác nhận ghép thiết bị mẫu" : "Đã kết nối với máy kia",
+          session.peer_decision === "CONFIRM"
+            ? "Máy kia đã xác nhận. So sáu chữ số rồi xác nhận trên máy này."
+            : "So sáu chữ số trên hai máy rồi xác nhận."];
+      case "ACTIVE":
+        return ["done", peer ? `Đã ghép với ${peer}` : "Đã ghép", null];
+      default:
+        return ["error", directStatus[session.status] || session.status, session.error?.message || null];
+    }
+  }
+
   function renderDirectSession(session) {
     const box = $("phien-ghep");
+    if (!session) {
+      box.replaceChildren();
+      delete box.dataset.key;
+      return;
+    }
+    // Keep the same nodes between polls: only the countdown ticks, so the spinner does not
+    // restart, focus stays on the buttons and the live region does not repeat itself.
+    const key = JSON.stringify([session.id, session.status, session.role, session.code, session.digits,
+      session.local_decision, session.peer_decision, session.peer?.device_id, session.error?.code]);
+    if (box.dataset.key === key) {
+      const timer = box.querySelector(".pair-timer");
+      if (timer) timer.textContent = `Mã hết hạn sau ${remaining(session.expires_at_ms)}`;
+      return;
+    }
+    // A failed session marks the step it stopped at, remembered from the previous render.
+    const reached = directStep[session.status];
+    const step = reached ?? (box.dataset.session === session.id ? Number(box.dataset.step || 0) : 0);
+    box.dataset.key = key;
+    box.dataset.session = session.id;
+    box.dataset.step = String(step);
     box.replaceChildren();
-    if (!session) return;
-    const status = demo && session.status === "CONFIRM"
-      ? "Xác nhận ghép thiết bị mẫu" : directStatus[session.status] || session.status;
-    box.append(element("p", null, status));
+    const [kind, title, detail] = directProgress(session);
+    box.append(pairSteps(step, reached === undefined), pairProgress(kind, title, detail));
     if (session.code) {
-      box.append(element("p", null, "Gửi mã này cho máy kia:"), element("code", "rt-code", session.code));
+      const countdown = element("span", "pair-timer", `Mã hết hạn sau ${remaining(session.expires_at_ms)}`);
+      countdown.setAttribute("role", "timer");
+      box.append(element("p", null, "Gửi mã này cho máy kia:"), element("code", "rt-code", session.code), countdown);
     }
     if (session.peer) {
       const facts = element("dl", "rt-facts");
@@ -640,21 +748,19 @@
           const control = element("button", decision === "CONFIRM" ? "rt-button rt-button-primary" : "rt-button", label);
           control.type = "button";
           control.addEventListener("click", () => act(
-            () => post("/api/device-pairing/decision", { session: session.id, decision }).then(renderDirect),
+            () => withBusy(control, () => post("/api/device-pairing/decision", { session: session.id, decision }))
+              .then(renderDirect),
             decision === "CONFIRM" ? "Đã xác nhận. Chờ máy kia." : "Đã từ chối ghép.",
           ));
           box.append(control);
         }
-      } else if (session.local_decision === "CONFIRM") {
-        box.append(element("p", "rt-hint", "Đã xác nhận trên máy này. Chờ máy kia."));
       }
     }
-    if (session.error?.message) box.append(element("p", "rt-hint", session.error.message));
     if (!directTerminal.includes(session.status)) {
       const cancel = element("button", "rt-button", "Hủy phiên ghép");
       cancel.type = "button";
       cancel.addEventListener("click", () => act(
-        () => post("/api/device-pairing/cancel", { session: session.id }).then(renderDirect),
+        () => withBusy(cancel, () => post("/api/device-pairing/cancel", { session: session.id })).then(renderDirect),
         "Đã hủy phiên ghép."));
       box.append(cancel);
     }
@@ -772,23 +878,28 @@
         enrollment_code: form.get("enrollment_code"), display_name: form.get("display_name"),
       }), "Đã ghi danh thiết bị.");
     });
-    $("mo-ghep").addEventListener("click", () => act(() => post("/api/pairs"), "Đã mở phiên ghép."));
+    $("mo-ghep").addEventListener("click", (event) => {
+      const button = event.currentTarget;
+      act(() => withBusy(button, () => post("/api/pairs")), "Đã mở phiên ghép.");
+    });
     $("nhan-ma-ghep").addEventListener("submit", (event) => {
       event.preventDefault();
       const form = new FormData(event.target);
-      act(() => post("/api/pairs/claim", { pair_code: form.get("pair_code") }), "Đã nhập mã ghép.");
+      act(() => withBusy(event.submitter, () => post("/api/pairs/claim", { pair_code: form.get("pair_code") })),
+        "Đã nhập mã ghép.");
       event.target.reset();
     });
-    $("tao-ma-ghep").addEventListener("click", () => act(
-      () => post("/api/device-pairing/open", { display_name: pairingName() }).then(renderDirect),
-      "Đã tạo mã ghép.",
-    ));
+    $("tao-ma-ghep").addEventListener("click", (event) => {
+      const button = event.currentTarget;
+      act(() => withBusy(button, () => post("/api/device-pairing/open", { display_name: pairingName() }))
+        .then(renderDirect), "Đã tạo mã ghép.");
+    });
     $("nhap-ma-ghep").addEventListener("submit", (event) => {
       event.preventDefault();
       const form = event.target;
-      act(() => post("/api/device-pairing/join", {
+      act(() => withBusy(event.submitter, () => post("/api/device-pairing/join", {
         code: new FormData(form).get("code"), display_name: pairingName(),
-      }).then((state) => { form.reset(); renderDirect(state); }), "Đang ghép với máy kia.");
+      })).then((state) => { form.reset(); renderDirect(state); }), "Đang ghép với máy kia.");
     });
     const sendForm = $("tao-luot-gui");
     const input = sendForm.elements.file;
