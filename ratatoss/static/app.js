@@ -545,7 +545,7 @@
       button.hidden = true;
       return;
     }
-    const sync = () => button.setAttribute("aria-pressed", String(theme.current() === "dark"));
+    const sync = () => button.setAttribute("aria-checked", String(theme.current() === "dark"));
     button.addEventListener("click", () => {
       theme.set(theme.current() === "dark" ? "light" : "dark");
       sync();

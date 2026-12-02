@@ -251,8 +251,20 @@ function recipientRows(job) {
 }
 
 export function mountTransferFlow() {
-  const navigation = element("a", null, "Luồng truyền");
+  const navigation = element("a");
   navigation.href = "#luong-truyen";
+  // Same icon size and stroke as the other sidebar links (UI Kit "activity").
+  const svg = "http://www.w3.org/2000/svg";
+  const icon = document.createElementNS(svg, "svg");
+  icon.setAttribute("class", "rt-icon");
+  icon.setAttribute("width", "20");
+  icon.setAttribute("height", "20");
+  icon.setAttribute("viewBox", "0 0 24 24");
+  icon.setAttribute("aria-hidden", "true");
+  const line = document.createElementNS(svg, "path");
+  line.setAttribute("d", "M3 12h4l3-8 4 16 3-8h4");
+  icon.append(line);
+  navigation.append(icon, "Luồng truyền");
   document.querySelector(".side-nav").append(navigation);
   document.querySelector(".node-shell").classList.add("flow-enabled");
 

@@ -110,9 +110,13 @@
 }
 
 .view-header h1 {
-  font-size: var(--rt-font-page);
+  font-size: clamp(var(--rt-font-page-min), 2.3vw, var(--rt-font-page-max));
+  font-weight: 800;
   letter-spacing: -.035em;
 }
+
+/* Headings take focus only so screen readers land on the new view; UI Kit shows no ring there. */
+.view-header h1:focus { outline: none; }
 
 .dashboard-metrics {
   display: grid;

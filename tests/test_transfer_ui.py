@@ -133,3 +133,15 @@ class TransferUITests(unittest.TestCase):
         self.assertTrue({"tong-quan", "thiet-bi", "gui", "nhan", "tien-do", "tao-luot-gui",
                          "danh-sach-nhan", "danh-sach-tien-do"} <= parser.ids)
         self.assertNotIn("DEMO", parser.visible_text)
+
+    def test_theme_control_is_a_switch(self):
+        # UI Kit v1.2 uses a toggle switch; app.js keeps aria-checked in sync with the theme.
+        markup = STATIC.joinpath("index.html").read_text(encoding="utf-8")
+        control = re.search(r'<button[^>]*id="doi-giao-dien"[^>]*>', markup).group(0)
+        self.assertIn('role="switch"', control)
+        self.assertIn('aria-checked="false"', control)
+        self.assertNotIn("aria-pressed", control)
+        script = STATIC.joinpath("app.js").read_text(encoding="utf-8")
+        self.assertIn('button.setAttribute("aria-checked"', script)
+        elements = STATIC.joinpath("elements.css").read_text(encoding="utf-8")
+        self.assertIn('[aria-checked="true"] > .rt-switch', elements)
