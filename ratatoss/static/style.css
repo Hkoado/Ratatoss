@@ -284,6 +284,124 @@
 
 .demo-control select { max-width: 100%; }
 
+/* Pairing progress: shows the other machine is working instead of a static line. */
+.pair-steps {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: var(--rt-space-2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: var(--rt-font-md);
+}
+
+.pair-steps li {
+  display: flex;
+  align-items: center;
+  gap: var(--rt-space-2);
+  min-width: 0;
+  padding-top: var(--rt-space-2);
+  border-top: 3px solid var(--stroke);
+  color: var(--muted);
+}
+
+.pair-step-marker {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 22px;
+  height: 22px;
+  border: var(--rt-border-width) solid var(--stroke-strong);
+  border-radius: 50%;
+  font-size: var(--rt-font-xs);
+  line-height: 1;
+}
+
+.pair-step-marker .rt-icon { display: block; }
+
+.pair-steps li[data-state="done"] { border-top-color: var(--rt-transfer-success); color: var(--text); }
+.pair-steps li[data-state="done"] .pair-step-marker {
+  border-color: var(--rt-transfer-success);
+  background: var(--rt-transfer-success);
+  color: var(--panel);
+}
+
+.pair-steps li[data-state="current"] { border-top-color: var(--rt-brand-500); color: var(--text); font-weight: 600; }
+.pair-steps li[data-state="current"] .pair-step-marker { border-color: var(--rt-brand-500); color: var(--rt-accent-on-surface); }
+
+.pair-steps li[data-state="failed"] { border-top-color: var(--rt-transfer-danger); color: var(--rt-transfer-danger); }
+.pair-steps li[data-state="failed"] .pair-step-marker { border: 0; }
+
+/* Plain status line: icon and text only, no frame. */
+.pair-progress {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--rt-space-3);
+}
+
+.pair-progress-icon { display: block; margin-top: 1px; color: var(--rt-accent-on-surface); }
+.pair-progress[data-kind="done"] .pair-progress-icon { color: var(--rt-transfer-success); }
+.pair-progress[data-kind="error"] .pair-progress-icon { color: var(--rt-transfer-danger); }
+.pair-progress[data-kind="busy"] .pair-progress-icon { animation: pair-spin .9s linear infinite; }
+.pair-progress[data-kind="wait"] .pair-progress-icon { animation: pair-breathe 1.6s ease-in-out infinite; }
+
+.pair-progress-body { display: grid; gap: 2px; min-width: 0; }
+.pair-progress-detail { color: var(--muted); font-size: var(--rt-font-md); }
+
+.pair-timer { color: var(--muted); font-size: var(--rt-font-md); font-variant-numeric: tabular-nums; }
+
+.rt-button[aria-busy="true"] { cursor: progress; }
+.rt-button-spinner {
+  display: inline-block;
+  margin-inline-end: var(--rt-space-2);
+  vertical-align: -3px;
+  animation: pair-spin .9s linear infinite;
+}
+
+/* Paired devices: its own card that folds away. */
+.paired-card > summary {
+  display: flex;
+  align-items: center;
+  gap: var(--rt-space-2);
+  cursor: pointer;
+  list-style: none;
+}
+
+.paired-card > summary::-webkit-details-marker { display: none; }
+.paired-card > summary h2 { margin: 0; }
+.paired-card[open] > summary { margin-bottom: var(--rt-space-4); }
+
+.paired-count {
+  padding: 0 var(--rt-space-2);
+  border: var(--rt-border-width) solid var(--stroke);
+  border-radius: var(--rt-radius-pill);
+  color: var(--muted);
+  font-size: var(--rt-font-md);
+}
+
+.paired-chevron { margin-inline-start: auto; color: var(--muted); transition: transform .15s ease; }
+.paired-card[open] .paired-chevron { transform: rotate(180deg); }
+
+.paired-row { display: flex; align-items: center; gap: var(--rt-space-3); }
+.paired-row > .paired-name { display: grid; flex: 1; min-width: 0; }
+.paired-row > .paired-name .rt-hint { font-size: var(--rt-font-md); }
+.rt-list > li.paired-row > :not(:first-child) { margin-top: 0; }
+
+@keyframes pair-spin { to { transform: rotate(360deg); } }
+@keyframes pair-breathe { 50% { opacity: .35; } }
+
+@media (prefers-reduced-motion: reduce) {
+  .pair-progress-icon,
+  .rt-button-spinner { animation: none !important; }
+  .paired-chevron { transition: none; }
+}
+
+@media (max-width: 760px) {
+  .pair-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
 
 @media (max-width: 1000px) {
   .dashboard-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
