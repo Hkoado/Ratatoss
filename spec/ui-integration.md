@@ -50,7 +50,15 @@ Dùng máy chủ tĩnh như #124 và mở
 `http://127.0.0.1:8787/index.html?demo=paired-transfer&flow=1#luong-truyen`.
 Chọn từng máy bằng chuột hoặc bàn phím để xem chi tiết. Chọn tình huống theo thứ tự để
 xem B nhận và chuyển tiếp đồng thời, C mất kết nối, đối chiếu kho rồi tiếp tục từ dữ liệu đã xác minh.
-Màn Tổng quan có sơ đồ thu nhỏ và tiến độ trung bình. ETA và goodput hiện Chưa đo. Sơ đồ và sự kiện lấy từ mô phỏng A/B/C/D trong checkout. Luồng dữ liệu thật chờ hợp đồng #123.
+Màn Tổng quan có sơ đồ thu nhỏ và tiến độ trung bình. ETA và goodput hiện Chưa đo. Ở chế độ demo, sơ đồ và sự kiện lấy từ mô phỏng A/B/C/D trong `preview/transfer-flow-demo.js`.
+
+Ngoài chế độ demo, Node luôn có mục **Luồng truyền**. `static/transfer-flow.js` đọc
+`jobs[].transfer_flow` từ mỗi lần poll `GET /api/state` theo [hợp đồng #131](api/README.md#luồng-truyền-nhiều-node-129)
+và chỉ vẽ lại khi ảnh chụp đổi. Khi có nhiều lượt, ô chọn **Lượt truyền** mặc định lấy lượt đang
+mở. Nguồn đứng ở ô A, các node còn lại theo tên; node thứ năm trở đi xuống hàng mới. Khi chưa
+có số byte nhận, UI hiện phần trăm đã xác minh. Trên máy nhận, đích chưa ghép với máy đó hiện
+“Thiết bị khác …” kèm 6 ký tự cuối định danh, và dòng tiến độ của chính máy lấy từ `progress`
+của lượt. [Ảnh kiểm thử với dữ liệu thật](ui-evidence/issue-124/live-flow/README.md).
 
 [Ảnh kiểm thử #129](ui-evidence/issue-129/README.md) · [Đặc tả UI-05](ui-kit/docs/SCREEN_BLUEPRINTS.md#ui-05--transfer--luồng-truyền)
 

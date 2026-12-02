@@ -1,99 +1,12 @@
-const MiB = 1024 * 1024;
-const total = 64 * MiB;
-const sampleTimes = ["00:10", "00:20", "00:35", "00:45", "01:05"];
-const sampleJob = { id: "DEMO-129", filename: "ratatoss-demo-64MiB.bin", strategy: "PLARS" };
-const names = { A: "Máy A", B: "Máy B", C: "Máy C", D: "Máy D" };
+/* UI-05 transfer-flow view (#129). Renders jobs[].transfer_flow from /api/state, or demo scenarios. */
 const format = new Intl.NumberFormat("vi-VN");
 const presence = { online: "Đang kết nối", offline: "Mất kết nối", stale: "Dữ liệu đã cũ", unknown: "Chưa rõ kết nối" };
 const edgeStatus = {
   active: "Đang truyền", lan: "LAN đã đo", candidate: "Tuyến tùy điều kiện", error: "Gián đoạn",
 };
-const phases = [
-  {
-    label: "B vừa nhận vừa chuyển tiếp",
-    cPresence: "online", cReceived: 28, cVerified: 24,
-    assignments: [["A", "B", 6, "running"], ["A", "C", 5, "running"], ["B", "C", 4, "running"]],
-  },
-  {
-    label: "C mất kết nối",
-    cPresence: "offline", cReceived: 28, cVerified: 24, error: "C mất kết nối trong lúc nhận batch 4.",
-    assignments: [["A", "B", 6, "running"], ["A", "C", 5, "interrupted"], ["B", "C", 4, "interrupted"]],
-  },
-  {
-    label: "C quay lại và đối chiếu kho",
-    cPresence: "online", cReceived: 24, cVerified: 24, reconciling: true,
-    assignments: [["A", "B", 6, "running"]],
-  },
-  {
-    label: "C tiếp tục tải",
-    cPresence: "online", cReceived: 40, cVerified: 32,
-    assignments: [["A", "B", 6, "running"], ["B", "C", 5, "running"]],
-  },
-  {
-    label: "C xác minh xong",
-    cPresence: "online", cReceived: 64, cVerified: 64, cComplete: true,
-    assignments: [["A", "B", 6, "running"]],
-  },
-];
-
-const sampleRoutes = [
-  ["A", "B"], ["A", "C"], ["B", "C"], ["C", "B"], ["A", "D"],
-];
-
-const eventKinds = [
-  [["B", "BATCH_VERIFIED", 3]],
-  [["C", "NODE_OFFLINE", 3]],
-  [["C", "NODE_ONLINE", null], ["C", "BATCH_INVALIDATED", 3]],
-  [["C", "INVENTORY_RECONCILED", null], ["C", "BATCH_VERIFIED", 3]],
-  [["C", "FILE_VERIFIED", null]],
-];
-
-function sampleTime(index) {
-  return "2026-12-01T04:" + sampleTimes[index] + "Z";
-}
-
-function sampleState(index) {
-  const phase = phases[index];
-  const asOf = sampleTime(index);
-  const node = (id, connection, received, verified, held, complete = false, error = null) => ({
-    device_id: id, display_name: names[id], role: id === "A" ? "SOURCE" : "TARGET",
-    connection, updated_at: asOf, received_bytes: received * MiB, verified_bytes: verified * MiB,
-    file_verified: complete, held_batches: Array.from({ length: held }, (_, i) => i),
-    forwarding_batches: id === "A" ? [] : phase.assignments
-      .filter(([from, , , state]) => from === id && state === "running").map(([, , batch]) => batch - 1), error,
-  });
-  const nodes = [
-    node("A", "online", 64, 64, 8), node("B", "online", 48, 40, 5),
-    node("C", phase.cPresence, phase.cReceived, phase.cVerified, phase.cVerified / 8,
-      !!phase.cComplete, phase.error ? "PEER_OFFLINE" : null),
-    node("D", "stale", 64, 56, 7),
-  ];
-  const targets = nodes.slice(1).map((n) => ({
-    device_id: n.device_id,
-    progress: {
-      job_id: sampleJob.id, total_bytes: total, verified_bytes: n.verified_bytes, file_verified: n.file_verified,
-      activity: [], connection: n.connection === "offline" ? "peer_offline" : "ok",
-      rechecking: n.device_id === "C" && !!phase.reconciling,
-      receipt: n.file_verified ? "sent" : "pending", eta: null, location: null,
-      outcome: n.file_verified ? "complete" : "open",
-    },
-  }));
-  return {
-    job_id: sampleJob.id, file_name: sampleJob.filename, state: "OPEN",
-    progress: { total_bytes: total, eta: null }, targets,
-    transfer_flow: {
-      as_of: asOf, strategy: sampleJob.strategy.toLowerCase(), nodes,
-      assignments: phase.assignments.filter(([, , , state]) => state === "running")
-        .map(([from, to, batch]) => ({
-          assignment_id: [from, to, batch].join("-"), from, to, batch_index: batch - 1, state: "RUNNING",
-        })),
-      links: sampleRoutes.map(([from, to]) => ({ from, to, kind: null, measured_at: null, goodput_bps: null })),
-      events: eventKinds.slice(0, index + 1).flatMap((entries, step) => entries.map(([deviceId, kind, batch], i) => ({
-        event_id: String(step) + "-" + i, at: sampleTime(step), kind, device_id: deviceId, batch_index: batch, code: null,
-      }))).reverse(),
-    },
-  };
-}
+const jobStates = {
+  OPEN: "Đang chạy", UNPUBLISHED: "Chờ công bố", COMPLETE: "Hoàn tất", CANCELED: "Đã hủy", FAILED: "Không hoàn tất",
+};
 
 const eventLabels = {
   NODE_OFFLINE: "mất kết nối", NODE_ONLINE: "quay lại", INVENTORY_RECONCILED: "đã đối chiếu kho",
@@ -106,13 +19,24 @@ const timeText = (stamp) => stamp == null ? null : stamp.replace("T", " ").repla
 export function transferFlowView(job, { fresh = false } = {}) {
   const flow = job.transfer_flow;
   if (!flow) return null;
-  const nodeNames = new Map(flow.nodes.map((node) => [node.device_id, node.display_name ?? node.device_id]));
-  const positions = new Map(flow.nodes.map((node, index) => [node.device_id, ["A", "B", "C", "D"][index] ?? node.device_id]));
+  // A target only learns names of devices it is paired with; the rest arrive as null.
+  const nodeNames = new Map(flow.nodes.map((node) => [node.device_id,
+    node.display_name ?? "Thiết bị khác …" + node.device_id.slice(-6)]));
+  // The source takes slot A so the diagram reads from the sender outwards, then named nodes by name.
+  // Nodes past the fourth flow into extra rows.
+  const ordered = [...flow.nodes].sort((a, b) => (b.role === "SOURCE") - (a.role === "SOURCE")
+    || (a.display_name == null) - (b.display_name == null)
+    || (a.display_name ?? a.device_id).localeCompare(b.display_name ?? b.device_id, "vi"));
+  const positions = new Map(ordered.map((node, index) => [node.device_id, ["A", "B", "C", "D"][index] ?? "N" + index]));
   const byId = new Map(flow.nodes.map((node) => [node.device_id, node]));
   const targetProgress = new Map((job.targets ?? []).map((target) => [target.device_id, target.progress]));
+  // On a receiving Node, file_verified is a boolean only for the viewer itself, so its own row uses job.progress.
+  const own = job.role === "TARGET"
+    ? flow.nodes.find((node) => node.role === "TARGET" && node.file_verified != null) : null;
+  if (own && job.progress) targetProgress.set(own.device_id, job.progress);
   const active = (entry) => entry.state === "RUNNING" && fresh && flow.as_of != null
     && [entry.from, entry.to].every((id) => byId.get(id)?.connection === "online");
-  const nodes = flow.nodes.map((node) => {
+  const nodes = ordered.map((node) => {
     const sessions = (own, other, direction) => flow.assignments.filter((a) => a[own] === node.device_id && active(a))
       .map((a) => "Batch " + (a.batch_index + 1) + " " + direction + " " + nodeNames.get(a[other])).join(", ") || null;
     return {
@@ -132,24 +56,33 @@ export function transferFlowView(job, { fresh = false } = {}) {
   }
   return {
     id: job.job_id, filename: job.file_name, strategy: flow.strategy?.toUpperCase() ?? "Chưa có dữ liệu",
-    total: job.progress.total_bytes, state: job.state, nodes,
-    routes: Array.from(routes.values(), ({ link, assignments }) => {
-      const offline = [link.from, link.to].some((id) => byId.get(id)?.connection === "offline");
-      const live = assignments.some(active);
-      return {
-        from: positions.get(link.from), to: positions.get(link.to), fromName: nodeNames.get(link.from),
-        toName: nodeNames.get(link.to), link: { lan: "LAN", wan: "WAN", relay: "Relay" }[link.kind] ?? "Loại đường chưa đo",
-        status: offline ? "error" : live ? "active" : link.kind === "lan" && link.measured_at != null ? "lan" : "candidate",
-        batches: assignments.map((entry) => entry.batch_index + 1), animate: live,
-        goodput: link.goodput_bps == null ? "Goodput chưa đo" : "Goodput " + format.format(link.goodput_bps) + " bit/s",
-      };
-    }),
+    total: job.progress?.total_bytes ?? null, state: job.state, nodes,
+    routes: Array.from(routes.values()).filter(({ link }) => byId.has(link.from) && byId.has(link.to))
+      .map(({ link, assignments }) => {
+        const offline = [link.from, link.to].some((id) => byId.get(id)?.connection === "offline");
+        const live = assignments.some(active);
+        return {
+          from: positions.get(link.from), to: positions.get(link.to), fromName: nodeNames.get(link.from),
+          toName: nodeNames.get(link.to), link: { lan: "LAN", wan: "WAN", relay: "Relay" }[link.kind] ?? "Loại đường chưa đo",
+          status: offline ? "error" : live ? "active" : link.kind === "lan" && link.measured_at != null ? "lan" : "candidate",
+          batches: assignments.map((entry) => entry.batch_index + 1), animate: live,
+          goodput: link.goodput_bps == null ? "Goodput chưa đo" : "Goodput " + format.format(link.goodput_bps) + " bit/s",
+        };
+      }),
     events: flow.events.map((event) => {
       const name = nodeNames.get(event.device_id) ?? "Lượt truyền";
       const detail = event.batch_index == null ? name : name + " · Batch " + (event.batch_index + 1);
       return timeText(event.at) + " · " + detail + " " + (eventLabels[event.kind] ?? event.kind);
     }),
   };
+}
+
+// Received bytes when the Node counts them, otherwise hash-verified bytes. Never guessed from assignments.
+function share(node, total) {
+  if (!total) return "Chưa có số byte nhận";
+  if (node.received != null) return format.format(node.received / total * 100) + "% đã nhận";
+  if (node.verified != null) return format.format(Math.round(node.verified / total * 100)) + "% đã xác minh";
+  return "Chưa có số byte nhận";
 }
 
 function element(tag, className, text) {
@@ -187,8 +120,7 @@ function diagram(job, select) {
     if (select) {
       control.type = "button";
       control.setAttribute("aria-pressed", "false");
-      control.append(element("span", null, node.received == null || !job.total ? "Chưa có số byte nhận"
-          : format.format(node.received / job.total * 100) + "% đã nhận"),
+      control.append(element("span", null, share(node, job.total)),
         element("small", null, presence[node.presence]), element("small", null,
           node.source ? "Tệp nguồn" : node.completed ? "Đã xác minh"
             : node.completed == null ? "Chưa rõ trạng thái xác minh" : "Chưa xác minh toàn tệp"));
@@ -225,7 +157,7 @@ function diagram(job, select) {
 function drawInspector(inspector, node, job) {
   inspector.replaceChildren(element("h2", null, "Chi tiết " + node.name));
   const links = job.routes.filter((route) => route.from === node.id || route.to === node.id)
-    .map((route) => route.fromName + " → " + route.toName + " (" + route.link + ")").join(", ");
+    .map((route) => route.fromName + " → " + route.toName + " (" + route.link + ")").join(", ") || null;
   inspector.append(facts([
     ["Vai trò", node.role], ["Kết nối", presence[node.presence]], ["Liên kết", links],
     ["Đã nhận", bytesText(node.received)],
@@ -239,7 +171,9 @@ function recipientRows(job) {
   const section = panel("Xác minh từng đích");
   for (const node of job.nodes.filter((node) => !node.source)) {
     const row = element("article", "flow-recipient");
-    const state = node.completed ? "Đã xác minh" : node.received === job.total ? "Đã nhận đủ · chờ xác minh" : node.received == null ? "Chưa có số byte nhận" : "Chưa nhận đủ";
+    const state = node.completed ? "Đã xác minh"
+      : node.received == null ? (node.verified == null ? "Chưa có số byte nhận" : "Chưa xác minh toàn tệp")
+        : node.received === job.total ? "Đã nhận đủ · chờ xác minh" : "Chưa nhận đủ";
     row.append(element("h3", null, node.name + " · " + state));
     const body = element("div", "rt-transfer");
     row.append(body);
@@ -250,7 +184,10 @@ function recipientRows(job) {
   return section;
 }
 
-export function mountTransferFlow() {
+// Builds the "Luồng truyền" view once. In live mode app.js calls update(jobs) after each /api/state poll.
+// With `sample` the view shows the synthetic scenarios from preview/transfer-flow-demo.js instead.
+export function mountTransferFlow({ sample = null } = {}) {
+  const suffix = sample ? " mẫu" : "";
   const navigation = element("a");
   navigation.href = "#luong-truyen";
   // Same icon size and stroke as the other sidebar links (UI Kit "activity").
@@ -276,9 +213,8 @@ export function mountTransferFlow() {
   const heading = element("h1", null, "Luồng truyền");
   heading.id = "flow-heading";
   heading.tabIndex = -1;
-  const control = element("label", "rt-field", "Tình huống mẫu");
+  const control = element("label", "rt-field", sample ? "Tình huống mẫu" : "Lượt truyền");
   const picker = element("select", "rt-input");
-  phases.forEach((phase, index) => picker.add(new Option(phase.label, String(index))));
   control.append(picker);
   header.append(heading, control);
   const output = element("div", "rt-stack");
@@ -287,33 +223,51 @@ export function mountTransferFlow() {
   view.append(header, announcement, output);
   document.querySelector(".content").append(view);
 
-  const overview = panel("Luồng truyền mẫu");
-  const link = element("a", "rt-button", "Xem luồng truyền mẫu");
+  const overview = panel("Luồng truyền" + suffix);
+  const link = element("a", "rt-button", "Xem luồng truyền" + suffix);
   link.href = "#luong-truyen";
   const overviewBody = element("div", "rt-stack");
   overview.append(overviewBody, link);
   document.querySelector(".dashboard-panels").append(overview);
-  const fromProgress = element("a", "rt-button", "Xem luồng truyền mẫu");
+  const fromProgress = element("a", "rt-button", "Xem luồng truyền" + suffix);
   fromProgress.href = "#luong-truyen";
   document.querySelector("#tien-do .view-header").append(fromProgress);
 
-  let selected = "B";
+  let selected = null;
   let diagrams = [];
+  let drawnKey = null;
+  let lastEvent = null;
   const relayout = () => diagrams.forEach((map) => map.dispatchEvent(new Event("flow:layout")));
   window.addEventListener("resize", relayout);
   window.addEventListener("hashchange", () => requestAnimationFrame(relayout));
 
-  function render(index) {
-    const job = transferFlowView(sampleState(index), { fresh: true });
+  function empty(message) {
+    if (drawnKey === message) return;
+    drawnKey = message;
+    diagrams = [];
+    output.replaceChildren(element("p", "rt-card rt-hint", message));
+    overviewBody.replaceChildren(element("p", "rt-hint", message));
+  }
+
+  function draw(job, note) {
+    const key = JSON.stringify([job, selected]);
+    if (key === drawnKey) return;
+    drawnKey = key;
+    // Keep keyboard focus on the same node when a new snapshot redraws the view.
+    const focused = output.contains(document.activeElement) ? document.activeElement.dataset.node : undefined;
     const recipients = job.nodes.filter((node) => !node.source);
-    const percent = job.total && recipients.length && recipients.every((node) => node.received != null)
-      ? format.format(Math.round(recipients.reduce((sum, node) => sum + node.received, 0)
+    const counted = recipients.length && recipients.every((node) => node.received != null) ? "received"
+      : recipients.length && recipients.every((node) => node.verified != null) ? "verified" : null;
+    const percent = job.total && counted
+      ? format.format(Math.round(recipients.reduce((sum, node) => sum + node[counted], 0)
         / (job.total * recipients.length) * 100)) + "%" : "Chưa có dữ liệu";
     const completed = recipients.filter((node) => node.completed).length;
     const summary = panel(job.filename);
-    summary.append(element("p", "rt-hint", job.id + " · " + (bytesText(job.total) ?? "Chưa có dung lượng") + " · " + job.strategy + " · " + (job.state === "OPEN" ? "Đang chạy" : job.state)));
+    summary.append(element("p", "rt-hint", job.id + " · " + (bytesText(job.total) ?? "Chưa có dung lượng") + " · "
+      + job.strategy + " · " + (jobStates[job.state] ?? job.state)));
     const metrics = element("dl", "flow-metrics");
-    for (const [title, value] of [["Đã nhận", percent], ["Đích đã xác minh", completed + " / " + recipients.length], ["ETA", "Chưa đo"]]) {
+    for (const [title, value] of [[counted === "verified" ? "Đã xác minh" : "Đã nhận", percent],
+      ["Đích đã xác minh", completed + " / " + recipients.length], ["ETA", "Chưa đo"]]) {
       const tile = element("div", "rt-card rt-metric");
       tile.append(element("dt", null, title), element("dd", null, value));
       metrics.append(tile);
@@ -341,26 +295,70 @@ export function mountTransferFlow() {
       row.dataset.status = route.status;
       routeList.append(row);
     }
+    if (!job.routes.length) routeList.append(element("li", null, "Chưa có tuyến nào được ghi nhận."));
     graph.append(routeList);
-    const selectedNode = job.nodes.find((node) => node.id === selected) ?? job.nodes[0];
+    const selectedNode = job.nodes.find((node) => node.id === selected)
+      ?? job.nodes.find((node) => !node.source) ?? job.nodes[0];
     if (selectedNode) select(selectedNode, full.nodes);
     const layout = element("div", "flow-layout");
     layout.append(graph, inspector);
     const history = panel("Sự kiện gần đây và khôi phục");
     const events = element("ol", "rt-list");
     job.events.forEach((event) => events.append(element("li", null, event)));
+    if (!job.events.length) history.append(element("p", "rt-hint", "Chưa có sự kiện."));
     history.append(events);
     output.replaceChildren(summary, layout, recipientRows(job), history);
+    full.nodes.get(focused)?.focus({ preventScroll: true });
     const mini = diagram(job);
     mini.map.classList.add("flow-mini");
     const average = element("dl", "rt-card rt-metric");
     average.append(element("dt", null, "Tiến độ trung bình"), element("dd", null, percent));
-    overviewBody.replaceChildren(average, mini.map);
+    overviewBody.replaceChildren(element("p", "rt-hint", job.filename), average, mini.map);
     diagrams = [full.map, mini.map];
     requestAnimationFrame(relayout);
-    announcement.textContent = "Tình huống mẫu. " + phases[index].label + ". " + (job.events[0] ?? "");
+    // Announce only a new latest event so screen readers do not re-read every poll.
+    const latest = (note ?? "") + "|" + (job.events[0] ?? "");
+    if (latest !== lastEvent) {
+      lastEvent = latest;
+      announcement.textContent = (note ? "Tình huống mẫu. " + note + ". " : "") + (job.events[0] ?? "");
+    }
   }
 
-  picker.addEventListener("change", () => render(Number(picker.value)));
-  render(0);
+  if (sample) {
+    sample.choices.forEach((label, index) => picker.add(new Option(label, String(index))));
+    const show = () => {
+      const index = Number(picker.value);
+      draw(transferFlowView(sample.state(index), { fresh: true }), sample.choices[index]);
+    };
+    picker.addEventListener("change", show);
+    show();
+    return { update() {} };
+  }
+
+  let jobs = [];
+  let pickerKey = "";
+  function update(list) {
+    jobs = list.filter((job) => job.transfer_flow);
+    const key = JSON.stringify(jobs.map((job) => [job.job_id, job.file_name]));
+    if (key !== pickerKey) {
+      pickerKey = key;
+      const current = picker.value;
+      picker.replaceChildren(...jobs.map((job) => new Option(job.file_name || job.job_id, job.job_id)));
+      const open = jobs.find((job) => job.state === "OPEN");
+      picker.value = jobs.some((job) => job.job_id === current) ? current : (open ?? jobs[0])?.job_id ?? "";
+    }
+    control.hidden = jobs.length < 2;
+    const job = jobs.find((item) => item.job_id === picker.value);
+    if (!job) {
+      empty("Chưa có lượt truyền nào có dữ liệu luồng. Sơ đồ hiện khi một lượt gửi giữa các thiết bị đã ghép bắt đầu.");
+      return;
+    }
+    // The Node already marks nodes stale and drops assignments when its link to the controller is down.
+    draw(transferFlowView(job, { fresh: job.state === "OPEN" }), null);
+  }
+  picker.addEventListener("change", () => {
+    selected = null;
+    update(jobs);
+  });
+  return { update };
 }

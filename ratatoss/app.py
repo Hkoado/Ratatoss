@@ -31,6 +31,8 @@ ASSETS = {
     "/transfer-ui.css": ("transfer-ui.css", "text/css; charset=utf-8"),
     "/transfer-ui.js": ("transfer-ui.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/transfer-flow.js": ("transfer-flow.js", "text/javascript; charset=utf-8"),
+    "/transfer-flow.css": ("transfer-flow.css", "text/css; charset=utf-8"),
     "/theme-init.js": ("theme-init.js", "text/javascript; charset=utf-8"),
     "/ratatoss-logo.webp": ("ratatoss-logo.webp", "image/webp"),
     "/ratatoss-favicon.png": ("ratatoss-favicon.png", "image/png"),

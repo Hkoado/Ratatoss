@@ -14,6 +14,7 @@
   let peersKey = "";
   let lastState = null;
   let identity = null;
+  let flow = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -376,6 +377,7 @@
     renderTargets(peers);
     renderOffers(state.offers);
     renderJobs(state.jobs);
+    flow?.update(state.jobs);
   }
 
   async function refresh() {
@@ -667,20 +669,18 @@
           render, renderDirect, say, fileInput: $("tao-luot-gui").elements.file,
         });
         if (new URLSearchParams(location.search).get("flow") === "1") {
-          const stylesheet = element("link");
-          stylesheet.rel = "stylesheet";
-          stylesheet.href = "/preview/transfer-flow.css";
-          const ready = new Promise((resolve, reject) => {
-            stylesheet.addEventListener("load", resolve, { once: true });
-            stylesheet.addEventListener("error", reject, { once: true });
-          });
-          document.head.append(stylesheet);
-          const [{ mountTransferFlow }] = await Promise.all([import("/preview/transfer-flow.js"), ready]);
-          mountTransferFlow();
+          const { mountSampleTransferFlow } = await import("/preview/transfer-flow-demo.js");
+          mountSampleTransferFlow();
         }
       } catch {
         say("Không mở được bản mô phỏng. Hãy dùng máy chủ tĩnh của bản mã nguồn.");
         return;
+      }
+    } else {
+      try {
+        flow = (await import("/transfer-flow.js")).mountTransferFlow();
+      } catch {
+        // The other views keep working without the transfer-flow diagram.
       }
     }
     showView();
