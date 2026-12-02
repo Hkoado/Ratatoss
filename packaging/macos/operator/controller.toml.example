@@ -1,0 +1,21 @@
+max_sessions = 2
+routes = []
+
+[links.direct]
+max_sessions = 2
+direct_only = true
+
+# Ngân sách ví dụ. Điều chỉnh theo số đo của tuyến đang dùng.
+[links.direct.budget]
+min_goodput_bps = 20000000
+setup_budget_ms = 30000
+verify_commit_ms = 5000
+margin_ms = 10000
+lease_ms = 180000
+adapter_timeout_ms = 180000
+
+# Sau khi ghi danh, xóa dòng routes = [] và khai tuyến theo từng chiều.
+# [[routes]]
+# source = "a0000000-0000-4000-8000-000000000001"
+# target = "b0000000-0000-4000-8000-000000000002"
+# link = "direct"

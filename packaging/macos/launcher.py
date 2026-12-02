@@ -1,4 +1,4 @@
-"""Open the starter UI or print its URL, sharing one Node per macOS account."""
+"""Open the local UI or print its URL, sharing one Node per macOS account."""
 
 import errno
 import fcntl
@@ -15,6 +15,7 @@ from pathlib import Path
 
 import uvicorn
 
+from ratatoss.__main__ import main as run_cli, prepare_node
 from ratatoss.app import create_app
 from ratatoss.database import NODE_DATABASE_NAME, initialize_database
 from ratatoss.identity import EXIT_IDENTITY, IDENTITY_ERROR_MESSAGE, IdentityError, load_or_create_identity
@@ -33,33 +34,54 @@ def private_file(path):
     return os.fdopen(fd, "r+")
 
 
-def healthy(port):
+def bundled_executables():
+    bundle = Path(sys.executable).parent
+    link = bundle / "ratatoss-link"
+    if not link.is_file():
+        return {}
+    return {"bundled_croc": bundle / "croc", "bundled_direct_croc": bundle / "croc-direct",
+            "bundled_link": link}
+
+
+def running_health(port):
     client = http.client.HTTPConnection(LOOPBACK, port, timeout=0.4)
     try:
         client.request("GET", "/api/health")
         response = client.getresponse()
-        return response.status == 200 and json.load(response).get("mode") == "starter"
+        return json.load(response) if response.status == 200 else {}
     except (OSError, http.client.HTTPException, ValueError):
-        return False
+        return {}
     finally:
         client.close()
 
 
-def wait_ready(port, process=None):
+def wait_ready(port, process=None, *, paired=False, expect_transfer=False):
+    modes = ("paired", "node") if paired else ("starter",)
     deadline = time.monotonic() + 25
     while time.monotonic() < deadline:
         if process is not None and (code := process.poll()) is not None:
             if code == EXIT_IDENTITY:
                 raise RuntimeError(IDENTITY_ERROR_MESSAGE)
             raise RuntimeError("Node dừng khi khởi động. Hãy kiểm tra thư mục dữ liệu và SQLite.")
-        if healthy(port):
+        health = running_health(port)
+        mode = health.get("mode")
+        if expect_transfer and mode == "paired" and not health.get("transport_enabled"):
+            if process is not None:
+                raise RuntimeError("Bản cài chưa nạp được Croc direct-only.")
+            raise RuntimeError("Một bản Ratatoss khác đang chạy. Hãy đăng xuất rồi mở lại ứng dụng.")
+        if mode in modes:
             return port
+        if mode in ("starter", "paired", "node"):
+            raise RuntimeError("Một bản Ratatoss khác đang chạy. Hãy đăng xuất rồi mở lại ứng dụng.")
         time.sleep(0.1)
     raise TimeoutError("Hết thời gian chờ Node.")
 
 
 def node_port():
     state = Path.home() / "Library" / "Application Support" / "Ratatoss"
+    executables = bundled_executables()
+    paired = bool(executables)
+    expect_transfer = paired and executables["bundled_direct_croc"].is_file()
     private_directory(state)
     # Serialize launchers; the child inherits the second flock for its entire lifetime.
     with private_file(state / "launch.lock") as launch, private_file(state / "node.lock") as node:
@@ -67,7 +89,7 @@ def node_port():
         try:
             fcntl.flock(node, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            return wait_ready(int(node.read()))
+            return wait_ready(int(node.read()), paired=paired, expect_transfer=expect_transfer)
 
         settings = NodeSettings.load()
         private_directory(settings.data_dir)
@@ -91,27 +113,33 @@ def node_port():
                 env={**os.environ, "PYINSTALLER_RESET_ENVIRONMENT": "1"},
             )
             try:
-                return wait_ready(port, process)
-            except (TimeoutError, KeyboardInterrupt):
+                return wait_ready(port, process, paired=paired, expect_transfer=expect_transfer)
+            except (RuntimeError, TimeoutError, KeyboardInterrupt):
                 process.terminate()
                 raise
 
 
 def serve(fd):
     settings = NodeSettings.load()
+    executables = bundled_executables()
     try:
-        identity = load_or_create_identity(settings.data_dir)
+        if not executables:
+            identity = load_or_create_identity(settings.data_dir)
+            initialize_database(settings.data_dir / NODE_DATABASE_NAME, "node")
+        with socket.socket(fileno=fd) as listener:
+            port = listener.getsockname()[1]
+            if executables:
+                app = prepare_node(settings, port, **executables)
+            else:
+                app = create_app(port, identity=identity)
+            server = uvicorn.Server(uvicorn.Config(
+                app, loop="asyncio", http="h11", ws="none", proxy_headers=False,
+                log_config=None, access_log=False,
+            ))
+            server.run(sockets=[listener])
+            return 0 if server.started else 1
     except IdentityError:
         return EXIT_IDENTITY
-    initialize_database(settings.data_dir / NODE_DATABASE_NAME, "node")
-    with socket.socket(fileno=fd) as listener:
-        app = create_app(listener.getsockname()[1], identity=identity)
-        server = uvicorn.Server(uvicorn.Config(
-            app, loop="asyncio", http="h11", ws="none", proxy_headers=False,
-            log_config=None, access_log=False,
-        ))
-        server.run(sockets=[listener])
-        return 0 if server.started else 1
 
 
 def terminal_menu():
@@ -127,15 +155,17 @@ def terminal_menu():
             if choice == "1":
                 subprocess.run(["/usr/bin/open", url], check=True)
             else:
-                print(f"Starter đang chạy · {url}", flush=True)
+                print(f"Ratatoss đang chạy · {url}", flush=True)
 
 
 def main(args):
     os.umask(0o077)
     if len(args) == 2 and args[0] == "--node":
         return serve(int(args[1]))
+    if args[:1] == ["--cli"]:
+        return run_cli(args[1:] or ["--help"], **bundled_executables())
     if args not in ([], ["--status"], ["--terminal"]):
-        print("Ratatoss [--status | --terminal]", file=sys.stderr)
+        print("Ratatoss [--status | --terminal | --cli [command ...]]", file=sys.stderr)
         return 2
     try:
         if args == ["--terminal"]:

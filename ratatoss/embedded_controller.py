@@ -219,6 +219,19 @@ class EmbeddedRuntime(ControllerRuntime):
                 return row["device_id"]
         return None
 
+    @staticmethod
+    def _recent_receipts(registry):
+        return registry.db.execute(
+            "SELECT job_id, target_device_id FROM receipts WHERE verified_at_ms >= ?",
+            (registry.now_ms - HEARTBEAT_TIMEOUT_MS,),
+        )
+
+    def has_recent_receipts(self):
+        if not self.database.is_file():
+            return False
+        with self.transaction(write=False) as registry:
+            return self._recent_receipts(registry).fetchone() is not None
+
     def dial_keys(self):
         with self.transaction(write=False) as registry:
             keys = set()
@@ -238,11 +251,8 @@ class EmbeddedRuntime(ControllerRuntime):
                             for device, data in authority["pending"].items() if device in allowed)
             # A recently verified peer may already have unpaired. Keep its path
             # available briefly for the receipt response, even after the job closes.
-            for receipt in registry.rows(
-                "SELECT job_id, target_device_id FROM receipts WHERE verified_at_ms >= ?",
-                (registry.now_ms - HEARTBEAT_TIMEOUT_MS,),
-            ):
-                member = self._receipt_member(receipt["job_id"], receipt["target_device_id"])
+            for job_id, target_id in self._recent_receipts(registry):
+                member = self._receipt_member(job_id, target_id)
                 if member is not None:
                     keys.add(member["dial_public_key"])
             return keys

@@ -3,7 +3,6 @@
 import asyncio
 import json
 import logging
-import os
 import socket
 import time
 from contextlib import closing, suppress
@@ -22,10 +21,11 @@ from .node_config import Credentials, DEFAULT_MAX_SOURCE_BYTES, LinkBudget, Node
 from .pair_store import get_pair, list_pairs
 from .pairing import PairingError, display_name_of
 from .store import NodeStore
-from .transport import DIRECT_ONLY_WINDOWS_X64_SHA256, sha256_file
+from .transport import direct_only_sha256, sha256_file
 
 LOGGER = logging.getLogger(__name__)
 BATCH_SIZE = 8 * 1024**2
+CONTROLLER_IDLE_S = 8
 # Conservative planning inputs, not telemetry or goodput measurements.
 LINK_BUDGET = LinkBudget(1_000_000, 30_000, 5_000, 10_000, 180_000)
 
@@ -34,13 +34,13 @@ def from_installation(data_dir, pairing, direct_croc):
     links = {}
     direct_croc = Path(direct_croc) if direct_croc is not None else None
     usable = False
-    if os.name == "nt" and direct_croc is not None:
+    if (pin := direct_only_sha256()) and direct_croc is not None:
         with suppress(OSError):
-            usable = sha256_file(direct_croc) == DIRECT_ONLY_WINDOWS_X64_SHA256
+            usable = sha256_file(direct_croc) == pin
     if usable:
         relay = pairing.channel.relay
         links["direct"] = RelayLink(LINK_BUDGET, relay, None, "derp", True)
-        links["relay"] = RelayLink(LINK_BUDGET, relay, None)
+        links["relay"] = RelayLink(LINK_BUDGET, relay, None, public_relay=True)
     config = NodeConfig("", croc_executable=pairing.channel.executable, links=links,
                         direct_only_executable=direct_croc)
     return PairedNode(NodeStore(data_dir), pairing, config.budgets(),
@@ -393,7 +393,11 @@ class PairedNode:
         open_sources = [job for job in jobs if not job["closed"] and self.source.owns_job(job)]
         open_targets = [job for job in jobs if not job["closed"] and job["role"] == "TARGET"
                         and job["consent"] == "ACCEPT"]
-        if open_sources:
+        # The sender can reboot after committing a receipt but before the
+        # recipient sees the response. Restore its replay path while it is recent.
+        if open_sources or (
+            self._controller is None and await asyncio.to_thread(self.runtime.has_recent_receipts)
+        ):
             async with self._submit:
                 await self._ensure_controller()
                 for job in open_sources:
@@ -407,10 +411,10 @@ class PairedNode:
                 self._idle_since = None
         elif self._controller is not None:
             self._idle_since = self._idle_since or time.monotonic()
-            if time.monotonic() - self._idle_since >= 8:
+            if time.monotonic() - self._idle_since >= CONTROLLER_IDLE_S:
                 async with self._submit:
                     latest = await asyncio.to_thread(self.source._open_jobs)
-                    if not latest:
+                    if not latest and not await asyncio.to_thread(self.runtime.has_recent_receipts):
                         await self._stop_controller()
         await asyncio.gather(self.source.tick(), *(self._run_target(job) for job in open_targets),
                              *(self._discover(pair) for pair in await asyncio.to_thread(self.pairs)))
@@ -442,7 +446,7 @@ class PairedNode:
 
     async def create_job(self, path, targets):
         if "direct" not in self.budgets:
-            raise AgentError("PAIRING_UNAVAILABLE", status=503)
+            raise AgentError("TRANSPORT_UNAVAILABLE", "Máy này chưa có bộ truyền tệp Croc.", 503)
         pairs = {pair.device_id for pair in await asyncio.to_thread(self.pairs) if pair.state == "ACTIVE"}
         if not set(targets) <= pairs:
             raise AgentError("NOT_PAIRED", status=409)
@@ -472,7 +476,7 @@ class PairedNode:
 
     async def decide_offer(self, offer_id, decision, allow_forward):
         if decision == "ACCEPT" and "direct" not in self.budgets:
-            raise AgentError("PAIRING_UNAVAILABLE", status=503)
+            raise AgentError("TRANSPORT_UNAVAILABLE", "Máy này chưa có bộ truyền tệp Croc.", 503)
         async with self._decisions:
             agent, job = await self._offer_agent(offer_id)
             if job is not None and job["consent"] == "ACCEPT" and decision == "ACCEPT":

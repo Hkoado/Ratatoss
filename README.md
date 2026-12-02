@@ -6,6 +6,10 @@ Ratatoss là dự án phân phối một tệp cho nhiều người nhận. Thi�
 
 Bản khởi đầu chạy được gồm công cụ tạo và kiểm tra manifest SHA-256, giao diện tiếng Việt chỉ đọc trên loopback, lệnh khởi tạo hai cơ sở dữ liệu SQLite riêng và hợp đồng Python cho lớp truyền tải. Croc, tạo job, mời thiết bị, điều phối và tiếp tục truyền sau gián đoạn đang ở giai đoạn thiết kế. Chưa có kết quả benchmark.
 
+## Cài trên macOS
+
+Bộ cài Full cho Apple Silicon có giao diện ghép và truyền tệp, CLI và tài nguyên để chạy controller HTTPS. Xem [cách cài và dựng DMG](packaging/macos/README.md#bản-full).
+
 ## Chạy trên PowerShell
 
 Cần Python 3.11 trở lên. Mở PowerShell tại thư mục chứa `pyproject.toml`.
