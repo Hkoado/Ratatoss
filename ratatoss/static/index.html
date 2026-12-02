@@ -61,8 +61,14 @@
       <span class="topbar-device" id="ten-node">Node cục bộ</span>
       <span class="topbar-identity" id="ma-nhan-dien" title="Mã nhận diện của máy này. Mã chỉ để nhận ra thiết bị, không cấp quyền." hidden></span>
       <p id="trang-thai" class="rt-status" role="status" aria-live="polite">Đang kết nối Node.</p>
-      <button class="rt-button" id="doi-giao-dien" type="button" aria-pressed="false"
-              title="Bật để dùng giao diện tối đen–cam. Tắt để về giao diện sáng mặc định.">Giao diện tối</button>
+      <button class="rt-switch-control" id="doi-giao-dien" type="button" role="switch" aria-checked="false"
+              title="Bật để dùng giao diện tối đen–cam. Tắt để về giao diện sáng mặc định.">
+        <svg class="rt-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+          <path d="M20.2 15.6A9 9 0 0 1 8.4 3.8 9 9 0 1 0 20.2 15.6Z"></path>
+        </svg>
+        <span>Giao diện tối</span>
+        <span class="rt-switch" aria-hidden="true"></span>
+      </button>
     </header>
     <aside id="nhan-demo" class="demo-bar" aria-label="Điều khiển mô phỏng" hidden>
       <strong class="rt-transfer-demo" id="demo-label"></strong>

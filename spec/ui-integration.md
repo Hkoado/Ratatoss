@@ -16,7 +16,7 @@ Dùng runtime và điểm vào hiện tại của dự án cho đến khi có qu
 ## Giao diện Node
 
 Trang chính dùng nền sáng và điểm nhấn cam từ UI Kit và cập nhật từ `GET /api/state`.
-Nút **Giao diện tối** trên topbar chuyển sang thiết kế đen–cam (#95) và bấm lại để về nền sáng mặc định.
+Thanh gạt **Giao diện tối** trên topbar theo mẫu `.switch` 38×22 của [UI Kit](ui-kit/docs/COMPONENT_DIMENSIONS.md). Bật để chuyển sang thiết kế đen–cam (#95), tắt để về nền sáng mặc định. Thanh gạt dùng `role="switch"` và `aria-checked`, nên bàn phím và trình đọc màn hình đều thao tác được.
 Lựa chọn lưu trong `localStorage` của trình duyệt. [theme-init.js](../ratatoss/static/theme-init.js) áp dụng lựa chọn trong `<head>` trước khi trang vẽ, nên không nháy màu. Tệp này nạp từ cùng origin vì CSP chỉ cho `script-src 'self'`.
 Tổng quan hiển thị số liệu từ snapshot, danh sách thiết bị đã ghép và tiến độ của lượt truyền đầu danh sách.
 

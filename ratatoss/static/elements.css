@@ -169,6 +169,62 @@ h2 { font-size: var(--rt-font-xl); }
   cursor: default;
 }
 
+/* Toggle switch from UI Kit v1.2 (.switch, 38×22, knob 16). The visual track
+   sits inside a labelled button with role="switch" that keeps the touch target. */
+.rt-switch-control {
+  display: inline-flex;
+  flex: none;
+  min-height: var(--rt-control-touch-target);
+  gap: var(--rt-space-2);
+  align-items: center;
+  padding: 0 var(--rt-space-2);
+  border: 0;
+  border-radius: var(--rt-radius-md);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--rt-font-md);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rt-switch-control:hover,
+.rt-switch-control[aria-checked="true"] { color: var(--text); }
+
+.rt-switch {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: var(--rt-switch-width);
+  height: var(--rt-switch-height);
+  padding: 3px;
+  border-radius: var(--rt-radius-pill);
+  background: var(--stroke-strong);
+  transition: background var(--rt-motion-normal) var(--rt-easing-standard);
+}
+
+.rt-switch::after {
+  content: "";
+  display: block;
+  width: var(--rt-switch-knob);
+  height: var(--rt-switch-knob);
+  border-radius: 50%;
+  background: var(--rt-light-0);
+  transition: transform var(--rt-motion-normal) var(--rt-easing-standard);
+}
+
+[aria-checked="true"] > .rt-switch { background: var(--rt-brand-500); }
+
+[aria-checked="true"] > .rt-switch::after {
+  transform: translateX(calc(var(--rt-switch-width) - var(--rt-switch-knob) - 6px));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rt-switch,
+  .rt-switch::after { transition: none; }
+}
+
 .rt-hint {
   color: var(--muted);
   font-size: var(--rt-font-lg);

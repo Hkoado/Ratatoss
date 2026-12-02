@@ -37,14 +37,18 @@
   font-size: var(--rt-font-xl);
 }
 
+/* UI Kit .pill.amber: rounded chip on the soft orange surface, no outline. */
 .rt-transfer-demo {
-  padding: 0 var(--rt-space-2);
-  border: var(--rt-border-width) solid var(--rt-accent-on-surface);
-  border-radius: var(--rt-radius-md);
+  display: inline-flex;
+  align-items: center;
+  padding: var(--rt-space-1) var(--rt-space-3);
+  border-radius: var(--rt-radius-pill);
   background: var(--orbon);
   color: var(--rt-accent-on-surface);
-  font-size: var(--rt-font-md);
-  font-weight: 700;
+  font-size: var(--rt-font-xs);
+  font-weight: 750;
+  letter-spacing: .03em;
+  white-space: nowrap;
 }
 
 .rt-transfer-preview-grid {
