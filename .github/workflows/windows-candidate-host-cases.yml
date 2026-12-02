@@ -1,0 +1,73 @@
+name: Vòng đời bộ cài Windows (#125)
+
+on:
+  push:
+    branches: ['test/#125-windows-host-cases']
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  lifecycle:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5
+        with:
+          ref: ddf7787ff1a3a103b3705bad35044e01775acafe
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          run-id: 46801886813
+          github-token: ${{ github.token }}
+          name: ratatoss-windows-paired-installer
+          path: ${{ runner.temp }}/candidate
+      - name: Kiểm cài đặt, cổng bận, Terminal và giữ danh tính
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $expectedSha = '57a6f0a114f6d895a570ca6ae0c29401e6098451a2234607f26263de4713c2b0'
+          $candidate = Join-Path $env:RUNNER_TEMP candidate
+          $work = Join-Path $env:RUNNER_TEMP candidate-host-cases
+          $revision = Get-Content (Join-Path $candidate revision.json) -Raw | ConvertFrom-Json
+          $head = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0 -or $revision.source_commit -ne $head -or $revision.installer_sha256 -ne $expectedSha) {
+            throw 'The candidate does not match the pinned revision and digest'
+          }
+          $installer = Join-Path $candidate Ratatoss-Setup-0.1.0-win-x64.exe
+          if ((Get-FileHash -Algorithm SHA256 $installer).Hash -ne $expectedSha) {
+            throw 'The downloaded installer differs from the pinned SHA-256'
+          }
+          $manifest = Join-Path $candidate Ratatoss-Setup-0.1.0-win-x64.manifest.json
+          & ./bench/artifacts/release-preflight/host-cases.ps1 -Setup $installer -Work $work -Manifest $manifest | Out-Null
+          $report = Get-Content (Join-Path $work host-cases.json) -Raw | ConvertFrom-Json
+          if ($report.error) { throw "Host cases failed: $($report.error)" }
+          if (!$report.installer.matches_manifest -or $report.install_exit -ne 0 -or
+              @($report.files).Count -ne 5 -or @($report.shortcuts -like '*(in install dir: True)').Count -ne 2) {
+            throw 'The installer files or shortcuts check failed'
+          }
+          $port = $report.busy_port
+          if (!$port.port_is_not_8765 -or !$port.second_open_same_port -or $port.listeners -ne 1 -or
+              $port.health -ne '200' -or $port.host_8765 -ne '403' -or $port.origin_8765 -ne '403') {
+            throw 'The busy port or loopback checks failed'
+          }
+          $terminal = $report.terminal_menu
+          if ($terminal.exit -ne 0 -or !$terminal.started_node_and_showed_url -or !$terminal.reported_stopped -or
+              $terminal.node_processes_after_stop -ne 0 -or !$terminal.port_closed_after_stop -or !$terminal.restart_keeps_identity) {
+            throw 'The Terminal lifecycle checks failed'
+          }
+          $removed = $report.uninstall
+          if ($report.upgrade_exit -ne 0 -or !$report.upgrade_keeps_identity -or
+              !$removed.binaries_removed -or !$removed.shortcuts_removed -or !$removed.identity_file_kept -or !$removed.data_dir_kept -or
+              $report.reinstall_exit -ne 0 -or !$report.reinstall_keeps_identity) {
+            throw 'The upgrade, removal or reinstallation checks failed'
+          }
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22964f4752f3646cd9
+        if: ${{ !cancelled() }}
+        with:
+          name: ratatoss-windows-candidate-host-cases
+          retention-days: 30
+          if-no-files-found: warn
+          path: ${{ runner.temp }}/candidate-host-cases/host-cases.json
