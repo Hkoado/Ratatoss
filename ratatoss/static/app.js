@@ -13,8 +13,11 @@
   let csrf = null;
   let peersKey = "";
   let lastState = null;
+  let lastDirectState = null;
+  let nodeReachable = null;
   let identity = null;
   let flow = null;
+  let unreadNotifications = 0;
 
   const $ = (id) => document.getElementById(id);
 
@@ -28,6 +31,168 @@
   function say(text) {
     const status = $("trang-thai");
     if (status.textContent !== text) status.textContent = text;
+  }
+
+  const notificationKinds = {
+    send: { label: "Gửi tệp", destination: "#tien-do" },
+    receive: { label: "Nhận tệp", destination: "#nhan" },
+    connection: { label: "Kết nối", destination: "#thiet-bi" },
+  };
+  const notificationLimit = 30;
+  const notificationTime = new Intl.DateTimeFormat("vi-VN", { hour: "2-digit", minute: "2-digit" });
+
+  function setUnreadNotifications(count) {
+    unreadNotifications = count;
+    const badge = $("so-thong-bao");
+    badge.hidden = count === 0;
+    badge.textContent = String(count);
+    $("mo-thong-bao").setAttribute("aria-label", count ? `Thông báo (${count} chưa đọc)` : "Thông báo");
+  }
+
+  function notify(kind, title, detail, destination = notificationKinds[kind].destination) {
+    const list = $("danh-sach-thong-bao");
+    const item = element("li");
+    const link = element("a");
+    link.href = destination;
+    const now = new Date();
+    const time = element("time", null, notificationTime.format(now));
+    time.dateTime = now.toISOString();
+    link.append(element("span", "notification-kind", notificationKinds[kind].label),
+      time, element("strong", null, title));
+    if (detail) link.append(element("span", "rt-hint", detail));
+    item.append(link);
+    list.prepend(item);
+    if (list.children.length > notificationLimit) list.lastElementChild.remove();
+    list.hidden = false;
+    $("chua-co-thong-bao").hidden = true;
+    if ($("bang-thong-bao").hidden) setUnreadNotifications(Math.min(unreadNotifications + 1, notificationLimit));
+  }
+
+  function bindNotifications() {
+    const button = $("mo-thong-bao");
+    const panel = $("bang-thong-bao");
+    const setOpen = (open) => {
+      panel.hidden = !open;
+      button.setAttribute("aria-expanded", String(open));
+      if (open) {
+        setUnreadNotifications(0);
+        $("danh-sach-thong-bao").scrollTop = 0;
+      }
+    };
+    const dismissOutside = (event) => {
+      if (!panel.hidden && !button.contains(event.target) && !panel.contains(event.target)) setOpen(false);
+    };
+    button.addEventListener("click", () => setOpen(panel.hidden));
+    document.addEventListener("click", dismissOutside);
+    document.addEventListener("focusin", dismissOutside);
+    document.addEventListener("keydown", (event) => {
+      if (panel.hidden || event.key !== "Escape") return;
+      event.preventDefault();
+      setOpen(false);
+      button.focus();
+    });
+    panel.addEventListener("click", (event) => {
+      const link = event.target.closest("a");
+      if (!link || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+      setOpen(false);
+      if (location.hash === link.hash) showView(true);
+    });
+  }
+
+  function trackNodeConnection(reachable) {
+    if (reachable !== nodeReachable) {
+      if (!reachable) notify("connection", "Mất kết nối với Node");
+      else if (nodeReachable === false) notify("connection", "Đã kết nối lại với Node");
+      nodeReachable = reachable;
+    }
+  }
+
+  const pairNotifications = {
+    CLAIMED: "Cần xác nhận ghép thiết bị",
+    ACTIVE: "Đã ghép thiết bị",
+    REVOKED: "Đã hủy ghép thiết bị",
+    DECLINED: "Yêu cầu ghép bị từ chối",
+    EXPIRED: "Phiên ghép đã hết hạn",
+  };
+
+  function trackPairNotifications(pairs, previous) {
+    const prior = new Map(previous?.map((pair) => [pair.pair_id ?? pair.device_id, pair.state]));
+    for (const pair of pairs) {
+      const oldState = prior.get(pair.pair_id ?? pair.device_id);
+      if (oldState === pair.state) continue;
+      const needsConfirmation = pair.state === "CLAIMED" && !pair.confirmed_by_me;
+      const title = pairNotifications[pair.state];
+      const changed = oldState !== undefined || (previous && pair.state === "ACTIVE");
+      if (title && (pair.state === "CLAIMED" ? needsConfirmation : changed)) {
+        notify("connection", title, pair.peer_name || pair.display_name);
+      }
+    }
+  }
+
+  const transferOutcomes = {
+    partial: "Chỉ một số thiết bị nhận được tệp",
+    no_delivery: "Lượt gửi kết thúc mà chưa giao được tệp",
+    canceled: "Đã hủy lượt gửi",
+    closed: "Lượt nhận đã kết thúc",
+  };
+
+  function trackJobNotifications(job, prior, controller) {
+    const { file_name: fileName, progress } = job;
+    const sending = job.role === "SOURCE";
+    const kind = sending ? "send" : "receive";
+    const outcome = transferOutcomes[progress.outcome];
+    if (progress.file_verified && !prior?.progress.file_verified) {
+      notify(kind, sending ? "Đã gửi tệp thành công" : "Đã nhận và xác minh tệp", fileName, "#tien-do");
+    } else if (!progress.file_verified && outcome && progress.outcome !== prior?.progress.outcome) {
+      notify(kind, outcome, fileName, "#tien-do");
+    } else if (job.error && job.error !== prior?.error) {
+      notify(kind, "Truyền tệp gặp lỗi", `${fileName} · ${friendlyError(job.error)}`, "#tien-do");
+    } else if (progress.reason && progress.reason !== prior?.progress.reason) {
+      notify(kind, "Truyền tệp gặp lỗi", `${fileName} · ${progress.reason}`, "#tien-do");
+    } else if (sending && progress.outcome === "open"
+      && (!prior || (prior.state === "UNPUBLISHED" && job.state !== prior.state))) {
+      notify("send", job.state === "UNPUBLISHED" ? "Đã lưu tệp, đang chờ điều phối" : "Đã tạo lượt gửi", fileName);
+    }
+
+    const connectionIssue = {
+      peer_offline: "Mất kết nối với thiết bị truyền tệp",
+      ...(controller === "local" ? {
+        controller_offline: sending ? "Mất kết nối điều phối lượt gửi" : "Mất kết nối với máy gửi",
+      } : {}),
+    };
+    const connection = progress.connection;
+    const oldConnection = prior?.progress.connection;
+    if (progress.outcome !== "open" || oldConnection === connection) return;
+    if (connectionIssue[connection]) notify("connection", connectionIssue[connection], fileName, "#tien-do");
+    else if (connection === "ok" && connectionIssue[oldConnection]) {
+      notify("connection", "Đã khôi phục kết nối truyền tệp", fileName, "#tien-do");
+    }
+  }
+
+  function trackNotifications(state, previous) {
+    const controller = state.device.controller;
+    const oldController = previous?.device.controller;
+    if (oldController === "online" && controller === "offline") {
+      notify("connection", "Mất kết nối điều phối");
+    } else if (oldController === "offline" && controller === "online") {
+      notify("connection", "Đã kết nối với điều phối");
+    }
+    if (state.mode !== "paired") trackPairNotifications(state.pairs, previous?.pairs);
+
+    const priorOffers = new Map(previous?.offers.map((offer) => [offer.offer_id, offer.state]));
+    for (const offer of state.offers) {
+      const oldState = priorOffers.get(offer.offer_id);
+      if (offer.state === oldState) continue;
+      const title = offer.state === "PENDING" ? "Có lời mời nhận tệp"
+        : oldState === "PENDING" && {
+          EXPIRED: "Lời mời nhận tệp đã hết hạn",
+          REVOKED: "Lời mời nhận tệp đã bị thu hồi",
+        }[offer.state];
+      if (title) notify("receive", title, [offer.file_name, offer.source_name].filter(Boolean).join(" · "));
+    }
+    if (!previous) return;
+    const priorJobs = new Map(previous.jobs.map((job) => [job.job_id, job]));
+    for (const job of state.jobs) trackJobNotifications(job, priorJobs.get(job.job_id), controller);
   }
 
   function showView(moveFocus = false) {
@@ -366,6 +531,7 @@
   }
 
   function render(state) {
+    trackNotifications(state, lastState);
     lastState = state;
     const pairs = state.mode === "paired" ? state.pairs.map((pair) => ({
       ...pair, peer_device_id: pair.device_id, peer_name: pair.display_name,
@@ -381,9 +547,11 @@
   }
 
   async function refresh() {
+    let response;
     try {
-      const response = await request("/api/state", { credentials: "same-origin" });
+      response = await request("/api/state", { credentials: "same-origin" });
       const state = await response.json();
+      trackNodeConnection(response.ok || state?.error?.code === "NODE_NOT_CONFIGURED");
       if (!response.ok) {
         say(state?.error?.message || "Node chưa sẵn sàng.");
       } else {
@@ -394,6 +562,7 @@
         }
       }
     } catch {
+      if (!response?.ok) trackNodeConnection(false);
       say("Không đọc được trạng thái Node.");
     }
     setTimeout(refresh, 1000);
@@ -410,6 +579,19 @@
     CANCELED: "Đã hủy",
   };
   const directTerminal = ["ACTIVE", "REJECTED", "EXPIRED", "FAILED", "CANCELED"];
+
+  function trackDirectNotifications(state) {
+    trackPairNotifications(state.pairs, lastDirectState?.pairs);
+    const session = state.session;
+    const previous = lastDirectState?.session;
+    if (session?.id === previous?.id && session?.status === previous?.status) return;
+    if (session?.status === "CONFIRM" && session.local_decision === "PENDING") {
+      notify("connection", "Cần xác nhận ghép thiết bị", session.peer?.display_name);
+    } else if (lastDirectState && session && directTerminal.includes(session.status)
+      && session.status !== "ACTIVE") {
+      notify("connection", directStatus[session.status], session.peer?.display_name || session.error?.message);
+    }
+  }
 
   function pairingName() {
     const name = $("ten-ghep").value.trim();
@@ -463,6 +645,8 @@
   }
 
   function renderDirect(state) {
+    trackDirectNotifications(state);
+    lastDirectState = state;
     $("ghep-truc-tiep").hidden = false;
     renderDirectSession(state.session);
     const list = $("cap-ghep-truc-tiep");
@@ -500,10 +684,15 @@
   }
 
   async function refreshDirect() {
+    const previous = lastDirectState;
     try {
       const response = await request("/api/device-pairing", { credentials: "same-origin" });
-      if (response.ok) renderDirect(await response.json());
-      else $("ghep-truc-tiep").hidden = true;
+      if (response.ok) {
+        const state = await response.json();
+        if (previous === lastDirectState) renderDirect(state);
+      } else if (previous === lastDirectState) {
+        $("ghep-truc-tiep").hidden = true;
+      }
     } catch {
       // The next poll retries; the main status line reports a stopped Node.
     }
@@ -528,14 +717,16 @@
       ? `${fallback} (mã ${code})` : fallback;
   }
 
-  async function act(operation, done) {
+  async function act(operation, done, onError) {
     const status = $("trang-thai");
     status.dataset.sticky = "1";
     try {
       const result = await operation();
       say(typeof done === "function" ? done(result) : done);
     } catch (error) {
-      say(friendlyError(error.code, `Chưa thực hiện được: ${error.message}`));
+      const message = friendlyError(error.code, `Chưa thực hiện được: ${error.message}`);
+      say(message);
+      onError?.(message);
     }
     setTimeout(() => { status.dataset.sticky = "0"; }, 4000);
   }
@@ -624,7 +815,8 @@
           if (demo) render(demo.snapshot());
           location.hash = "#tien-do";
           return result;
-        }, (result) => result.published ? "Đã tạo lượt gửi." : "Đã lưu tệp · chờ điều phối.");
+        }, (result) => result.published ? "Đã tạo lượt gửi." : "Đã lưu tệp · chờ điều phối.",
+        (message) => notify("send", "Chưa tạo được lượt gửi", `${file.name} · ${message}`, "#gui"));
       } finally {
         input.disabled = false;
         picker.disabled = false;
@@ -635,17 +827,22 @@
     const offers = $("danh-sach-nhan");
     offers.addEventListener("ratatoss:offer-decision", (event) => {
       const { offer_id: offerId, decision, allow_forward: allowForward } = event.detail;
+      const fileName = lastState?.offers.find((offer) => offer.offer_id === offerId)?.file_name;
       pending.set(offerId, { ui: "sending", allow_forward: allowForward });
       if (lastState) renderOffers(lastState.offers);
       post(`/api/offers/${offerId}/decision`, { decision, allow_forward: allowForward })
         .then(() => {
           pending.delete(offerId);
           if (demo) render(demo.snapshot());
-          say(decision === "ACCEPT" ? "Đã chấp nhận lượt gửi." : "Đã từ chối lượt gửi.");
+          const message = decision === "ACCEPT" ? "Đã chấp nhận lượt gửi" : "Đã từ chối lượt gửi";
+          say(`${message}.`);
+          notify("receive", message, fileName);
         })
         .catch((error) => {
-          pending.set(offerId, { ui: "error", allow_forward: allowForward, reason: friendlyError(error.code, "Chưa gửi được quyết định. Hãy thử lại.") });
+          const reason = friendlyError(error.code, "Chưa gửi được quyết định. Hãy thử lại.");
+          pending.set(offerId, { ui: "error", allow_forward: allowForward, reason });
           if (lastState) renderOffers(lastState.offers);
+          notify("receive", "Chưa cập nhật được lời mời nhận tệp", reason);
         });
     });
     offers.addEventListener("ratatoss:offer-withdraw", (event) => {
@@ -655,6 +852,7 @@
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
+    bindNotifications();
     if (demoRequested) {
       $("nhan-demo").hidden = false;
       try {

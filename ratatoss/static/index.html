@@ -62,14 +62,28 @@
       <span class="topbar-device" id="ten-node">Node cục bộ</span>
       <span class="topbar-identity" id="ma-nhan-dien" title="Mã nhận diện của máy này. Mã chỉ để nhận ra thiết bị, không cấp quyền." hidden></span>
       <p id="trang-thai" class="rt-status" role="status" aria-live="polite">Đang kết nối Node.</p>
-      <button class="rt-switch-control" id="doi-giao-dien" type="button" role="switch" aria-checked="false"
-              title="Bật để dùng giao diện tối đen–cam. Tắt để về giao diện sáng mặc định.">
-        <svg class="rt-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
-          <path d="M20.2 15.6A9 9 0 0 1 8.4 3.8 9 9 0 1 0 20.2 15.6Z"></path>
-        </svg>
-        <span>Giao diện tối</span>
-        <span class="rt-switch" aria-hidden="true"></span>
-      </button>
+      <div class="topbar-actions">
+        <button class="rt-button notification-toggle" id="mo-thong-bao" type="button"
+                aria-label="Thông báo" aria-expanded="false" aria-controls="bang-thong-bao" title="Thông báo">
+          <svg class="rt-icon" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9m-8 12a2 2 0 0 0 4 0"></path>
+          </svg>
+          <span class="notification-count" id="so-thong-bao" aria-hidden="true" hidden></span>
+        </button>
+        <section class="notification-panel" id="bang-thong-bao" aria-labelledby="thong-bao-tieu-de" hidden>
+          <h2 id="thong-bao-tieu-de">Thông báo</h2>
+          <p class="rt-hint notification-empty" id="chua-co-thong-bao">Chưa có thông báo.</p>
+          <ul class="notification-list" id="danh-sach-thong-bao" hidden></ul>
+        </section>
+        <button class="rt-switch-control" id="doi-giao-dien" type="button" role="switch" aria-checked="false"
+                title="Bật để dùng giao diện tối đen–cam. Tắt để về giao diện sáng mặc định.">
+          <svg class="rt-icon" width="16" height="16" viewBox="0 0 24 24" aria-hidden="true">
+            <path d="M20.2 15.6A9 9 0 0 1 8.4 3.8 9 9 0 1 0 20.2 15.6Z"></path>
+          </svg>
+          <span>Giao diện tối</span>
+          <span class="rt-switch" aria-hidden="true"></span>
+        </button>
+      </div>
     </header>
     <aside id="nhan-demo" class="demo-bar" aria-label="Điều khiển mô phỏng" hidden>
       <strong class="rt-transfer-demo" id="demo-label"></strong>
