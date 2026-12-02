@@ -6,7 +6,7 @@ on:
       - 'packaging/croc-direct/**'
       - '.github/workflows/croc-direct.yml'
   push:
-    branches: [main]
+    branches: [main, dev]
     paths:
       - 'packaging/croc-direct/**'
       - '.github/workflows/croc-direct.yml'

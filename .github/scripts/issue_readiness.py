@@ -14,6 +14,9 @@ from urllib.request import Request, urlopen
 
 from merge_policy import is_authorized_merger, is_eligible_reviewer
 
+# Integration branch whose merges and artifacts unblock issues.
+BRANCH = os.environ.get("READINESS_BRANCH", "main")
+
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
@@ -191,7 +194,7 @@ def transport_preflight_blocker(root, folder):
 def input_blocker(root, rule):
     for path in rule.get("files", []):
         if repo_file(root, path) is None:
-            return f"missing required file {path} on main"
+            return f"missing required file {path} on {BRANCH}"
     for path, checks in rule.get("reports", {}).items():
         if blocker := report_blocker(root, path, checks):
             return blocker
@@ -256,7 +259,7 @@ def dependency_blocker(github, root, dependency, output, required):
     number = dependency["number"]
     if decision := output.get("decision"):
         if repo_file(root, decision) is None:
-            return f"dependency #{number} needs its adopted decision on main"
+            return f"dependency #{number} needs its adopted decision on {BRANCH}"
         return None
 
     prs = list(github.output_prs(number))
@@ -265,13 +268,13 @@ def dependency_blocker(github, root, dependency, output, required):
     for pr in prs:
         label = f"dependency #{number}, PR #{pr['number']}"
         merger = (pr.get("merged_by") or {}).get("login")
-        if not pr["merged"] or pr["base"]["ref"] != "main" or not is_authorized_merger(merger, github.owner):
-            return f"{label} needs a merge by an authorized account into main"
+        if not pr["merged"] or pr["base"]["ref"] != BRANCH or not is_authorized_merger(merger, github.owner):
+            return f"{label} needs a merge by an authorized account into {BRANCH}"
         merge_sha = github.merge_commit_sha(pr)
         if not merge_sha:
             return f"{label} has no merge commit SHA in GitHub"
         if merge_sha == pr["head"]["sha"] or not main_commit_has_one_parent(root, merge_sha):
-            return f"{label} needs a squash commit in main history"
+            return f"{label} needs a squash commit in {BRANCH} history"
         if not has_approval(pr, github.items(f"/pulls/{pr['number']}/reviews"), github.owner):
             return f"{label} lacks approval on the final PR commit before merge"
         if not has_required_ci(github, pr, required):
@@ -287,7 +290,7 @@ def readiness_blocker(github, root, policy, required, issue):
         return "needs exactly one assignee"
     rule = policy["inputs"].get(str(number))
     if rule is None:
-        return "has no input checks configured on main"
+        return f"has no input checks configured on {BRANCH}"
 
     dependencies = list(github.items(f"/issues/{number}/dependencies/blocked_by"))
     for dependency in dependencies:
@@ -313,14 +316,14 @@ def reconcile(github, root, policy, *, dry_run):
     candidates = list(github.items("/issues", state="open", labels="blocked"))
     if not candidates:
         return
-    rules = github.get("/rules/branches/main")
+    rules = github.get(f"/rules/branches/{BRANCH}")
     required = {(check["context"], check["integration_id"])
                 for rule in rules if rule["type"] == "required_status_checks"
                 for check in rule["parameters"]["required_status_checks"]}
     squash_only = any(rule["type"] == "pull_request"
                       and rule["parameters"]["allowed_merge_methods"] == ["squash"] for rule in rules)
     if not squash_only:
-        raise RuntimeError("Could not verify the squash-only pull request rule on main")
+        raise RuntimeError(f"Could not verify the squash-only pull request rule on {BRANCH}")
     failed = False
     for candidate in candidates:
         if "pull_request" in candidate:
