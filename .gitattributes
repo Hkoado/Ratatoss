@@ -1,31 +1,3 @@
-# Preserve byte-for-byte verification on Windows and other checkouts.
-docs/** -text
-plan/** -text
-spec/governance/originals.sha256.json -text
-spec/governance/verify_originals.py -text
-spec/ui-kit/** -text
 spec/api/examples/sample.txt text eol=lf
-bench/artifacts/r02/*.csv text eol=lf
-bench/artifacts/r02/*.json text eol=lf
-bench/artifacts/r02/**/*.json text eol=lf
-bench/artifacts/r02-32-first/*.csv text eol=lf
-bench/artifacts/r02-32-first/*.json text eol=lf
-bench/artifacts/r02-32-first/**/*.json text eol=lf
-bench/artifacts/r13-preflight/*.json text eol=lf
-bench/artifacts/r13/*.json text eol=lf
-bench/artifacts/r14-preflight/*.json text eol=lf
-bench/artifacts/r14-preflight/wan-runner/*.py text eol=lf
-bench/artifacts/r22-preflight/*.json text eol=lf
-scripts/croc_r02_tap.py text eol=lf
-scripts/croc_r14_rehearsal.py text eol=lf
-scripts/collect_r14_preflight.py text eol=lf
-bench/artifacts/r14-preflight/tailcat/*.json text eol=lf
-bench/artifacts/r14-preflight/tailcat/*.csv text eol=lf
-bench/artifacts/r14-preflight/tailcat/calibration/*.json text eol=lf
-bench/artifacts/r14-preflight/tailcat/runner/*.py text eol=lf
 packaging/croc-direct/patches/*.patch -text -whitespace
-bench/artifacts/release-preflight/** -text
 packaging/croc-direct/ratatoss-link/** text eol=lf
-
-bench/artifacts/r22-preflight/loopback-32mib/*.csv text eol=lf
-bench/artifacts/r22-preflight/loopback-32mib/**/*.json text eol=lf
