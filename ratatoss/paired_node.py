@@ -3,9 +3,11 @@
 import asyncio
 import json
 import logging
+import os
 import socket
 import time
 from contextlib import closing, suppress
+from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -17,6 +19,7 @@ from .database import NODE_DATABASE_NAME, open_database
 from .embedded_controller import CONTROL_PORT, EmbeddedRuntime, profiles_for, write_private_json
 from .job_roster import CredentialPackage, Roster
 from .link import LinkError
+from .manifest import DEFAULT_PIECE_SIZE
 from .node_config import Credentials, DEFAULT_MAX_SOURCE_BYTES, LinkBudget, NodeConfig, RelayLink
 from .pair_store import get_pair, list_pairs
 from .pairing import PairingError, display_name_of
@@ -24,10 +27,38 @@ from .store import NodeStore
 from .transport import direct_only_sha256, sha256_file
 
 LOGGER = logging.getLogger(__name__)
-BATCH_SIZE = 8 * 1024**2
+DEFAULT_BATCH_SIZE = 8 * 1024**2
+
+
+def batch_size_from_env(environ=None):
+    """Read RATATOSS_BATCH_BYTES; it must be a positive multiple of the piece size."""
+    raw = (os.environ if environ is None else environ).get("RATATOSS_BATCH_BYTES")
+    if raw is None or raw == "":
+        return DEFAULT_BATCH_SIZE
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError("RATATOSS_BATCH_BYTES must be an integer") from None
+    if value <= 0 or value % DEFAULT_PIECE_SIZE:
+        raise ValueError("RATATOSS_BATCH_BYTES must be a positive multiple of the piece size")
+    return value
+
+
+def link_budget_for(batch_size):
+    """Conservative planning inputs, not telemetry or goodput measurements.
+
+    The adapter timeout grows with the batch so the same minimum goodput assumption
+    admits larger batches instead of rejecting them before Croc starts.
+    """
+    min_goodput_bps, setup_ms, verify_ms, margin_ms = 1_000_000, 30_000, 5_000, 10_000
+    transfer_ms = (batch_size * 8 * 1000 + min_goodput_bps - 1) // min_goodput_bps
+    timeout_ms = max(180_000, transfer_ms + setup_ms + verify_ms + margin_ms)
+    return LinkBudget(min_goodput_bps, setup_ms, verify_ms, margin_ms, timeout_ms)
+
+
+BATCH_SIZE = batch_size_from_env()
 CONTROLLER_IDLE_S = 8
-# Conservative planning inputs, not telemetry or goodput measurements.
-LINK_BUDGET = LinkBudget(1_000_000, 30_000, 5_000, 10_000, 180_000)
+LINK_BUDGET = link_budget_for(BATCH_SIZE)
 
 
 def from_installation(data_dir, pairing, direct_croc):
@@ -59,6 +90,13 @@ class PairedAgent(NodeAgent):
         self.peer_id = None
         self.consent_lock = asyncio.Lock()
         self.credentials = Credentials(node.pairing.identity.device_id, "", node.display_name())
+
+    def _budget_for(self, link, batch_bytes):
+        # The manifest fixes the batch size, so size the timeout for this batch instead of
+        # for this node's own setting; a receiver must accept what the sender planned.
+        budget = self.budgets[link]
+        needed = link_budget_for(batch_bytes).adapter_timeout_ms
+        return replace(budget, adapter_timeout_ms=needed) if needed > budget.adapter_timeout_ms else budget
 
     def owns_job(self, job):
         if self.role == "TARGET":

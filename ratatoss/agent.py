@@ -455,9 +455,12 @@ class NodeAgent:
             await self._call("POST", f"/v1/assignments/{assignment_id}/fail", body={"code": code},
                              key=str(uuid4()))
 
+    def _budget_for(self, link: str, batch_bytes: int):
+        return self.budgets[link]
+
     def _check_budget(self, worker: Worker, batch_bytes: int) -> float:
         """Return the adapter timeout in seconds or fail before spawning Croc."""
-        budget = self.budgets[worker.link]
+        budget = self._budget_for(worker.link, batch_bytes)
         now = self.clock()
         remaining_lease_ms = max(0, math.floor((worker.lease_deadline - now) * 1000))
         result = budget.evaluate(batch_bytes, remaining_lease_ms=remaining_lease_ms,
