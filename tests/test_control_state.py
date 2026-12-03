@@ -186,6 +186,15 @@ class ControlStateTests(ControllerFixture):
             self.assertEqual(schedule.relay_proposal(*args, job["job_id"], self.target)["relay_profile"], "relay-b")
             self.assertEqual(schedule.confirm_relay(*consent, "relay-a"), recorded)
 
+    def prepare_relay_fallback(self, registry):
+        job = self.prepare(registry)
+        route = (self.source, self.target)
+        fixed = schedule.FixedSchedule(
+            {route: "direct"}, {"direct": 2, "relay": 2}, 4,
+            relay_links=frozenset({"relay"}), relay_routes={route: "relay"},
+        )
+        return job, (registry, fixed, {link: self.profile for link in fixed.link_slots})
+
     def test_direct_pause_counts_only_path_failures_on_the_same_route(self):
         routes = {(self.source, self.target): "direct", (self.peer, self.target): "direct"}
         fixed = schedule.FixedSchedule(routes, {"direct": 2, "relay": 2}, 4,
@@ -204,12 +213,12 @@ class ControlStateTests(ControllerFixture):
             def proposal():
                 return schedule.relay_proposal(*args, job["job_id"], self.target)
 
-            for code in ("NO_SPACE", "NO_SLOT", "CORRUPT", "DIRECT_PATH_UNAVAILABLE"):
+            for code in ("NO_SPACE", "NO_SLOT", "CORRUPT", "TRANSPORT_TIMEOUT"):
                 for _ in range(schedule.DIRECT_ATTEMPTS):
                     self.assertIsNone(proposal())
                     assignment, = schedule.issue_assignments(*args)
                     leases.fail(registry, self.target, assignment, code)
-            self.assertEqual(proposal()["reason"], "DIRECT_PATH_UNAVAILABLE")
+            self.assertEqual(proposal()["reason"], "TRANSPORT_TIMEOUT")
             self.assertEqual(schedule.issue_assignments(*args), [])
             self.reconcile(registry, self.peer, job, [0])
             self.assertIsNone(proposal())
@@ -225,6 +234,83 @@ class ControlStateTests(ControllerFixture):
             self.assert_status(409, schedule.confirm_relay, *args, self.target,
                                job["offers"][0]["offer_id"], "relay")
             self.assertEqual(len(schedule.issue_assignments(*args)), 1)
+
+    def test_one_direct_path_unavailable_failure_offers_relay_and_requires_confirmation(self):
+        with self.transaction() as registry:
+            job, args = self.prepare_relay_fallback(registry)
+            assignment, = schedule.issue_assignments(*args)
+            leases.fail(registry, self.target, assignment, "DIRECT_PATH_UNAVAILABLE")
+            self.assertEqual(schedule.relay_proposal(*args, job["job_id"], self.target), {
+                "relay_profile": "relay", "reason": "DIRECT_PATH_UNAVAILABLE", "confirmed": False,
+            })
+            self.assertEqual(schedule.issue_assignments(*args), [])
+
+            schedule.confirm_relay(*args, self.target, job["offers"][0]["offer_id"], "relay")
+            relay, = schedule.issue_assignments(*args)
+            self.assertEqual(registry.row(
+                "SELECT relay_profile FROM assignments WHERE assignment_id = ?", (relay,),
+            )["relay_profile"], "relay")
+
+    def test_direct_path_unavailable_is_retried_when_cooldown_expires(self):
+        with self.transaction() as registry:
+            job, args = self.prepare_relay_fallback(registry)
+            assignment, = schedule.issue_assignments(*args)
+            leases.fail(registry, self.target, assignment, "DIRECT_PATH_UNAVAILABLE")
+            self.assertIsNotNone(schedule.relay_proposal(*args, job["job_id"], self.target))
+
+            registry.now_ms += schedule.DIRECT_RETRY_MS
+            for device in (self.source, self.target):
+                self.connect(registry, device)
+                self.reconcile(registry, device, job, [0] if device == self.source else [])
+
+            self.assertIsNone(schedule.relay_proposal(*args, job["job_id"], self.target))
+            retry, = schedule.issue_assignments(*args)
+            self.assertEqual(registry.row(
+                "SELECT relay_profile FROM assignments WHERE assignment_id = ?", (retry,),
+            )["relay_profile"], "direct")
+
+    def test_transient_direct_failures_require_three_consecutive_attempts(self):
+        with self.transaction() as registry:
+            job, args = self.prepare_relay_fallback(registry)
+            for _ in range(schedule.DIRECT_ATTEMPTS - 1):
+                assignment, = schedule.issue_assignments(*args)
+                leases.fail(registry, self.target, assignment, "TRANSPORT_TIMEOUT")
+                self.assertIsNone(schedule.relay_proposal(*args, job["job_id"], self.target))
+
+            assignment, = schedule.issue_assignments(*args)
+            short = leases.LeaseProfile(100_000_000, 0, 0, 0, 1000, 1000)
+            leases.ready(registry, self.target, assignment, self.codes, {"direct": short})
+            registry.now_ms += short.lease_ms
+            leases.maintain_leases(registry)
+            self.assertEqual(schedule.relay_proposal(*args, job["job_id"], self.target)["reason"],
+                             "LEASE_EXPIRED")
+
+    def test_direct_path_unavailable_offers_relay_after_an_earlier_timeout(self):
+        with self.transaction() as registry:
+            job, args = self.prepare_relay_fallback(registry)
+            first, = schedule.issue_assignments(*args)
+            leases.fail(registry, self.target, first, "TRANSPORT_TIMEOUT")
+            self.assertIsNone(schedule.relay_proposal(*args, job["job_id"], self.target))
+
+            registry.now_ms += 1
+            second, = schedule.issue_assignments(*args)
+            leases.fail(registry, self.target, second, "DIRECT_PATH_UNAVAILABLE")
+            self.assertEqual(schedule.relay_proposal(*args, job["job_id"], self.target)["reason"],
+                             "DIRECT_PATH_UNAVAILABLE")
+
+    def test_newer_no_space_failure_clears_direct_path_pause(self):
+        parts = (*self.manifest.batches, Segment(1, 1, 1, sha256(b"b").hexdigest()))
+        self.manifest = Manifest("payload.bin", 2, 1, 1, sha256(b"ab").hexdigest(), parts, parts)
+        with self.transaction() as registry:
+            job, args = self.prepare_relay_fallback(registry)
+            self.reconcile(registry, self.source, job, [0, 1])
+            first, second = schedule.issue_assignments(*args)
+            leases.fail(registry, self.target, first, "DIRECT_PATH_UNAVAILABLE")
+            self.assertIsNotNone(schedule.relay_proposal(*args, job["job_id"], self.target))
+
+            registry.now_ms += 1
+            leases.fail(registry, self.target, second, "NO_SPACE")
+            self.assertIsNone(schedule.relay_proposal(*args, job["job_id"], self.target))
 
     def test_wrong_digest_and_expiry_are_distinct(self):
         with self.transaction() as registry:

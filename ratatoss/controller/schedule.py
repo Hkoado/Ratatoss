@@ -12,11 +12,13 @@ from .plars_policy import fixed_gateway, may_forward
 from .registry import HEARTBEAT_TIMEOUT_MS, Registry, RegistryError, online, utc
 
 PREPARE_LEASE_MS = 30_000
-# After this many consecutive direct failures on a route, pause direct attempts
-# for DIRECT_RETRY_MS and offer the target a relay if one is configured.
+# Pause direct attempts for DIRECT_RETRY_MS on a fast failure or after
+# DIRECT_ATTEMPTS consecutive path failures, and offer a relay if configured.
 DIRECT_ATTEMPTS = 3
 DIRECT_RETRY_MS = 60_000
 DIRECT_FAILURES = {"DIRECT_PATH_UNAVAILABLE", "TRANSPORT_TIMEOUT", "LEASE_EXPIRED"}
+# A failure that a retry will not fix pauses the direct path at once.
+FAST_DIRECT_FAILURES = frozenset({"DIRECT_PATH_UNAVAILABLE"})
 
 
 @dataclass(frozen=True)
@@ -189,10 +191,12 @@ class _RouteChooser:
                 (*key, DIRECT_ATTEMPTS),
             )
             reason = None
-            if (len(rows) == DIRECT_ATTEMPTS
-                    and self.registry.now_ms - rows[0]["closed_at_ms"] < DIRECT_RETRY_MS
-                    and all(row["code"] in DIRECT_FAILURES for row in rows)):
-                reason = rows[0]["code"]
+            if rows and self.registry.now_ms - rows[0]["closed_at_ms"] < DIRECT_RETRY_MS:
+                latest_code = rows[0]["code"]
+                if latest_code in FAST_DIRECT_FAILURES:
+                    reason = latest_code
+                elif len(rows) == DIRECT_ATTEMPTS and all(row["code"] in DIRECT_FAILURES for row in rows):
+                    reason = latest_code
             self._pauses[key] = reason
         return self._pauses[key]
 
@@ -258,7 +262,8 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
     """Return the relay offer shown only to an affected target, or None.
 
     A target sees it when it still misses batches, a relay link can reach it
-    and no direct path is usable or the latest direct attempts all failed.
+    and its direct paths are unavailable or paused. One decisive failure
+    or a run of consecutive path failures can pause a direct path.
     """
     offer = registry.row(
         "SELECT o.offer_id, o.state, j.state AS job_state FROM offers o JOIN jobs j USING (job_id) "
