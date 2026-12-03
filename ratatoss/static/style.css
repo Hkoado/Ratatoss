@@ -284,6 +284,12 @@
 
 .demo-control select { max-width: 100%; }
 
+/* Required field left empty: red border and a message under the field. */
+.field-required { color: var(--rt-transfer-danger); }
+.rt-input[aria-invalid="true"] { border-color: var(--rt-transfer-danger); }
+.rt-input[aria-invalid="true"]:focus-visible { outline-color: var(--rt-transfer-danger); }
+.field-error { margin: 0; color: var(--rt-transfer-danger); font-size: var(--rt-font-md); font-weight: 400; }
+
 /* Pairing progress: shows the other machine is working instead of a static line. */
 .pair-steps {
   display: grid;
@@ -349,6 +355,10 @@
 
 .pair-progress-body { display: grid; gap: 2px; min-width: 0; }
 .pair-progress-detail { color: var(--muted); font-size: var(--rt-font-md); }
+
+.pair-code-row { display: flex; align-items: stretch; gap: var(--rt-space-2); min-width: 0; }
+.pair-code-row > .rt-code { display: flex; flex: 1; align-items: center; min-width: 0; }
+.pair-copy { display: inline-flex; flex: none; align-items: center; gap: var(--rt-space-2); }
 
 .pair-timer { color: var(--muted); font-size: var(--rt-font-md); font-variant-numeric: tabular-nums; }
 

@@ -306,6 +306,8 @@
     "circle-check": '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
     "circle-alert": '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
+      + '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   };
 
   function icon(name, size = 18, className = "") {
@@ -358,6 +360,50 @@
     return steps;
   }
 
+  async function copyText(text) {
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        return;
+      } catch {
+        // Fall back to a hidden textarea when the Clipboard API is blocked.
+      }
+    }
+    const area = element("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.opacity = "0";
+    document.body.append(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    if (!copied) throw new Error("Trình duyệt chặn sao chép.");
+  }
+
+  // A pairing code with a copy button next to it, so the code can be pasted to the other machine.
+  function pairCode(code) {
+    const row = element("div", "pair-code-row");
+    const button = element("button", "rt-button pair-copy");
+    button.type = "button";
+    const label = element("span", null, "Sao chép");
+    button.append(icon("copy", 16), label);
+    button.setAttribute("aria-label", "Sao chép mã ghép");
+    let reset;
+    button.addEventListener("click", () => act(async () => {
+      await copyText(code);
+      button.replaceChildren(icon("check", 16), label);
+      label.textContent = "Đã sao chép";
+      clearTimeout(reset);
+      reset = setTimeout(() => {
+        button.replaceChildren(icon("copy", 16), label);
+        label.textContent = "Sao chép";
+      }, 2000);
+    }, "Đã sao chép mã ghép."));
+    row.append(element("code", "rt-code", code), button);
+    return row;
+  }
+
   function remaining(expiresAtMs) {
     const seconds = Math.max(0, Math.ceil((expiresAtMs - Date.now()) / 1000));
     return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
@@ -393,7 +439,7 @@
       if (pair.state !== "ACTIVE") item.append(pairSteps(step));
       item.append(progress);
       if (pair.pair_code) {
-        item.append(element("p", null, "Mã ghép gửi cho máy kia:"), element("code", "rt-code", pair.pair_code));
+        item.append(element("p", null, "Mã ghép gửi cho máy kia:"), pairCode(pair.pair_code));
       }
       if (pair.state === "CLAIMED") {
         item.append(element("p", null, `Mã đối chiếu: ${pair.comparison_code}`));
@@ -709,9 +755,24 @@
     }
   }
 
+  // The device name is required before opening or joining a session: flag the field in red,
+  // say why next to it and move focus there instead of only failing in the status line.
+  function setNameError(show) {
+    const input = $("ten-ghep");
+    $("ten-ghep-loi").hidden = !show;
+    if (show) input.setAttribute("aria-invalid", "true");
+    else input.removeAttribute("aria-invalid");
+  }
+
   function pairingName() {
-    const name = $("ten-ghep").value.trim();
-    if (!name) throw new Error("Nhập tên thiết bị này trước.");
+    const input = $("ten-ghep");
+    const name = input.value.trim();
+    if (!name) {
+      setNameError(true);
+      input.focus();
+      throw new Error("Nhập tên thiết bị này trước.");
+    }
+    setNameError(false);
     return name;
   }
 
@@ -770,7 +831,7 @@
     if (session.code) {
       const countdown = element("span", "pair-timer", `Mã hết hạn sau ${remaining(session.expires_at_ms)}`);
       countdown.setAttribute("role", "timer");
-      box.append(element("p", null, "Gửi mã này cho máy kia:"), element("code", "rt-code", session.code), countdown);
+      box.append(element("p", null, "Gửi mã này cho máy kia:"), pairCode(session.code), countdown);
     }
     if (session.peer) {
       const facts = element("dl", "rt-facts");
@@ -935,6 +996,9 @@
       act(() => withBusy(event.submitter, () => post("/api/pairs/claim", { pair_code: form.get("pair_code") })),
         "Đã nhập mã ghép.");
       event.target.reset();
+    });
+    $("ten-ghep").addEventListener("input", (event) => {
+      if (event.target.value.trim()) setNameError(false);
     });
     $("tao-ma-ghep").addEventListener("click", (event) => {
       const button = event.currentTarget;
