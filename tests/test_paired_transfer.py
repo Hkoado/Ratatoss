@@ -4,9 +4,10 @@ import asyncio
 import hashlib
 import json
 import secrets
+import sys
 import time
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 from uuid import uuid4
 
 from ratatoss.controller.common import HEARTBEAT_TIMEOUT_MS
@@ -288,6 +289,53 @@ class PairedTransferTests(Fixture):
                {"decision": "ACCEPT", "allow_forward": False})
         wait(lambda: any(job["job_id"] == job_id and job["state"] == "COMPLETE" for job in a.state()["jobs"]))
         self.assertEqual((target.agent.download_dir / "restart.txt").read_bytes(), raw)
+
+    def test_loopback_upload_starts_embedded_controller_without_console_streams(self):
+        croc = self.paired_adapters()
+        source = NodeServer(lambda: self.paired_node(self.a, "A", croc))
+        self.addCleanup(source.close)
+        target = NodeServer(lambda: self.paired_node(self.b, "B", croc))
+        self.addCleanup(target.close)
+        a = Browser(source.port).open()
+        b = Browser(target.port).open()
+
+        raw = b"No console controller" * 512
+        with patch.object(sys, "stdout", None), patch.object(sys, "stderr", None):
+            status, result, _ = a.request("POST", "/api/jobs/upload", raw, extra_headers={
+                "X-Ratatoss-File-Name": "noconsole.txt",
+                "X-Ratatoss-Targets": json.dumps([self.b.identity.device_id]),
+            })
+        self.assertEqual(status, 200)
+        self.assertTrue(result["published"])
+        self.assertIsNotNone(source.agent._controller)
+        offers = wait(lambda: b.state()["offers"])
+        self.assertEqual(offers[0]["source_device_id"], self.a.identity.device_id)
+        self.assertEqual(offers[0]["file_name"], "noconsole.txt")
+        self.assertEqual(offers[0]["size_bytes"], len(raw))
+        self.assertEqual(offers[0]["state"], "PENDING")
+
+    def test_loopback_upload_does_not_mask_internal_value_error_as_invalid_request(self):
+        croc = self.paired_adapters()
+        source = NodeServer(lambda: self.paired_node(self.a, "A", croc))
+        self.addCleanup(source.close)
+        a = Browser(source.port).open()
+
+        raw = b"Upload validation" * 64
+        bad_status, bad_body, _ = a.request("POST", "/api/jobs/upload", raw, extra_headers={
+            "X-Ratatoss-File-Name": "bad-header.txt",
+            "X-Ratatoss-Targets": "not-json",
+        })
+        self.assertEqual(bad_status, 400)
+        self.assertEqual(bad_body["error"]["code"], "INVALID_REQUEST")
+
+        with patch.object(source.agent, "create_job", new=AsyncMock(side_effect=ValueError("internal boom"))):
+            status, body, _ = a.request("POST", "/api/jobs/upload", raw, extra_headers={
+                "X-Ratatoss-File-Name": "internal-error.txt",
+                "X-Ratatoss-Targets": json.dumps([self.b.identity.device_id]),
+            })
+        self.assertEqual(status, 500)
+        error_code = (body.get("error") or {}).get("code") if isinstance(body, dict) else None
+        self.assertNotEqual(error_code, "INVALID_REQUEST")
 
     def test_roster_update_is_bound_to_this_member_job_and_prior_records(self):
         c = self.node("C", 13)

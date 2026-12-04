@@ -213,9 +213,12 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
                     or request.headers.getlist("content-type") != ["application/octet-stream"]
                     or not lengths[0].isascii() or not lengths[0].isdecimal()):
                 raise _BadRequest()
-            name = unquote(names[0], encoding="utf-8", errors="strict")
-            targets = json.loads(target_headers[0])
-            size = int(lengths[0])
+            try:
+                name = unquote(names[0], encoding="utf-8", errors="strict")
+                targets = json.loads(target_headers[0])
+                size = int(lengths[0])
+            except ValueError:
+                raise _BadRequest() from None
             if (name in ("", ".", "..") or any(char in name for char in ("/", "\\", "\x00"))
                     or not isinstance(targets, list) or not targets
                     or not all(is_uuid4(target) for target in targets)
@@ -240,7 +243,7 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
                 if received != size:
                     raise _BadRequest()
                 return JSONResponse(await agent.create_job(path, targets))
-        except (_BadRequest, ClientDisconnect, ValueError):
+        except (_BadRequest, ClientDisconnect):
             return _error(400, "INVALID_REQUEST")
         except AgentError as exc:
             return _error(exc.status, exc.code, exc.message)
