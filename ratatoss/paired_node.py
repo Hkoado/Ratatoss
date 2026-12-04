@@ -287,8 +287,15 @@ class PairedNode:
         try:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
-            server = uvicorn.Server(uvicorn.Config(self.runtime.app(), log_level="warning",
-                                                   proxy_headers=False, access_log=False, ws="none"))
+            server = uvicorn.Server(uvicorn.Config(
+                self.runtime.app(),
+                loop="asyncio",
+                http="h11",
+                log_config=None,
+                proxy_headers=False,
+                access_log=False,
+                ws="none",
+            ))
             self._controller = server
             self._controller_task = asyncio.create_task(asyncio.to_thread(server.run, sockets=[listener]))
             async with asyncio.timeout(5):
@@ -303,6 +310,10 @@ class PairedNode:
             await self._stop_controller()
             listener.close()
             raise AgentError("CONTROLLER_UNAVAILABLE", status=503) from None
+        except BaseException:
+            if self._controller is None:
+                listener.close()
+            raise
 
     async def _stop_controller(self):
         if self._controller is None:
