@@ -235,6 +235,10 @@ def _plars_settings(value, parent: Path, *, allow_samples: bool = True):
     decision_log = value["decision_log"]
     if not isinstance(decision_log, str) or not decision_log:
         raise ValueError("PLARS decision_log must be a non-empty path")
+    if "\0" in decision_log:
+        # Reject before resolve(): some platforms and Python versions stat the path and
+        # fail with an OS error that would hide this configuration error.
+        raise ValueError("PLARS decision_log must not contain a NUL character")
     tolerance = value["tolerance_ms"]
     if type(tolerance) is not int or tolerance < 0:
         raise ValueError("PLARS tolerance_ms must be a non-negative integer")
