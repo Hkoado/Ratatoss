@@ -70,7 +70,7 @@ def make_job(root, data):
 
 class AssemblyIoTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="ratatoss-assembly-io-"))
+        self.root = Path(tempfile.mkdtemp(prefix="ratatoss-assembly-io-")).resolve()
         self.addCleanup(shutil.rmtree, self.root, True)
         self.data = os.urandom(SIZE)
 

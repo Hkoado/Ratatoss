@@ -11,7 +11,7 @@ from ratatoss.store import NodeStore
 
 class OutboxFixture(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         self.store = self.enterContext(NodeStore(root / "store"))
         self.source = root / "fixture.bin"
         self.source.write_bytes(b"synthetic outbox fixture")

@@ -179,7 +179,7 @@ class Fixture(unittest.TestCase):
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
-        self.root = Path(directory.name)
+        self.root = Path(directory.name).resolve()
         self.network = FakeNetwork()
         self.channel = Rendezvous()
         self.clock = Clock()
