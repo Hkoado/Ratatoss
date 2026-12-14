@@ -35,7 +35,7 @@ class TrackerTests(unittest.TestCase):
         k = ("j", "d")
         t.observe(k, 0, TOTAL, 0.0)
         t.observe(k, 100, TOTAL, 1.0)
-        self.assertIsNone(t.observe(k, 100, TOTAL, 40.0)["eta_seconds"])  # stalled > 30 s
+        self.assertIsNone(t.observe(k, 100, TOTAL, 40.0)["eta_seconds"])  # stalled
         t.observe(k, 400, TOTAL, 41.0)
         self.assertIsNone(t.observe(k, 50, TOTAL, 42.0)["speed_bps"])  # decrease
         self.assertEqual(t.observe(k, TOTAL, TOTAL, 43.0), {"speed_bps": None, "eta_seconds": 0.0})
@@ -88,6 +88,46 @@ class StepRateTests(unittest.TestCase):
             if now >= 4:
                 self.assertAlmostEqual(res["speed_bps"], 32 * MIB, delta=0.1 * 32 * MIB, msg=now)
 
+    def test_eta_never_reaches_zero_before_full_verification(self):
+        tracker = RateTracker()
+        key = ("j", "d")
+        total = 300 * MIB
+        tracker.observe(key, 0, total, 0.0)
+        tracker.observe(key, BATCH, total, 10.0)
+        self.assertGreater(tracker.observe(key, 2 * BATCH, total, 12.0)["eta_seconds"], 0.0)
+        for now in range(13, 41):
+            with self.subTest(now=now):
+                self.assertNotEqual(tracker.observe(key, 2 * BATCH, total, now)["eta_seconds"], 0.0)
+        self.assertEqual(tracker.observe(key, total, total, 41.0)["eta_seconds"], 0.0)
+
+    def test_expired_countdown_drops_speed_and_eta_for_incomplete_transfer(self):
+        tracker = RateTracker()
+        key = ("j", "d")
+        tracker.observe(key, 0, 150, 0.0)
+        self.assertEqual(tracker.observe(key, 100, 150, 2.0),
+                         {"speed_bps": 50.0, "eta_seconds": 1.0})
+        self.assertEqual(tracker.observe(key, 100, 150, 3.0),
+                         {"speed_bps": None, "eta_seconds": None})
+
+    def test_short_batch_cadence_invalidates_stale_estimate_before_a_long_eta(self):
+        tracker, out = self.run_steps(2.0, 4)
+        self.assertEqual(out[-1][2]["speed_bps"], BATCH / 2)
+        key = ("j", "d")
+        self.assertEqual(tracker.observe(key, 2 * BATCH, 20 * BATCH, 9.0)["speed_bps"], BATCH / 2)
+        self.assertEqual(tracker.observe(key, 2 * BATCH, 20 * BATCH, 15.0),
+                         {"speed_bps": None, "eta_seconds": None})
+
+    def test_rate_smooths_alternating_batch_intervals_without_poll_jitter(self):
+        tracker = RateTracker()
+        key = ("j", "d")
+        total = 20 * BATCH
+        tracker.observe(key, 0, total, 0.0)
+        tracker.observe(key, BATCH, total, 10.0)
+        expected = 2 * BATCH / 12.0
+        for now, verified in ((12.0, 2 * BATCH), (17.0, 2 * BATCH), (22.0, 3 * BATCH), (24.0, 4 * BATCH)):
+            with self.subTest(now=now):
+                self.assertEqual(tracker.observe(key, verified, total, now)["speed_bps"], expected)
+
     def test_long_stall_becomes_unknown_then_recovers(self):
         t, out = self.run_steps(32.0, 70)
         self.assertIsNotNone(out[-1][2]["speed_bps"])
@@ -122,7 +162,7 @@ class LiveViewTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.now = [0.0]
-        store = NodeStore(Path(tmp.name))
+        store = NodeStore(Path(tmp.name).resolve())
         self.addCleanup(store.close)
         self.agent = NodeAgent(store, None, adapters=lambda _l: None, budgets={}, max_source_bytes=10**9,
                                clock=lambda: self.now[0], load_saved_credentials=False)
