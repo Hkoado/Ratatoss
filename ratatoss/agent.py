@@ -641,16 +641,21 @@ class NodeAgent:
         except OSError:
             pass  # Best effort: a full disk can refuse even this empty file.
 
-    @staticmethod
-    async def _needs_assembly_space(job) -> bool:
-        """False only when PUBLISHING recovery will find the output already in place.
+    async def _recover_publishing(self, job_id: str, job):
+        """Let the store settle an interrupted publication before free space is judged.
 
-        That recovery commits the receipt for the existing file and needs no room for a copy.
-        Without an output the store reassembles the whole file, so free space still matters.
+        Recovery commits an output already in place, or rolls back to PLANNED and
+        reclaims the job's own staging copy, which may be what fills the volume.
+        Returns the refreshed job, or None when recovery could not run (for example
+        SQLite is still out of space).
         """
         if job["delivery_state"] != "PUBLISHING":
-            return True
-        return not await asyncio.to_thread(os.path.lexists, job["delivery_path"])
+            return job
+        try:
+            await asyncio.to_thread(self.store.recover_delivery, job_id)
+        except (StoreError, OSError, sqlite3.OperationalError):
+            return None
+        return await asyncio.to_thread(self.store.local_job, job_id)
 
     async def _maybe_publish(self, job_id: str, *, automatic: bool = False) -> None:
         self._restore_no_space(job_id)
@@ -663,12 +668,17 @@ class NodeAgent:
             or (automatic and self.clock() < self._delivery_retry_at.get(job_id, -math.inf))
         ):
             return
-        if automatic and self.job_errors.get(job_id) == "NO_SPACE" and await self._needs_assembly_space(job):
-            # Never reassemble a whole file into a volume already known to be too small.
-            free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
-            if free is None or free < job["manifest"].size:
+        if automatic and self.job_errors.get(job_id) == "NO_SPACE":
+            job = await self._recover_publishing(job_id, job)
+            if job is None:
                 self._schedule_no_space_retry(job_id)
                 return
+            if job["delivery_state"] == "PLANNED":
+                # Never reassemble a whole file into a volume already known to be too small.
+                free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
+                if free is None or free < job["manifest"].size:
+                    self._schedule_no_space_retry(job_id)
+                    return
         with suppress(AgentError):
             await self._assemble_delivery(job_id)
 
@@ -737,9 +747,14 @@ class NodeAgent:
         elif (not file_name and job["delivery_state"] in ("PLANNED", "PUBLISHING")
               and self.job_errors.get(job_id) == "NO_SPACE"):
             destination = None
-            free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
-            if free is not None and free < job["manifest"].size and await self._needs_assembly_space(job):
-                raise AgentError("NO_SPACE", "Không đủ dung lượng để lưu tệp. Hãy giải phóng dung lượng và thử lại.", 507)
+            no_space = AgentError("NO_SPACE", "Không đủ dung lượng để lưu tệp. Hãy giải phóng dung lượng và thử lại.", 507)
+            job = await self._recover_publishing(job_id, job)
+            if job is None:
+                raise no_space
+            if job["delivery_state"] == "PLANNED":
+                free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
+                if free is not None and free < job["manifest"].size:
+                    raise no_space
         else:
             raise state_conflict
         saved = await self._assemble_delivery(job_id, destination)

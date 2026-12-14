@@ -440,6 +440,61 @@ class PublishingRecoveryStoreTests(DeliveryLab):
         self.assertEqual(self.receipts(), [])
 
 
+class LeftoverStagingRecoveryTests(DeliveryLab):
+    """Review Astra on 3b09dfc (MAJOR-01): a verified copy left in staging must be reclaimed
+    before free space is judged, or the job's own leftover keeps it stuck at NO_SPACE."""
+
+    def leave_verified_copy_in_staging(self):
+        self.accept_and_receive_all()
+        real_publish, real_set = store_module.publish, self.store._set_delivery
+
+        def publish(source, target):
+            if Path(target).name == "ready":
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_publish(source, target)
+
+        def set_delivery(db, job_id, path, state):
+            if state == "PLANNED":
+                raise sqlite3.OperationalError("database or disk is full")
+            return real_set(db, job_id, path, state)
+
+        with patch.object(store_module, "publish", publish), \
+                patch.object(self.store, "_set_delivery", set_delivery):
+            self.publish()
+        self.assertEqual(self.agent.job_errors.get(self.job_id), "NO_SPACE")
+        self.assertEqual(self.job()["delivery_state"], "PUBLISHING")
+        self.assertFalse(self.output.exists())
+        self.assertTrue(self.staging(), "the verified copy must still occupy staging")
+
+    def staging(self):
+        return [path.name for path in self.downloads.iterdir() if path.name.startswith(".ratatoss-")]
+
+    def test_automatic_retry_reclaims_staging_before_measuring_space(self):
+        self.leave_verified_copy_in_staging()
+        assembled = Mock(side_effect=AssertionError("must not reassemble while space is short"))
+        with patch("ratatoss.agent.free_space", lambda _path: 1), \
+                patch.object(store_module, "assemble_batches", assembled):
+            self.agent._delivery_retry_at.clear()
+            asyncio.run(self.agent._maybe_publish(self.job_id, automatic=True))
+        assembled.assert_not_called()
+        self.assertEqual(self.staging(), [])
+        self.assertEqual(self.job()["delivery_state"], "PLANNED")
+        self.assertEqual(self.job()["inventory"], (0, 1))
+        self.assertEqual(self.receipts(), [])
+        self.publish()  # Space is available again.
+        self.assertEqual(self.job()["delivery_state"], "PUBLISHED")
+        self.assertEqual(len(self.receipts()), 1)
+
+    def test_manual_retry_reclaims_staging_before_refusing_for_space(self):
+        self.leave_verified_copy_in_staging()
+        with patch("ratatoss.agent.free_space", lambda _path: 1):
+            with self.assertRaises(AgentError) as refused:
+                asyncio.run(self.agent.retry_delivery(self.job_id, ""))
+        self.assertEqual((refused.exception.status, refused.exception.code), (507, "NO_SPACE"))
+        self.assertEqual(self.staging(), [])
+        self.assertEqual(self.receipts(), [])
+
+
 class ImmediateNoSpaceTests(AssemblyNoSpaceMixin, DeliveryLab):
     failure = staticmethod(enospc)
 

@@ -566,6 +566,21 @@ class NodeStore:
         self._set_delivery(db, job_id, destination, "PUBLISHED")
         self._enqueue(db, job_id, "RECEIPT", receipt)
 
+    def recover_delivery(self, job_id: str) -> None:
+        """Finish or roll back an interrupted publication without assembling anything.
+
+        This commits a verified output already in place, or returns the delivery to
+        PLANNED and reclaims its staging, so free space can be judged afterwards.
+        """
+        job_id = _uuid(job_id)
+        with self._job_lock(job_id, delivery=True):
+            with self._job_lock(job_id), self._db() as db:
+                job = self._job(db, job_id)
+                self._target(job)
+                delivery = self._delivery(db, job_id)
+            if delivery["state"] == "PUBLISHING" or job_id in self._deferred_deliveries:
+                self._recover_delivery(job_id, self._stored_manifest(job), delivery)
+
     def publish_delivery(self, job_id: str, *, destination: Path | None = None) -> Path:
         """Assemble and publish a verified file on the user's volume."""
         job_id = _uuid(job_id)
