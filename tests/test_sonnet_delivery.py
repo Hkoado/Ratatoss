@@ -495,6 +495,39 @@ class LeftoverStagingRecoveryTests(DeliveryLab):
         self.assertEqual(self.receipts(), [])
 
 
+class DeferredStagingRecoveryTests(LeftoverStagingRecoveryTests):
+    """Review Astra on 0f53c90: recovery reached PLANNED but Windows briefly locked the staging
+    copy, so it stayed behind; later retries must still reclaim it before measuring space."""
+
+    def test_automatic_retry_reclaims_staging_before_measuring_space(self):
+        pass
+
+    def test_manual_retry_reclaims_staging_before_refusing_for_space(self):
+        pass
+
+    def test_staging_locked_during_recovery_is_reclaimed_on_a_later_retry(self):
+        self.leave_verified_copy_in_staging()
+        real_clear = self.store._clear_stage
+        locked = [PermissionError(32, "The process cannot access the file")]
+
+        def clear(job_id):
+            if locked:
+                raise locked.pop()
+            return real_clear(job_id)
+
+        with patch("ratatoss.agent.free_space", lambda _path: 1), \
+                patch.object(self.store, "_clear_stage", clear):
+            with self.assertRaises(AgentError):
+                asyncio.run(self.agent.retry_delivery(self.job_id, ""))
+            self.assertEqual(self.job()["delivery_state"], "PLANNED")
+            self.assertTrue(self.staging(), "the lock kept the staging copy")
+            with self.assertRaises(AgentError) as refused:
+                asyncio.run(self.agent.retry_delivery(self.job_id, ""))
+        self.assertEqual(refused.exception.status, 507)
+        self.assertEqual(self.staging(), [])
+        self.assertEqual(self.receipts(), [])
+
+
 class ImmediateNoSpaceTests(AssemblyNoSpaceMixin, DeliveryLab):
     failure = staticmethod(enospc)
 

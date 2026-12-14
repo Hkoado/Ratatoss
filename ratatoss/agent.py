@@ -647,9 +647,10 @@ class NodeAgent:
         Recovery commits an output already in place, or rolls back to PLANNED and
         reclaims the job's own staging copy, which may be what fills the volume.
         Returns the refreshed job, or None when recovery could not run (for example
-        SQLite is still out of space).
+        SQLite is still out of space). The store call is a no-op unless the delivery is
+        PUBLISHING or a staging copy is still deferred (for example locked by Windows).
         """
-        if job["delivery_state"] != "PUBLISHING":
+        if job["delivery_state"] not in ("PLANNED", "PUBLISHING"):
             return job
         try:
             await asyncio.to_thread(self.store.recover_delivery, job_id)
