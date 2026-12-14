@@ -127,8 +127,8 @@ class EmbeddedRuntime(ControllerRuntime):
         self.pairing = pairing
         self.display_name = display_name
         self.local_bearer = secrets.token_hex(32)
-        # Creating a job's authority happens once; concurrent first reads must not
-        # each mint their own cancel commitment.
+        # Windows requires reader handles to close before replacing or removing these files.
+        # The same lock makes concurrent first reads mint only one cancel commitment.
         self._authority_lock = threading.Lock()
 
     def _node_pairs(self):
@@ -190,7 +190,8 @@ class EmbeddedRuntime(ControllerRuntime):
             self.sync_pairs(registry)
             record_connections(registry)
             for row in registry.rows("SELECT job_id FROM jobs WHERE state <> 'OPEN'"):
-                self.authority_path(row["job_id"]).unlink(missing_ok=True)
+                with self._authority_lock:
+                    self.authority_path(row["job_id"]).unlink(missing_ok=True)
         return super().tick()
 
     def job_status(self, registry, device_id, job_id):
@@ -219,23 +220,24 @@ class EmbeddedRuntime(ControllerRuntime):
         receipt = super().receipt(registry, device_id, job_id, payload)
         member = self._receipt_member(job_id, device_id)
         if member is not None:
-            write_private_json(self._receipt_member_path(job_id, device_id), member)
+            self._write_authority_json(self._receipt_member_path(job_id, device_id), member)
         return receipt
 
     def _receipt_member_path(self, job_id, device_id):
         return self.root / "embedded-receipts" / job_id / f"{device_id}.json"
 
     def _receipt_member(self, job_id, device_id):
-        try:
-            return json.loads(self._receipt_member_path(job_id, device_id).read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        with self._authority_lock:
             try:
-                authority = json.loads(self.authority_path(job_id).read_text(encoding="utf-8"))
+                return json.loads(self._receipt_member_path(job_id, device_id).read_text(encoding="utf-8"))
             except FileNotFoundError:
-                return None
-            for member in Roster.parse(authority["published"]).members:
-                if member.device_id == device_id:
-                    return {"token_sha256": member.token_sha256, "dial_public_key": member.dial_public_key}
+                try:
+                    authority = json.loads(self.authority_path(job_id).read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    return None
+        for member in Roster.parse(authority["published"]).members:
+            if member.device_id == device_id:
+                return {"token_sha256": member.token_sha256, "dial_public_key": member.dial_public_key}
         return None
 
     def _receipt_replay_device(self, registry, job_id, token, keys):
@@ -270,10 +272,9 @@ class EmbeddedRuntime(ControllerRuntime):
         with self.transaction(write=False) as registry:
             keys = set()
             for row in registry.rows("SELECT job_id FROM jobs WHERE state = 'OPEN'"):
-                path = self.authority_path(row["job_id"])
-                if not path.is_file():
+                authority = self.authority(registry, row["job_id"], create=False)
+                if authority is None:
                     continue
-                authority = self.authority(registry, row["job_id"])
                 roster = Roster.parse(authority["published"])
                 allowed = {target["target_device_id"] for target in registry.rows(
                     "SELECT target_device_id FROM offers WHERE job_id = ? "
@@ -352,7 +353,11 @@ class EmbeddedRuntime(ControllerRuntime):
     def authority_path(self, job_id):
         return self.root / "embedded-rosters" / f"{job_id}.json"
 
-    def authority(self, registry, job_id):
+    def _write_authority_json(self, path, value):
+        with self._authority_lock:
+            write_private_json(path, value)
+
+    def authority(self, registry, job_id, *, create=True):
         if not is_uuid4(job_id):
             raise RegistryError(404)
         job = registry.row("SELECT state, manifest_sha256 FROM jobs WHERE job_id = ?", (job_id,))
@@ -360,10 +365,13 @@ class EmbeddedRuntime(ControllerRuntime):
             raise RegistryError(404)
         path = self.authority_path(job_id)
         with self._authority_lock:
+            if not create and not path.is_file():
+                return None
             try:
                 return json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
-                pass
+                if not create:
+                    return None
             # The source's cancel commitment covers the whole job (ADR 0004 §5), so it is
             # minted and stored once, on first use, and every later read returns the same one.
             own = self.pairing.identity
@@ -394,7 +402,7 @@ class EmbeddedRuntime(ControllerRuntime):
                             pair.derp_home_region, secret_digest(token))
             package = CredentialPackage(token, key, Roster.parse(authority["published"]), member)
             authority["pending"][pair.device_id] = package.to_dict()
-            write_private_json(self.authority_path(job_id), authority)
+            self._write_authority_json(self.authority_path(job_id), authority)
         return authority["pending"][pair.device_id]
 
     def acknowledge_package(self, registry, job_id, headers):
@@ -420,7 +428,7 @@ class EmbeddedRuntime(ControllerRuntime):
             authority["keys"][device] = package.roster_key
             authority["published"] = roster.to_dict()
             del authority["pending"][device]
-            write_private_json(self.authority_path(job_id), authority)
+            self._write_authority_json(self.authority_path(job_id), authority)
             return roster.tagged(authority["keys"])
         raise RegistryError(401)
 
