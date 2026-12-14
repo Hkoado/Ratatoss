@@ -50,8 +50,10 @@ class ControllerRuntime:
         )
 
     def job_status(self, registry: Registry, device_id: str, job_id: str) -> dict:
-        return with_relay_state(registry, self.config.schedule, self.config.lease_profiles,
-                                registry.job_status(device_id, job_id))
+        status = with_relay_state(registry, self.config.schedule, self.config.lease_profiles,
+                                  registry.job_status(device_id, job_id))
+        status["scheduler"] = "PLARS" if self._plars is not None else "fixed"
+        return status
 
     def reconcile(self, registry: Registry, device_id: str, job_id: str, boot_id: str,
                   batch_ids: list[int], *, replay: bool) -> dict:

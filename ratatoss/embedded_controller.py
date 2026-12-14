@@ -6,6 +6,7 @@ import secrets
 import tempfile
 import threading
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,7 +16,7 @@ from starlette.concurrency import run_in_threadpool
 from ._store_files import check_path, sync_directory
 from .controller.api import respond
 from .controller.common import HEARTBEAT_TIMEOUT_MS, Reply, error
-from .controller.config import ControllerConfig
+from .controller.config import ControllerConfig, PlarsConfig, load_embedded_plars
 from .controller.control_api import create_control_app
 from .controller.leases import LeaseProfile
 from .controller.registry import Registry, RegistryError, is_uuid4
@@ -28,6 +29,7 @@ from .pair_store import list_pairs, pair_for_token
 from .transfer_flow import record_connections, record_event, transfer_flow
 
 CONTROL_PORT = 7101
+PLARS_PROFILE = "embedded-plars.toml"
 RECEIPT_REQUEST = ("POST", "/v1/jobs/{job_id}/receipt")
 PAIR_REQUESTS = {
     ("GET", "/v1/offers"),
@@ -67,14 +69,24 @@ def write_private_json(path: Path, value: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
 class PairedSchedule(FixedSchedule):
     """Croc negotiates its own direct path between connected job members."""
 
+    plars: PlarsConfig | None = None
+
     def direct_link(self, source: str, target: str) -> str | None:
-        return "direct" if source != target else None
+        return "direct" if source != target and "direct" in self.link_slots else None
 
     def relay_link(self, source: str, target: str) -> str | None:
         return "relay" if source != target and "relay" in self.relay_links else None
+
+    def route_budget(self, source, target, link, profile):
+        if self.plars is None:
+            return profile
+        _, resources = self.plars.path_resolver(source, target, link)
+        rate = min([profile.min_goodput_bps, *(self.plars.bottlenecks[name] for name in resources)])
+        return replace(profile, min_goodput_bps=rate)
 
     def job_sources(self, registry, job_id, origin, target, batch_id):
         peers = registry.rows(
@@ -87,10 +99,12 @@ class PairedSchedule(FixedSchedule):
 
 class EmbeddedRuntime(ControllerRuntime):
     def __init__(self, root, pairing, display_name, profiles):
-        slots = {name: 4 for name in profiles}
-        schedule = PairedSchedule(routes={}, link_slots=slots, max_sessions=4,
-                                  relay_links=frozenset(slots) - {"direct"})
-        super().__init__(root / "embedded-controller.sqlite3", ControllerConfig(schedule, profiles))
+        configured = load_embedded_plars(root / PLARS_PROFILE, profiles, pairing.identity.device_id)
+        max_sessions, slots, plars = configured or (4, {name: 4 for name in profiles}, None)
+        schedule = PairedSchedule(routes={}, link_slots=slots, max_sessions=max_sessions,
+                                  relay_links=frozenset(slots) - {"direct"},
+                                  plars_mode=plars.mode if plars is not None else None, plars=plars)
+        super().__init__(root / "embedded-controller.sqlite3", ControllerConfig(schedule, profiles, plars=plars))
         self.root = root
         self.pairing = pairing
         self.display_name = display_name

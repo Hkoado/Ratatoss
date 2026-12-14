@@ -167,6 +167,24 @@
             <button class="rt-button rt-button-primary" type="submit">Ghi danh</button>
           </form>
         </div>
+        <div id="bo-nho-dem" class="rt-card rt-stack" aria-labelledby="bo-nho-dem-tieu-de">
+          <h2 id="bo-nho-dem-tieu-de">Bộ nhớ đệm</h2>
+          <div id="bo-nho-dem-thong-tin"><p class="rt-hint">Đang đọc bộ nhớ đệm.</p></div>
+          <div class="rt-actions">
+            <button class="rt-button" type="button" id="don-bo-nho-dem" disabled>Dọn bộ nhớ đệm</button>
+          </div>
+          <p class="rt-hint" id="bo-nho-dem-ket-qua" role="status"></p>
+          <dialog class="rt-dialog" id="xac-nhan-don-bo-nho-dem" aria-labelledby="don-bo-nho-dem-tieu-de">
+            <div class="rt-stack">
+              <h3 id="don-bo-nho-dem-tieu-de">Dọn bộ nhớ đệm</h3>
+              <p id="don-bo-nho-dem-mo-ta">Node chỉ xóa phần đệm có thể thu hồi. Lượt truyền đang chạy được bỏ qua.</p>
+              <div class="rt-actions">
+                <button class="rt-button" type="button" id="huy-don-bo-nho-dem" autofocus>Hủy</button>
+                <button class="rt-button rt-button-primary" type="button" id="xac-nhan-don">Xác nhận dọn</button>
+              </div>
+            </div>
+          </dialog>
+        </div>
         <div id="ghep" class="rt-card rt-stack" hidden>
           <h2>Ghép thiết bị</h2>
           <p class="rt-hint">Mở phiên ghép rồi gửi mã cho máy kia. Hai máy so cùng mã đối chiếu trước khi xác nhận.</p>

@@ -162,7 +162,7 @@
     } else if (!progress.file_verified && outcome && progress.outcome !== prior?.progress.outcome) {
       notify(kind, outcome, fileName, "#tien-do");
     } else if (job.error && job.error !== prior?.error) {
-      notify(kind, "Truyền tệp gặp lỗi", `${fileName} · ${friendlyError(job.error)}`, "#tien-do");
+      notify(kind, "Truyền tệp gặp lỗi", `${fileName} · ${friendlyError(errorCode(job.error))}`, "#tien-do");
     } else if (progress.reason && progress.reason !== prior?.progress.reason) {
       notify(kind, "Truyền tệp gặp lỗi", `${fileName} · ${progress.reason}`, "#tien-do");
     } else if (sending && progress.outcome === "open"
@@ -548,13 +548,14 @@
       if (!root.firstElementChild) {
         root.classList.add("rt-card");
         root.append(element("div", "job-header"), element("div", "job-relay"),
-          element("div", "job-progress"), element("div", "job-targets"));
+          element("div", "job-progress"), element("div", "job-delivery"), element("div", "job-targets"));
       }
-      const [header, relay, body, targets] = root.children;
+      const [header, relay, body, delivery, targets] = root.children;
       header.replaceChildren(element("strong", null, job.file_name), " · ",
         job.role === "SOURCE" ? "Gửi đi" : "Nhận về");
       if (job.state === "UNPUBLISHED") header.append(element("p", "rt-hint", "Chưa công bố tới điều phối. Node sẽ thử lại."));
-      if (job.error) header.append(element("p", "rt-hint", friendlyError(job.error)));
+      if (job.error) header.append(element("p", "rt-hint", friendlyError(errorCode(job.error))));
+      header.append(element("p", "rt-hint job-scheduler", `Lập lịch: ${schedulers[job.scheduler] ?? "không xác định"}`));
       if (job.role === "SOURCE" && ["OPEN", "UNPUBLISHED"].includes(job.state)) {
         const cancel = element("button", "rt-button", "Hủy lượt gửi");
         cancel.type = "button";
@@ -563,6 +564,7 @@
       }
       renderRelay(relay, job);
       ui().renderProgress(body, job.progress);
+      renderDeliveryRetry(delivery, job);
       renderTargetProgress(targets, job);
     }
     prune(container, progressRoots, new Set(jobs.map((job) => job.job_id)), "Chưa có lượt truyền.");
@@ -572,6 +574,84 @@
       if (root !== next && !root.querySelector("dialog[open]")) container.insertBefore(root, next);
       next = root.nextElementSibling;
     }
+  }
+
+  const schedulers = { PLARS: "PLARS", fixed: "cố định" };
+
+  function errorCode(error) {
+    return typeof error === "string" ? error : error?.code ?? null;
+  }
+
+  function renderDeliveryRetry(box, job) {
+    if (box.dataset.saving) return;
+    const mode = !job.can_retry_delivery ? ""
+      : job.role === "TARGET" && errorCode(job.error) === "NO_SPACE" ? "space" : "name";
+    if (box.dataset.mode === mode && (box.firstElementChild || !mode)) return;
+    box.dataset.mode = mode;
+    box.replaceChildren();
+    if (!mode) return;
+    if (mode === "space") {
+      renderSpaceRetry(box, job);
+      return;
+    }
+
+    const form = element("form", "rt-stack");
+    const label = element("label", "rt-field", "Tên tệp mới");
+    const fileName = element("input", "rt-input");
+    fileName.type = "text";
+    fileName.required = true;
+    fileName.maxLength = 255;
+    label.append(fileName);
+    const actions = element("div", "rt-actions");
+    const save = element("button", "rt-button rt-button-primary", "Lưu lại");
+    save.type = "submit";
+    actions.append(save);
+    const error = element("p", "rt-hint");
+    error.setAttribute("role", "alert");
+    error.hidden = true;
+    form.append(label, element("p", "rt-hint", "Tệp sẽ được lưu trong thư mục nhận ban đầu."), actions, error);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (save.disabled) return;
+      box.dataset.saving = "1";
+      save.disabled = true;
+      error.hidden = true;
+      await act(() => post(`/api/jobs/${job.job_id}/retry-delivery`, { file_name: fileName.value }),
+        "Đã lưu tệp với tên mới.", (message) => {
+          error.textContent = message;
+          error.hidden = false;
+          save.disabled = false;
+          fileName.focus();
+        });
+      delete box.dataset.saving;
+    });
+    box.append(form);
+  }
+
+  // NO_SPACE keeps the original name and folder: retry with an empty file_name once space is freed.
+  function renderSpaceRetry(box, job) {
+    const save = element("button", "rt-button rt-button-primary", "Thử lưu lại");
+    save.type = "button";
+    const error = element("p", "rt-hint");
+    error.setAttribute("role", "alert");
+    error.hidden = true;
+    save.addEventListener("click", async () => {
+      if (save.disabled) return;
+      box.dataset.saving = "1";
+      save.disabled = true;
+      error.hidden = true;
+      await act(() => post(`/api/jobs/${job.job_id}/retry-delivery`, { file_name: "" }),
+        "Đã gửi yêu cầu lưu lại tệp.", (message) => {
+          error.textContent = message;
+          error.hidden = false;
+        });
+      save.disabled = false;
+      delete box.dataset.saving;
+    });
+    const actions = element("div", "rt-actions");
+    actions.append(save);
+    box.append(element("p", "rt-hint", "Giải phóng chỗ trống ở vị trí lưu rồi thử lưu lại. "
+      + "Tệp giữ nguyên tên và thư mục nhận ban đầu."), actions, error);
   }
 
   const relayReasons = {
@@ -937,6 +1017,8 @@
     SOURCE_CHANGED: "Tệp nguồn đã thay đổi. Hãy chọn lại tệp.",
     NO_SPACE: "Không đủ dung lượng. Hãy giải phóng chỗ trống và thử lại.",
     SAVE_CONFLICT: "Đã có tệp cùng tên ở vị trí lưu. Hãy chọn tên khác.",
+    PATH_CONFLICT: "Đã có tệp cùng tên ở vị trí lưu. Hãy chọn tên khác.",
+    INVALID_FILE_NAME: "Nhập một tên tệp hợp lệ, không kèm đường dẫn.",
     TRANSPORT_TIMEOUT: "Phiên truyền hết thời gian. Các batch đã xác minh vẫn được giữ.",
     INVALID_TARGETS: "Thiết bị nhận đã thay đổi. Hãy chọn lại đích đã ghép.",
     FILE_HASH_MISMATCH: "SHA-256 không khớp. Tệp chưa được xác minh.",
@@ -960,6 +1042,74 @@
       onError?.(message);
     }
     setTimeout(() => { status.dataset.sticky = "0"; }, 4000);
+  }
+
+  const cacheNumber = new Intl.NumberFormat("vi-VN");
+  const cacheBytes = (value) => (Number.isFinite(value) && value >= 0
+    ? `${cacheNumber.format(value)} byte` : "Không xác định");
+
+  async function loadCache() {
+    const info = $("bo-nho-dem-thong-tin");
+    const clean = $("don-bo-nho-dem");
+    try {
+      const response = await request("/api/cache", { credentials: "same-origin", cache: "no-store" });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(data?.error?.message || `HTTP ${response.status}`);
+        error.code = data?.error?.code;
+        throw error;
+      }
+      const list = element("dl", "rt-facts");
+      const add = (label, value) => list.append(element("dt", null, label), element("dd", null, value));
+      const days = data.retention_days;
+      add("Tổng dung lượng", cacheBytes(data.total_bytes));
+      add("Có thể thu hồi", cacheBytes(data.reclaimable_bytes));
+      add("Thời gian giữ", Number.isInteger(days) && days >= 0 ? `${cacheNumber.format(days)} ngày`
+        : days === null ? "Không tự động dọn" : "Không xác định");
+      info.replaceChildren(list);
+      clean.disabled = false;
+    } catch (error) {
+      info.replaceChildren(element("p", "rt-hint",
+        error.code ? friendlyError(error.code, error.message) : "Chưa đọc được bộ nhớ đệm của Node."));
+      clean.disabled = true;
+    }
+  }
+
+  function bindCache() {
+    const panel = $("bo-nho-dem");
+    if (demo) {
+      // The demo has no real Node cache; never show invented numbers.
+      panel.hidden = true;
+      return;
+    }
+    const clean = $("don-bo-nho-dem");
+    const dialog = $("xac-nhan-don-bo-nho-dem");
+    const result = $("bo-nho-dem-ket-qua");
+    clean.addEventListener("click", () => {
+      if (clean.disabled) return;
+      dialog.showModal();
+      $("huy-don-bo-nho-dem").focus();
+    });
+    $("huy-don-bo-nho-dem").addEventListener("click", () => {
+      dialog.close();
+      clean.focus();
+    });
+    $("xac-nhan-don").addEventListener("click", async () => {
+      dialog.close();
+      clean.disabled = true;
+      result.textContent = "Đang dọn bộ nhớ đệm…";
+      await act(async () => {
+        const data = await post("/api/cache/cleanup");
+        result.textContent = `Đã giải phóng ${cacheBytes(data.freed_bytes)}.`;
+        return data;
+      }, "Đã dọn bộ nhớ đệm.", (message) => { result.textContent = message; });
+      await loadCache();
+      clean.focus();
+    });
+    window.addEventListener("hashchange", () => {
+      if (location.hash === "#thiet-bi") loadCache();
+    });
+    loadCache();
   }
 
   function bindTheme() {
@@ -1123,6 +1273,7 @@
     showView();
     window.addEventListener("hashchange", () => showView(true));
     bind();
+    bindCache();
     if (!demo) session().catch(() => {});
     loadIdentity();
     refresh();

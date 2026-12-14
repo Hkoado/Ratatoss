@@ -1,0 +1,205 @@
+"""QA acceptance tests for R1.3 L01/L03: delivery conflicts and ENOSPC on assembly.
+
+Real NodeStore on disk and a real NodeAgent with synthetic files. No Croc, no
+controller traffic (``_maybe_publish`` only touches the local store).
+
+Expected behaviour:
+* L01: the planned path is taken by another file after consent. The existing
+  file is never overwritten and the received batches stay in the inventory. No
+  automatic renaming: docs/ux.md requires the user to choose another name, so
+  delivery moves only through ``publish_delivery(destination=...)``.
+* L03: ENOSPC while assembling (immediate or after a partial write). The agent
+  records ``NO_SPACE`` in ``job_errors``, keeps the verified inventory, leaves
+  no partial output and no early receipt, a later retry succeeds, and the error
+  clears.
+"""
+
+import asyncio
+import errno
+import hashlib
+import shutil
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+from uuid import uuid4
+
+from ratatoss import store as store_module
+from ratatoss.agent import NodeAgent
+from ratatoss.controller_client import ControllerClient
+from ratatoss.manifest import build_manifest
+from ratatoss.store import NodeStore, StoreError
+
+PAYLOAD = b"abcdefghij"
+PIECE, BATCH = 3, 6
+
+
+def enospc(*_args, **_kwargs):
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def partial_enospc(manifest, batches, stage, *_args, **_kwargs):
+    """Write part of the assembled file, then run out of space."""
+    with (Path(stage) / "ratatoss-assemble-partial.tmp").open("wb") as stream:
+        stream.write(PAYLOAD[:4])
+    raise OSError(errno.ENOSPC, "No space left on device")
+
+
+class DeliveryLab(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(__file__).resolve().parent / f".tmp-sonnet-delivery-{uuid4().hex}"
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.source = self.root / "sample.bin"
+        self.source.write_bytes(PAYLOAD)
+        self.downloads = self.root / "downloads"
+        self.downloads.mkdir()
+        self.output = self.downloads / "sample.bin"
+        self.manifest = build_manifest(self.source, piece_size=PIECE, batch_size=BATCH)
+        self.job_id, self.offer_id = str(uuid4()), str(uuid4())
+        self.store = NodeStore(self.root / "node")
+        self.addCleanup(self.store.close)
+        self.agent = NodeAgent(
+            self.store, ControllerClient("http://127.0.0.1:9", allow_http=True),
+            adapters=lambda link: None, budgets={}, max_source_bytes=1 << 20,
+            download_dir=self.downloads, piece_size=PIECE, batch_size=BATCH,
+            load_saved_credentials=False,
+        )
+
+    def accept_and_receive_all(self):
+        self.store.register_target(
+            self.job_id, str(uuid4()), self.offer_id, self.manifest, self.output,
+            consent_request_key=str(uuid4()), allow_forward=False,
+        )
+        for batch_id, payload in enumerate((PAYLOAD[:BATCH], PAYLOAD[BATCH:])):
+            assignment = str(uuid4())
+            self.store.begin_receive(self.job_id, batch_id, assignment).write_bytes(payload)
+            self.store.commit_receive(assignment)
+        self.assertEqual(self.store.inventory(self.job_id), (0, 1))
+
+    def publish(self):
+        asyncio.run(self.agent._maybe_publish(self.job_id))
+
+    def job(self):
+        return self.store.local_job(self.job_id)
+
+    def delivered_files(self):
+        return sorted(path.name for path in self.downloads.iterdir())
+
+    def receipts(self):
+        return [e for e in self.store.pending_events(self.job_id) if e["event_kind"] == "RECEIPT"]
+
+
+class SameNameConflictTests(DeliveryLab):
+    def test_store_refuses_to_overwrite_and_keeps_inventory(self):
+        self.accept_and_receive_all()
+        self.output.write_bytes(b"user data")
+        with self.assertRaisesRegex(StoreError, "^PATH_CONFLICT$"):
+            self.store.publish_delivery(self.job_id)
+        self.assertEqual(self.output.read_bytes(), b"user data")
+        self.assertEqual(self.store.inventory(self.job_id), (0, 1))
+        self.assertEqual(self.receipts(), [])
+
+    def test_agent_does_not_rename_on_conflict_and_repeat_ticks_are_safe(self):
+        self.accept_and_receive_all()
+        self.output.write_bytes(b"user data")
+        for _ in range(2):
+            self.publish()
+            self.assertEqual(self.output.read_bytes(), b"user data")
+            self.assertEqual(self.delivered_files(), ["sample.bin"], "no automatic rename")
+            self.assertEqual(self.job()["inventory"], (0, 1))
+            self.assertNotEqual(self.job()["delivery_state"], "PUBLISHED")
+            self.assertEqual(self.receipts(), [])
+
+    def test_explicit_destination_after_conflict_delivers_and_keeps_batches(self):
+        self.accept_and_receive_all()
+        self.output.write_bytes(b"user data")
+        with self.assertRaisesRegex(StoreError, "^PATH_CONFLICT$"):
+            self.store.publish_delivery(self.job_id)
+        chosen = self.downloads / "sample-chosen.bin"
+
+        self.assertEqual(self.store.publish_delivery(self.job_id, destination=chosen), chosen)
+
+        self.assertEqual(self.output.read_bytes(), b"user data")
+        self.assertEqual(hashlib.sha256(chosen.read_bytes()).hexdigest(), self.manifest.sha256)
+        job = self.job()
+        self.assertEqual(job["delivery_state"], "PUBLISHED")
+        self.assertEqual(Path(job["delivery_path"]), chosen)
+        self.assertEqual(job["inventory"], (0, 1), "batches must be preserved")
+        self.assertEqual(len(self.receipts()), 1)
+
+    def test_explicit_destination_that_also_exists_is_refused(self):
+        self.accept_and_receive_all()
+        self.output.write_bytes(b"user data")
+        chosen = self.downloads / "taken.bin"
+        chosen.write_bytes(b"other")
+        with self.assertRaisesRegex(StoreError, "^PATH_CONFLICT$"):
+            self.store.publish_delivery(self.job_id, destination=chosen)
+        self.assertEqual(chosen.read_bytes(), b"other")
+        self.assertEqual(self.output.read_bytes(), b"user data")
+        self.assertEqual(self.job()["inventory"], (0, 1))
+
+
+class AssemblyNoSpaceMixin:
+    failure = None
+
+    def test_store_maps_enospc_to_no_space_and_retains_inventory(self):
+        self.accept_and_receive_all()
+        with patch.object(store_module, "assemble_batches", self.failure):
+            with self.assertRaises(StoreError) as caught:
+                self.store.publish_delivery(self.job_id)
+        self.assertEqual(caught.exception.args[0], "NO_SPACE")
+        self.assertEqual(self.store.inventory(self.job_id), (0, 1))
+        self.assertFalse(self.output.exists())
+        self.assertEqual(self.delivered_files(), [])
+        self.assertEqual(self.receipts(), [])
+
+    def test_agent_reports_no_space_keeps_inventory_then_retry_delivers(self):
+        self.accept_and_receive_all()
+        with patch.object(store_module, "assemble_batches", self.failure):
+            self.publish()  # Must not raise out of the agent.
+
+        self.assertEqual(self.agent.job_errors.get(self.job_id), "NO_SPACE")
+        job = self.job()
+        self.assertEqual(job["inventory"], (0, 1), "batches must survive ENOSPC")
+        self.assertIn(job["delivery_state"], ("PLANNED", "PUBLISHING"),
+                      "delivery must stay retryable after ENOSPC")
+        self.assertFalse(self.output.exists(), "no partial output may be published")
+        self.assertEqual(self.delivered_files(), [])
+        self.assertEqual(self.receipts(), [], "no early receipt")
+
+        self.publish()  # Space is available again.
+
+        job = self.job()
+        self.assertEqual(job["delivery_state"], "PUBLISHED")
+        self.assertEqual(Path(job["delivery_path"]), self.output)
+        self.assertEqual(hashlib.sha256(self.output.read_bytes()).hexdigest(), self.manifest.sha256)
+        self.assertNotIn(self.job_id, self.agent.job_errors, "NO_SPACE must clear after success")
+        self.assertEqual(self.delivered_files(), ["sample.bin"])
+        self.assertEqual(len(self.receipts()), 1)
+
+    def test_no_space_never_overwrites_a_file_that_appears_before_retry(self):
+        self.accept_and_receive_all()
+        with patch.object(store_module, "assemble_batches", self.failure):
+            self.publish()
+        self.assertEqual(self.agent.job_errors.get(self.job_id), "NO_SPACE")
+        self.output.write_bytes(b"user data")  # A file claims the name during the outage.
+
+        self.publish()
+
+        self.assertEqual(self.output.read_bytes(), b"user data")
+        self.assertEqual(self.delivered_files(), ["sample.bin"], "no automatic rename")
+        self.assertEqual(self.job()["inventory"], (0, 1))
+        self.assertNotEqual(self.job()["delivery_state"], "PUBLISHED")
+        self.assertEqual(self.receipts(), [])
+
+
+class ImmediateNoSpaceTests(AssemblyNoSpaceMixin, DeliveryLab):
+    failure = staticmethod(enospc)
+
+
+class PartialWriteNoSpaceTests(AssemblyNoSpaceMixin, DeliveryLab):
+    failure = staticmethod(partial_enospc)
+
+
+if __name__ == "__main__":
+    unittest.main()

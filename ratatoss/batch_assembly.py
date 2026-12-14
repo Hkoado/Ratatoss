@@ -32,6 +32,40 @@ def _input_io_error(batch_id: int, cause: OSError) -> BatchInputError:
     )
 
 
+class _PieceCheck:
+    """Hash the piece segments of one batch from the same bytes that are copied."""
+
+    def __init__(self, manifest: Manifest, batch_meta):
+        start = batch_meta.offset // manifest.piece_size
+        count = (batch_meta.size + manifest.piece_size - 1) // manifest.piece_size
+        self.expected = [piece.sha256 for piece in manifest.pieces[start:start + count]]
+        self.piece_size = manifest.piece_size
+        self.index = 0
+        self.filled = 0
+        self.hasher = sha256()
+
+    def update(self, chunk: bytes) -> bool:
+        view = memoryview(chunk)
+        while len(view):
+            take = min(self.piece_size - self.filled, len(view))
+            self.hasher.update(view[:take])
+            self.filled += take
+            view = view[take:]
+            if self.filled == self.piece_size and not self._close():
+                return False
+        return True
+
+    def finish(self) -> bool:
+        return (self.filled == 0 or self._close()) and self.index == len(self.expected)
+
+    def _close(self) -> bool:
+        ok = self.index < len(self.expected) and self.hasher.hexdigest() == self.expected[self.index]
+        self.index += 1
+        self.filled = 0
+        self.hasher = sha256()
+        return ok
+
+
 def _read_batch(stream, size: int, batch_id: int) -> bytes:
     try:
         return stream.read(size)
@@ -102,6 +136,7 @@ def assemble_batches(
                     )
 
                 batch_hasher = sha256()
+                pieces = _PieceCheck(manifest, batch_meta)
                 batch_read = 0
 
                 try:
@@ -118,6 +153,10 @@ def assemble_batches(
                             )
                         destination.write(chunk)
                         batch_hasher.update(chunk)
+                        if not pieces.update(chunk):
+                            raise BatchInputError(
+                                batch_id, f"Piece SHA-256 digest mismatch in batch index {batch_id}",
+                            )
                         batch_read += len(chunk)
 
                     trailing = _read_batch(src, 1, batch_id)
@@ -126,6 +165,10 @@ def assemble_batches(
                             batch_id, f"Batch file at index {batch_id} has trailing bytes beyond {batch_meta.size}",
                         )
 
+                if not pieces.finish():
+                    raise BatchInputError(
+                        batch_id, f"Piece SHA-256 digest mismatch in batch index {batch_id}",
+                    )
                 if batch_hasher.hexdigest() != batch_meta.sha256:
                     raise BatchInputError(
                         batch_id, f"Batch SHA-256 digest mismatch at index {batch_id}: "

@@ -2,6 +2,7 @@
 
 from contextlib import closing, contextmanager
 from dataclasses import replace
+import errno
 import json
 import os
 from pathlib import Path
@@ -456,9 +457,8 @@ class NodeStore:
         try:
             with self._job_lock(job_id):
                 self._prepare_tx(job_id, batch_id, path)
-                if cancel_event is not None:
-                    self._active_tx.setdefault((job_id, batch_id), {})[path] = cancel_event
-                    registered = True
+                self._active_tx.setdefault((job_id, batch_id), {})[path] = cancel_event or Event()
+                registered = True
             yield path
         finally:
             if registered:
@@ -604,7 +604,9 @@ class NodeStore:
                 stage.mkdir(mode=0o700)
                 sync_directory(stage.parent)
                 for batch_id, path in batches.items():
-                    state = self._batch_state(path, manifest, batch_id)
+                    # Metadata-only check; content (piece, batch, full SHA-256) is
+                    # verified once, in-stream, by assemble_batches.
+                    state = _file_state(path, manifest.batches[batch_id].size, lambda: True)
                     if state != "AVAILABLE":
                         with self._job_lock(job_id), self._db(write=True) as db:
                             self._invalidate(db, job_id, batch_id, state)
@@ -632,6 +634,13 @@ class NodeStore:
                     self._recover_delivery(job_id, manifest, {
                         "intended_path": str(destination), "state": "PUBLISHING",
                     })
+                if isinstance(exc, BatchInputError):
+                    raise StoreError("BATCH_NOT_AVAILABLE") from exc
+                if isinstance(exc, OSError) and (
+                    exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+                ):
+                    # Batches stay in the inventory; delivery is retryable.
+                    raise StoreError("NO_SPACE") from exc
                 raise
             receipt = self._receipt(manifest)
             with self._db(write=True) as db:

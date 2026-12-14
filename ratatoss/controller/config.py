@@ -1,8 +1,8 @@
 """Load controller topology and lease budgets from an operator-owned TOML file."""
 
 import tomllib
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from math import ceil, floor
 from pathlib import Path
@@ -17,6 +17,7 @@ from .schedule import FixedSchedule
 
 DEFAULT_MAX_MANIFEST_BYTES = 4 * 1024**2
 DEFAULT_MAX_TARGETS = 32
+PathMetadata = tuple[bool, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -24,13 +25,15 @@ class PlarsConfig:
     telemetry: RouteTelemetry
     cooldown: CooldownConfig
     bottlenecks: Mapping[str, int]
-    paths: Mapping[tuple[str, str, str], tuple[bool, tuple[str, ...]]]
+    paths: Mapping[tuple[str, str, str], PathMetadata]
     tolerance_ms: int
     starvation_ms: int
     decision_log: Path
     mode: str
     min_samples: int | None
     sample_digest: str | None
+    path_resolver: Callable[[str, str, str], PathMetadata] | None = None
+    link_estimates: Mapping[str, RouteEstimate] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -185,9 +188,42 @@ def _routes(entries: object, slots: Mapping[str, int], *, plars: bool = False
 
 def _plars(value: object, entries: list[dict], schedule: FixedSchedule,
            profiles: Mapping[str, LeaseProfile], parent: Path) -> PlarsConfig:
+    settings, limits = _plars_settings(value, parent)
+    paths, estimates = {}, {}
+    for entry in entries:
+        for prefix in ("", "relay_"):
+            link = entry.get(f"{prefix}link")
+            if link is None:
+                if any(f"{prefix}{key}" in entry for key in ("wan", "resources")):
+                    raise ValueError("Route metadata requires a link")
+                continue
+            wan, resources = _path_metadata(entry, prefix, limits, wan_default=link in schedule.relay_links)
+            profile = profiles.get(link)
+            if profile is None:
+                raise ValueError("Every PLARS route link requires a lease budget")
+            pair = entry["source"], entry["target"]
+            kind = "relay" if link in schedule.relay_links else "direct"
+            paths[*pair, link] = wan, resources
+            # When a legacy relay-only primary also defines a relay fallback,
+            # only the explicit fallback can be selected by FixedSchedule.
+            if not prefix and kind == "relay" and "relay_link" in entry:
+                continue
+            estimates[RouteKey(*pair, kind)] = RouteEstimate(
+                profile.setup_budget_ms, profile.min_goodput_bps,
+            )
+    if not estimates:
+        raise ValueError("PLARS requires at least one route")
+    telemetry = RouteTelemetry(TelemetryConfig(value["alpha"], next(iter(estimates.values())), estimates))
+    digest = None
+    if "samples" in value:
+        telemetry, digest = _plars_samples(value["samples"], parent, telemetry)
+    return PlarsConfig(telemetry, paths=MappingProxyType(paths), sample_digest=digest, **settings)
+
+
+def _plars_settings(value, parent: Path, *, allow_samples: bool = True):
     _fields(value, {"alpha", "tolerance_ms", "starvation_ms", "cooldown_ms", "min_gain_ms",
                     "min_gain_permille", "decision_log", "mode", "bottlenecks"},
-            {"min_samples", "samples"}, "plars")
+            {"min_samples", "samples"} if allow_samples else {"min_samples"}, "plars")
     mode = value["mode"]
     if mode not in ("direct", "gateway", "swarm", "auto"):
         raise ValueError("PLARS mode must be direct, gateway, swarm or auto")
@@ -205,45 +241,53 @@ def _plars(value: object, entries: list[dict], schedule: FixedSchedule,
     limits = {name: _positive(rate, "bottleneck bps") for name, rate in raw_limits.items()}
     if "" in limits:
         raise ValueError("Bottleneck names must be non-empty")
-    paths, estimates = {}, {}
-    for entry in entries:
-        for prefix in ("", "relay_"):
-            link = entry.get(f"{prefix}link")
-            if link is None:
-                if any(f"{prefix}{key}" in entry for key in ("wan", "resources")):
-                    raise ValueError("Route metadata requires a link")
-                continue
-            resources = entry.get(f"{prefix}resources", [])
-            wan = entry.get(f"{prefix}wan", link in schedule.relay_links)
-            if (type(wan) is not bool or not isinstance(resources, list)
-                    or not all(isinstance(name, str) and name in limits for name in resources)
-                    or len(set(resources)) != len(resources)):
-                raise ValueError("Invalid PLARS route resource metadata")
-            profile = profiles.get(link)
-            if profile is None:
-                raise ValueError("Every PLARS route link requires a lease budget")
-            pair = entry["source"], entry["target"]
-            kind = "relay" if link in schedule.relay_links else "direct"
-            paths[*pair, link] = wan, tuple(resources)
-            # When a legacy relay-only primary also defines a relay fallback,
-            # only the explicit fallback can be selected by FixedSchedule.
-            if not prefix and kind == "relay" and "relay_link" in entry:
-                continue
-            estimates[RouteKey(*pair, kind)] = RouteEstimate(
-                profile.setup_budget_ms, profile.min_goodput_bps,
-            )
-    # Every route uses a locked, keyed estimate. This initial value comes from
-    # the same configured budgets and is unused for configured paths.
-    if not estimates:
-        raise ValueError("PLARS requires at least one route")
-    telemetry = RouteTelemetry(TelemetryConfig(value["alpha"], next(iter(estimates.values())), estimates))
-    digest = None
-    if "samples" in value:
-        telemetry, digest = _plars_samples(value["samples"], parent, telemetry)
     cooldown = CooldownConfig(value["cooldown_ms"], value["min_gain_ms"], value["min_gain_permille"])
-    return PlarsConfig(telemetry, cooldown, MappingProxyType(limits), MappingProxyType(paths),
-                       tolerance, _positive(value["starvation_ms"], "plars starvation_ms"),
-                       (parent / decision_log).resolve(), mode, min_samples, digest)
+    return dict(cooldown=cooldown, bottlenecks=MappingProxyType(limits), tolerance_ms=tolerance,
+                starvation_ms=_positive(value["starvation_ms"], "plars starvation_ms"),
+                decision_log=(parent / decision_log).resolve(), mode=mode, min_samples=min_samples), limits
+
+
+def _path_metadata(entry, prefix: str, limits, *, wan_default: bool = False):
+    resources = entry.get(f"{prefix}resources", [])
+    wan = entry.get(f"{prefix}wan", wan_default)
+    if (type(wan) is not bool or not isinstance(resources, list)
+            or not all(isinstance(name, str) and name in limits for name in resources)
+            or len(set(resources)) != len(resources)):
+        raise ValueError("Invalid PLARS route resource metadata")
+    return wan, tuple(resources)
+
+
+def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin: str
+                        ) -> tuple[int, Mapping[str, int], PlarsConfig] | None:
+    """Load role-based PLARS routes for the locally owned controller."""
+    try:
+        with path.open("rb") as stream:
+            config = tomllib.load(stream)
+    except FileNotFoundError:
+        return None
+    _fields(config, {"max_sessions", "links", "plars"}, set(), "embedded PLARS")
+    settings, limits = _plars_settings(config["plars"], path.parent, allow_samples=False)
+    links = config["links"]
+    _fields(links, {"direct"}, {"relay"}, "embedded PLARS links")
+    if links.keys() - profiles.keys():
+        raise ValueError("Embedded PLARS links must use configured Node transport profiles")
+    templates, estimates, slots = {}, {}, {}
+    for link, entry in links.items():
+        _fields(entry, {"max_sessions", "origin_resources", "origin_wan", "peer_resources", "peer_wan"},
+                set(), "embedded PLARS link")
+        slots[link] = _positive(entry["max_sessions"], "link max_sessions")
+        for role in ("origin_", "peer_"):
+            templates[link, role] = _path_metadata(entry, role, limits)
+        profile = profiles[link]
+        estimates[link] = RouteEstimate(profile.setup_budget_ms, profile.min_goodput_bps)
+
+    def path_metadata(source: str, _target: str, link: str) -> PathMetadata:
+        return templates[link, "origin_" if source == origin else "peer_"]
+
+    telemetry = RouteTelemetry(TelemetryConfig(config["plars"]["alpha"], estimates["direct"]))
+    policy = PlarsConfig(telemetry, paths=MappingProxyType({}), sample_digest=None,
+                         path_resolver=path_metadata, link_estimates=MappingProxyType(estimates), **settings)
+    return _positive(config["max_sessions"], "max_sessions"), MappingProxyType(slots), policy
 
 
 def _plars_samples(reference: object, parent: Path,

@@ -165,7 +165,24 @@ class PlarsScheduler:
         return issued, records, grants, modes, receipt_cursor
 
     def path(self, source: str, target: str, link: str) -> tuple[bool, tuple[str, ...]]:
+        if self.policy.path_resolver is not None:
+            return self.policy.path_resolver(source, target, link)
         return self.policy.paths.get((source, target, link), (False, ()))
+
+    def route_keys(self, devices):
+        if self.policy.path_resolver is None:
+            yield from self.policy.paths
+            return
+        schedule = self.config.schedule
+        for source in devices:
+            if not (source.can_transmit and source.online and source.reconciled):
+                continue
+            for target in devices:
+                if not (target.is_target and target.online and target.reconciled):
+                    continue
+                for route_link in (schedule.direct_link, schedule.relay_link):
+                    if (link := route_link(source.device_id, target.device_id)) is not None:
+                        yield source.device_id, target.device_id, link
 
     def members(self, registry, job_id, origin, busy_rx, busy_tx):
         members = {row["device_id"]: row for row in registry.rows(
@@ -207,7 +224,8 @@ class PlarsScheduler:
         devices_by_id = {device.device_id: device for device in devices}
         sizes = {batch.batch_id: batch.size for batch in batches}
         ready_routes, rejected, samples = [], [], []
-        for (source_id, target_id, link), (wan, resources) in self.policy.paths.items():
+        for source_id, target_id, link in self.route_keys(devices):
+            wan, resources = self.path(source_id, target_id, link)
             source, target = devices_by_id.get(source_id), devices_by_id.get(target_id)
             if (source is None or target is None or not source.can_transmit or not target.is_target
                     or not source.online or not source.reconciled or not target.online or not target.reconciled):
@@ -224,6 +242,8 @@ class PlarsScheduler:
                 continue
             profile = self.config.lease_profiles[link]
             estimate = self.telemetry.route(source_id, target_id, kind, wan=wan, resources=resources)
+            if link_estimate := self.policy.link_estimates.get(link):
+                estimate = replace(estimate, goodput_bps=link_estimate.goodput_bps, setup_ms=link_estimate.setup_ms)
             route = replace(
                 estimate, link=link, verify_ms=profile.verify_commit_ms,
                 lease_budget_ms=min(profile.lease_ms, profile.adapter_timeout_ms),
