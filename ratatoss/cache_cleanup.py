@@ -32,8 +32,12 @@ PART_PATTERNS = ("rx-*.part", "tx-*.part", "source.part")
 
 def close_grace_ms(value: str | None) -> int:
     """Grace after closure in ms; unset or malformed values fall back to the safe default."""
-    if value and value.isascii() and value.isdigit() and int(value) <= MAX_GRACE_SECONDS:
-        return int(value) * 1000
+    if value and value.isascii() and value.isdigit():
+        digits = value.lstrip("0") or "0"
+        if len(digits) <= len(str(MAX_GRACE_SECONDS)):
+            seconds = int(digits)
+            if seconds <= MAX_GRACE_SECONDS:
+                return seconds * 1000
     return CLOSE_GRACE_SECONDS * 1000
 
 

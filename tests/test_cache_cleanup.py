@@ -14,6 +14,21 @@ from ratatoss.store import NodeStore
 from test_node_agent import Browser, NodeServer, wait
 
 
+class CloseGraceTests(unittest.TestCase):
+    def test_decimal_values_are_bounded_without_counting_leading_zeroes(self):
+        default = cache_cleanup.CLOSE_GRACE_SECONDS * 1000
+        cases = (
+            ("oversized", "9" * 4301, default),
+            ("all zeroes", "0" * 4301, 0),
+            ("padded upper bound", "0" * 4301 + "86400", 86_400_000),
+            ("above upper bound", "86401", default),
+            ("non-ASCII digits", "１２", default),
+        )
+        for name, value, expected in cases:
+            with self.subTest(name=name):
+                self.assertEqual(cache_cleanup.close_grace_ms(value), expected)
+
+
 class CacheAgent:
     def __init__(self, store):
         self.store = store
@@ -49,6 +64,15 @@ class CacheTests(unittest.TestCase):
         server = NodeServer(lambda: CacheAgent(self.store))
         self.addCleanup(server.close)
         return Browser(server.port).open()
+
+    def test_oversized_grace_configuration_keeps_cache_api_available(self):
+        _, closed = self.source(close=True)
+        with patch.dict(os.environ, {"RATATOSS_CACHE_CLOSE_GRACE_SECONDS": "9" * 4301}):
+            browser = self.browser()
+        status, state, _ = browser.request("GET", "/api/cache")
+        self.assertEqual(status, 200)
+        self.assertEqual((state["total_bytes"], state["reclaimable_bytes"]), (self.size, 0))
+        self.assertTrue(closed.is_file())
 
     def test_loopback_guard_bodyless_cleanup_and_idempotency(self):
         _, active = self.source()
