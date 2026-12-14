@@ -15,7 +15,8 @@ def removal_supported() -> bool:
 
 
 def _same_private_file(current, expected) -> bool:
-    return (stat.S_ISREG(current.st_mode) and current.st_nlink == 1 and current.st_ino != 0
+    return (stat.S_ISREG(current.st_mode) and current.st_nlink == expected.st_nlink
+            and current.st_nlink in (1, 2) and current.st_ino != 0
             and os.path.samestat(current, expected)
             and not getattr(current, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 

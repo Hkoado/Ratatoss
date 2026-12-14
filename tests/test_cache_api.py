@@ -11,7 +11,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
-from ratatoss.cache_cleanup import cache_retention_days
+from ratatoss import cache_cleanup
+from ratatoss.cache_cleanup import cache_retention_days, scan_cache
 from ratatoss._cache_files import removal_supported
 from ratatoss.manifest import build_manifest
 from ratatoss.store import NodeStore
@@ -39,7 +40,8 @@ class CacheApiTests(unittest.TestCase):
         self.payload = b"synthetic cache api bytes"
         self.fixture.write_bytes(self.payload)
         self.size = len(self.payload)
-        self.environ = self.enterContext(patch.dict(os.environ, {"RATATOSS_CACHE_RETENTION_DAYS": ""}))
+        self.environ = self.enterContext(patch.dict(os.environ, {"RATATOSS_CACHE_RETENTION_DAYS": "",
+                                                                   "RATATOSS_CACHE_CLOSE_GRACE_SECONDS": "0"}))
 
     def source(self, *, close=False):
         job_id = str(uuid4())
@@ -191,7 +193,7 @@ class CacheApiTests(unittest.TestCase):
 
         with patch.object(cache_cleanup, "remove_cache_file", stop_after_first):
             with self.assertRaises(KeyboardInterrupt):
-                cache_cleanup.scan_cache(self.store, None, frozenset(), remove=True)
+                cache_cleanup.scan_cache(self.store, None, frozenset(), remove=True, grace_ms=0)
         self.assertEqual(sum(path.exists() for path in (first, second)), 1)
         root = self.store.root
         self.store.close()
@@ -225,6 +227,135 @@ class CacheApiTests(unittest.TestCase):
         browser = self.browser()
         self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": 0})
         self.assertEqual(reserved.read_bytes(), self.payload)
+
+    def delivered_target(self, *, close=True):
+        """A TARGET job whose single batch is cached and whose file is published."""
+        reserved = self.directory / f"delivered-{uuid4().hex}.bin"
+        job_id, assignment_id = str(uuid4()), str(uuid4())
+        manifest = build_manifest(self.fixture)
+        self.store.register_target(job_id, str(uuid4()), str(uuid4()), manifest, reserved,
+                                   consent_request_key=str(uuid4()), allow_forward=False)
+        self.store.begin_receive(job_id, 0, assignment_id).write_bytes(self.payload)
+        self.store.commit_receive(assignment_id)
+        self.store.publish_delivery(job_id)
+        if close:
+            self.store.close_job(job_id)
+        return job_id, reserved, self.store._batch_path(job_id, 0)
+
+    def test_default_grace_keeps_a_just_closed_job_even_for_manual_cleanup(self):
+        self.environ.pop("RATATOSS_CACHE_CLOSE_GRACE_SECONDS")
+        _, closed = self.source(close=True)
+        browser = self.browser()
+        state = browser.request("GET", "/api/cache")[1]
+        self.assertEqual((state["total_bytes"], state["reclaimable_bytes"]), (self.size, 0))
+        self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": 0})
+        self.assertTrue(closed.is_file())
+        with self.store._db(write=True) as db:
+            db.execute("UPDATE local_jobs SET created_at_ms = 1, closed_at_ms = closed_at_ms - 61000")
+        self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": self.size})
+
+    def test_busy_is_evaluated_live_under_the_job_lock(self):
+        job_id, closed = self.source(close=True)
+        seen = []
+
+        def busy(job):
+            seen.append(job)
+            return True
+
+        self.assertEqual(scan_cache(self.store, None, busy, remove=True, grace_ms=0), (0, 0, 0))
+        self.assertEqual(seen, [job_id])
+        self.assertTrue(closed.is_file())
+        self.assertEqual(scan_cache(self.store, None, lambda job: False, remove=True, grace_ms=0),
+                         (self.size, self.size, self.size))
+
+    def test_orphan_staging_of_closed_job_is_removed_and_unblocks_the_linked_batch(self):
+        _, reserved, batch = self.delivered_target()
+        part = batch.parent / f"tx-{uuid4().hex}.part"
+        os.link(batch, part)
+        rx = batch.parent / f"rx-{uuid4()}.part"
+        rx.write_bytes(b"half")
+        foreign = batch.parent / f"tx-{uuid4().hex}.part"
+        os.link(self.fixture, foreign)  # Aliases a user file: never ours to remove.
+        browser = self.browser()
+        state = browser.request("GET", "/api/cache")[1]
+        self.assertEqual(state["reclaimable_bytes"], self.size + 4)
+        self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": self.size + 4})
+        self.assertFalse(part.exists() or batch.exists() or rx.exists())
+        self.assertTrue(foreign.is_file())
+        self.assertEqual(self.fixture.read_bytes(), self.payload)
+        self.assertEqual(reserved.read_bytes(), self.payload)
+
+    def test_orphan_staging_of_job_with_a_live_transfer_is_kept(self):
+        job_id, _ = self.source()
+        with self.store.tx_batch(job_id, 0) as staging:
+            self.store.close_job(job_id)
+            self.assertEqual(self.browser().post("/api/cache/cleanup"), {"freed_bytes": 0})
+            self.assertTrue(staging.is_file())
+        self.assertEqual(self.browser().post("/api/cache/cleanup"), {"freed_bytes": self.size})
+
+    def test_corrupt_batch_without_storage_path_is_still_retired(self):
+        job_id, _, batch = self.delivered_target()
+        with self.store._db(write=True) as db:
+            db.execute("UPDATE local_batches SET state = 'CORRUPT', storage_path = NULL WHERE job_id = ?", (job_id,))
+        browser = self.browser()
+        self.assertEqual(browser.request("GET", "/api/cache")[1]["total_bytes"], self.size)
+        self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": self.size})
+        self.assertFalse(batch.exists())
+
+    def test_closed_job_with_stuck_publishing_row_is_retired(self):
+        job_id, reserved, batch = self.delivered_target()
+        with self.store._db(write=True) as db:
+            db.execute("UPDATE delivery SET state = 'PUBLISHING', published_at_ms = NULL WHERE job_id = ?", (job_id,))
+        self.assertEqual(self.browser().post("/api/cache/cleanup"), {"freed_bytes": self.size})
+        self.assertFalse(batch.exists())
+        self.assertEqual(reserved.read_bytes(), self.payload)
+
+    def test_unidentifiable_user_files_give_503_not_zero_bytes(self):
+        _, closed = self.source(close=True)
+        browser = self.browser()
+        with patch.object(cache_cleanup, "_user_deliveries", return_value=None):
+            for method in ("GET", "POST"):
+                status, body, _ = browser.request(method, "/api/cache" + ("/cleanup" if method == "POST" else ""))
+                self.assertEqual((status, body["error"]["code"] if "error" in body else body),
+                                 (503, "CACHE_UNAVAILABLE"))
+        self.assertTrue(closed.is_file())
+
+    def test_user_file_stat_failure_is_reported_not_swallowed(self):
+        _, reserved, batch = self.delivered_target()
+        real = Path.stat
+
+        def deny(path, *args, **kwargs):
+            if path == reserved:
+                raise PermissionError("synthetic")
+            return real(path, *args, **kwargs)
+
+        with patch.object(Path, "stat", deny):
+            with self.assertRaises(OSError):
+                scan_cache(self.store, None, frozenset(), remove=True, grace_ms=0)
+        self.assertTrue(batch.is_file())
+
+    def test_malformed_retention_reports_config_error_and_keeps_grace(self):
+        self.environ["RATATOSS_CACHE_RETENTION_DAYS"] = "30d"
+        self.environ.pop("RATATOSS_CACHE_CLOSE_GRACE_SECONDS")
+        _, closed = self.source(close=True)
+        browser = self.browser()
+        state = browser.request("GET", "/api/cache")[1]
+        self.assertEqual(state, {"total_bytes": self.size, "reclaimable_bytes": 0, "retention_days": None,
+                                 "config_error": "INVALID_RETENTION_DAYS"})
+        self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": 0})
+        self.assertTrue(closed.is_file())
+
+    def test_starter_mode_answers_node_not_configured(self):
+        browser = self.browser_for(None)
+        for method, path in (("GET", "/api/cache"), ("POST", "/api/cache/cleanup")):
+            status, body, _ = browser.request(method, path)
+            self.assertEqual(status, 503)
+            self.assertEqual(body["error"]["code"], "NODE_NOT_CONFIGURED")
+
+    def browser_for(self, agent):
+        server = NodeServer(lambda: agent)
+        self.addCleanup(server.close)
+        return Browser(server.port).open()
 
 
 if __name__ == "__main__":

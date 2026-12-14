@@ -23,6 +23,20 @@ def cache_retention_days(value: str | None) -> int | None:
     return int(value)
 
 
+# Proposed value (not measured): a job closed this recently may still have a worker that has been
+# cancelled but not yet exited, so no cache is retired before this grace has passed.
+CLOSE_GRACE_SECONDS = 60
+MAX_GRACE_SECONDS = 86_400
+PART_PATTERNS = ("rx-*.part", "tx-*.part", "source.part")
+
+
+def close_grace_ms(value: str | None) -> int:
+    """Grace after closure in ms; unset or malformed values fall back to the safe default."""
+    if value and value.isascii() and value.isdigit() and int(value) <= MAX_GRACE_SECONDS:
+        return int(value) * 1000
+    return CLOSE_GRACE_SECONDS * 1000
+
+
 def _canonical_uuid(value):
     try:
         return str(UUID(value)) == value
@@ -40,7 +54,8 @@ def _cache_paths(store, db, job):
     else:
         for batch in db.execute("SELECT batch_id, storage_path FROM local_batches WHERE job_id = ?", (job_id,)):
             path = store._batch_path(job_id, batch["batch_id"])
-            if batch["storage_path"] and Path(batch["storage_path"]) == path:
+            # A batch demoted to CORRUPT has no storage_path but its canonical file stays on disk.
+            if batch["storage_path"] is None or Path(batch["storage_path"]) == path:
                 paths.add(path)
     for attempt in db.execute(
         "SELECT assignment_id, staging_path FROM local_attempts WHERE job_id = ? AND role = 'RX'", (job_id,)
@@ -78,6 +93,34 @@ def _cache_file(path):
     return None
 
 
+def _orphan_parts(store, job_id, owned):
+    """Leftover staging of a closed job: private files, or a link to one of the job's own cache files."""
+    directory = store._directory(job_id)
+    try:
+        check_path(directory, directory=True)
+        names = sorted(path for pattern in PART_PATTERNS for path in directory.glob(pattern))
+    except (OSError, ValueError):
+        return {}
+    own_ids = set()
+    for path in owned:
+        try:
+            info = check_path(path)
+        except (OSError, ValueError):
+            continue
+        own_ids.add((info.st_dev, info.st_ino))
+    parts = {}
+    for path in names:
+        try:
+            info = check_path(path)
+        except (OSError, ValueError):
+            continue
+        if not info.st_ino:
+            continue
+        if info.st_nlink == 1 or (info.st_nlink == 2 and (info.st_dev, info.st_ino) in own_ids):
+            parts[path] = info
+    return parts
+
+
 def _queued_intent(store, job_id):
     for directory in ("controller-publications", "publications", "withdrawals"):
         path = store.root / directory / f"{job_id}.json"
@@ -92,10 +135,17 @@ def _queued_intent(store, job_id):
     return False
 
 
-def scan_cache(store, retention_days: int | None, busy_jobs: frozenset[str], *, remove: bool = False):
-    """Return total, reclaimable and removed logical bytes from private files."""
+def scan_cache(store, retention_days: int | None, busy, *, remove: bool = False,
+               grace_ms: int = CLOSE_GRACE_SECONDS * 1000):
+    """Return total, reclaimable and removed logical bytes from private files.
+
+    `busy` is a job-id collection or a callable evaluated under the job lock, so a worker that
+    started or is still stopping is seen at the moment of removal. Raises OSError when the user's
+    delivered files cannot all be identified, so a caller never mistakes that for an empty cache.
+    """
+    is_busy = busy if callable(busy) else busy.__contains__
     now_ms = time_ns() // 1_000_000
-    cutoff = now_ms - DAY_MS * (retention_days or 0)
+    cutoff = now_ms - max(DAY_MS * (retention_days or 0), grace_ms)
     can_remove = removal_supported()
     with store._db() as db:
         jobs = [job_id for (job_id,) in db.execute("SELECT job_id FROM local_jobs")]
@@ -108,23 +158,48 @@ def scan_cache(store, retention_days: int | None, busy_jobs: frozenset[str], *, 
             if job is None:
                 continue
             closed = job["closed_at_ms"]
-            eligible = (can_remove and closed is not None and closed <= cutoff and job_id not in busy_jobs
-                        and all(active_job != job_id for active_job, _ in store._active_tx.copy())
-                        and not _queued_intent(store, job_id)
-                        and db.execute("""SELECT 1 FROM outbox WHERE job_id = ?
+            # A closed job never publishes again, so a stale PUBLISHING row does not hold its cache.
+            quiescent = (can_remove and closed is not None and not is_busy(job_id)
+                         and all(active_job != job_id for active_job, _ in store._active_tx.copy())
+                         and not _queued_intent(store, job_id)
+                         and db.execute("""SELECT 1 FROM outbox WHERE job_id = ?
                             UNION ALL SELECT 1 FROM local_attempts WHERE job_id = ? AND closed_at_ms IS NULL
-                            UNION ALL SELECT 1 FROM delivery WHERE job_id = ? AND state = 'PUBLISHING'
-                            LIMIT 1""", (job_id, job_id, job_id)).fetchone() is None)
+                            LIMIT 1""", (job_id, job_id)).fetchone() is None)
+            eligible = quiescent and closed <= cutoff
             if remove and not eligible:
                 continue
-            candidates = {path: info for path in _cache_paths(store, db, job) if (info := _cache_file(path))}
-            if not candidates:
+            owned = _cache_paths(store, db, job)
+            candidates = {path: info for path in owned if (info := _cache_file(path))}
+            parts = _orphan_parts(store, job_id, owned) if quiescent else {}
+            if not candidates and not parts:
                 continue
             protected = _user_deliveries(db)
             if protected is None:
-                continue
+                raise OSError("Delivered files could not all be identified")
             final_paths, final_ids = protected
             directory_changed = False
+            for path, info in parts.items():
+                if path in final_paths or (info.st_dev, info.st_ino) in final_ids:
+                    continue
+                # A shared part holds no bytes of its own: removal frees them via the linked batch, which
+                # a removing scan measures afresh. A read-only scan reports them here.
+                shared = info.st_nlink > 1 and remove
+                if not shared:
+                    total += info.st_size
+                if not eligible:
+                    continue
+                if not shared:
+                    reclaimable += info.st_size
+                if remove:
+                    try:
+                        size = remove_cache_file(path, info)
+                    except OSError:
+                        continue
+                    removed += 0 if info.st_nlink > 1 else size
+                    directory_changed |= bool(size)
+            if remove and parts:
+                # Dropping a staging link leaves the batch with a single name; measure it afresh.
+                candidates = {path: info for path in owned if (info := _cache_file(path))}
             for path, info in candidates.items():
                 identity = (info.st_dev, info.st_ino)
                 if path in final_paths or identity in final_ids:

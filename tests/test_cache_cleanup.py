@@ -35,7 +35,8 @@ class CacheTests(unittest.TestCase):
         self.payload = b"synthetic cache bytes"
         self.fixture.write_bytes(self.payload)
         self.size = len(self.payload)
-        self.enterContext(patch.dict(os.environ, {"RATATOSS_CACHE_RETENTION_DAYS": ""}))
+        self.enterContext(patch.dict(os.environ, {"RATATOSS_CACHE_RETENTION_DAYS": "",
+                                                          "RATATOSS_CACHE_CLOSE_GRACE_SECONDS": "0"}))
 
     def source(self, *, close=False):
         job_id = str(uuid4())

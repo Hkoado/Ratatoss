@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from .cache_cleanup import cache_retention_days, scan_cache
+from .cache_cleanup import cache_retention_days, close_grace_ms, scan_cache
 from .settings import DEFAULT_NODE_PORT, LOOPBACK
 from .store import StoreError
 
@@ -88,13 +88,21 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
         # A malformed value must not start deletion or block startup: automatic cleanup stays off.
         LOGGER.warning("Ignoring invalid RATATOSS_CACHE_RETENTION_DAYS; automatic cache cleanup is off")
         retention_days = None
+        cache_config_error = "INVALID_RETENTION_DAYS"
+    else:
+        cache_config_error = None
+    cache_grace_ms = close_grace_ms(os.environ.get("RATATOSS_CACHE_CLOSE_GRACE_SECONDS"))
+
+    def cache_busy(job_id):
+        # Read live under the job lock; a worker is listed until its process has really stopped.
+        nodes = agent.agents() if paired else (agent,)
+        return any(worker.job_id == job_id for node in nodes for worker in list(node.workers.values()))
 
     async def cache_scan(*, remove: bool = False):
         if cache_store is None:
             return 0, 0, 0
-        agents = agent.agents() if paired else (agent,)
-        busy_jobs = frozenset(worker.job_id for node in agents for worker in node.workers.values())
-        return await run_in_threadpool(scan_cache, cache_store, retention_days, busy_jobs, remove=remove)
+        return await run_in_threadpool(scan_cache, cache_store, retention_days, cache_busy,
+                                       remove=remove, grace_ms=cache_grace_ms)
 
     async def maintain_cache(stopping):
         while not stopping.is_set():
@@ -189,14 +197,21 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
 
     @app.get("/api/cache")
     async def cache_usage():
+        if agent is None:
+            return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
         try:
             total, reclaimable, _ = await cache_scan()
         except (OSError, sqlite3.Error, StoreError):
             return _error(503, "CACHE_UNAVAILABLE", "Chưa đọc được bộ nhớ đệm của Node.")
-        return {"total_bytes": total, "reclaimable_bytes": reclaimable, "retention_days": retention_days}
+        usage = {"total_bytes": total, "reclaimable_bytes": reclaimable, "retention_days": retention_days}
+        if cache_config_error:
+            usage["config_error"] = cache_config_error
+        return usage
 
     @app.post("/api/cache/cleanup")
     async def cache_cleanup(request: Request):
+        if agent is None:
+            return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
         if request.query_params:
             return _error(400, "INVALID_REQUEST", "Yêu cầu dọn bộ nhớ đệm không nhận tham số.")
         try:

@@ -95,6 +95,8 @@
   }
 
   function offerDeadline(iso) {
+    // new Date(null) is the epoch, so a missing deadline must not reach the Date parser.
+    if (typeof iso !== "string" || !iso) return "Chưa rõ thời hạn";
     const timestamp = new Date(iso);
     if (Number.isNaN(timestamp.valueOf())) return "Chưa rõ thời hạn";
     const time = element("time", "", timestamp.toLocaleString("vi-VN", {

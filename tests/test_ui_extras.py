@@ -153,6 +153,22 @@ class UiExtrasChromeTests(unittest.TestCase):
         cleanup = [p for p in self.stub.posts if p[0] == "/api/cache/cleanup"]
         self.assertEqual(cleanup, [("/api/cache/cleanup", b"")])
 
+    def test_missing_deadline_is_not_shown_as_epoch(self):
+        from playwright.sync_api import expect
+        self.open_view("Nhận")
+        unknown = self.page.locator('[data-offer-id="o-unknown"]')
+        expect(unknown).to_contain_text("Chưa rõ thời hạn")
+        expect(unknown).not_to_contain_text("1970")
+
+    def test_cache_config_error_is_explained(self):
+        from playwright.sync_api import expect
+        self.stub.cache = {"total_bytes": 0, "reclaimable_bytes": 0, "retention_days": None,
+                           "config_error": "INVALID_RETENTION_DAYS"}
+        self.open_view("Thiết bị")
+        panel = self.page.locator("#bo-nho-dem")
+        expect(panel).to_contain_text("RATATOSS_CACHE_RETENTION_DAYS không hợp lệ")
+        expect(panel).to_contain_text("Không tự động dọn")
+
     def test_scheduler_speed_and_eta(self):
         from playwright.sync_api import expect
         src = self.page.locator('[data-job-id="j-src"]')

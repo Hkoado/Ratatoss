@@ -1068,6 +1068,10 @@
       add("Thời gian giữ", Number.isInteger(days) && days >= 0 ? `${cacheNumber.format(days)} ngày`
         : days === null ? "Không tự động dọn" : "Không xác định");
       info.replaceChildren(list);
+      if (data.config_error === "INVALID_RETENTION_DAYS") {
+        info.append(element("p", "rt-hint", "Giá trị RATATOSS_CACHE_RETENTION_DAYS không hợp lệ nên Node "
+          + "tắt dọn tự động. Dọn thủ công vẫn bỏ qua lượt truyền đang chạy hoặc vừa đóng."));
+      }
       clean.disabled = false;
     } catch (error) {
       info.replaceChildren(element("p", "rt-hint",
