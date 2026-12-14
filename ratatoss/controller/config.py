@@ -304,12 +304,45 @@ def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin
     return _positive(config["max_sessions"], "max_sessions"), MappingProxyType(slots), policy
 
 
+_WINDOWS_FORBIDDEN = frozenset('<>:"|?*')
+_WINDOWS_DEVICES = frozenset({"CON", "PRN", "AUX", "NUL",
+                              *(f"{name}{digit}" for name in ("COM", "LPT")
+                                for digit in "123456789¹²³")})
+
+
+def _portable_name(raw: str) -> None:
+    """Reject names a Windows Node cannot create, so one profile means the same on every Node."""
+    for part in PureWindowsPath(raw).parts:
+        if (any(char in _WINDOWS_FORBIDDEN or ord(char) < 32 for char in part)
+                or part.endswith((".", " "))
+                or part.split(".", 1)[0].rstrip(" ").upper() in _WINDOWS_DEVICES):
+            raise ValueError("Embedded PLARS decision_log must use plain file names that every platform accepts")
+
+
+def _no_links_below(base: Path, parts: tuple[str, ...]) -> None:
+    """Refuse a symlink or reparse point (junction) at any step of the path under the data directory."""
+    current = base
+    for part in parts:
+        current = current / part
+        try:
+            info = os.lstat(current)
+        except FileNotFoundError:
+            return
+        except OSError:
+            raise ValueError("Embedded PLARS decision_log could not be checked") from None
+        # Windows symlink and mount point (junction) reparse tags; cloud placeholders are not links.
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0) in (0xA000000C, 0xA0000003):
+            raise ValueError("Embedded PLARS decision_log must not pass through a link")
+
+
 def _embedded_log(raw: str, parent: Path) -> Path:
     """Keep the decision log a relative path inside the Node data directory."""
     if ("\0" in raw or PureWindowsPath(raw).anchor or PurePosixPath(raw).is_absolute()
             or ".." in PureWindowsPath(raw).parts):
         raise ValueError("Embedded PLARS decision_log must be a relative path inside the data directory")
+    _portable_name(raw)
     base = parent.resolve()
+    _no_links_below(base, PureWindowsPath(raw).parts)
     resolved = (base / raw).resolve()
     if resolved == base or not resolved.is_relative_to(base):
         raise ValueError("Embedded PLARS decision_log must be a relative path inside the data directory")

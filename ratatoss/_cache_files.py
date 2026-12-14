@@ -5,6 +5,14 @@ import os
 import stat
 from uuid import uuid4
 
+QUARANTINE_PREFIX = ".cache-retire-"
+
+
+def is_quarantine_name(name: str) -> bool:
+    suffix = name[len(QUARANTINE_PREFIX):]
+    return (name.startswith(QUARANTINE_PREFIX) and len(suffix) == 32
+            and all(char in "0123456789abcdef" for char in suffix))
+
 
 def removal_supported() -> bool:
     return os.name == "nt" or (
@@ -18,6 +26,9 @@ def _same_private_file(current, expected) -> bool:
     return (stat.S_ISREG(current.st_mode) and current.st_nlink == expected.st_nlink
             and current.st_nlink in (1, 2) and current.st_ino != 0
             and os.path.samestat(current, expected)
+            # A freed inode number can be reused by a new file: size and mtime tell them apart. Not
+            # ctime, which a rename updates on POSIX.
+            and current.st_size == expected.st_size and current.st_mtime_ns == expected.st_mtime_ns
             and not getattr(current, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
 
 
@@ -78,6 +89,23 @@ def _remove_windows(path, expected):
         return info.st_size
 
 
+def _restore(quarantine_fd, parent_fd, name, moved):
+    """Put a replaced entry back without ever overwriting a newer one; otherwise leave it quarantined."""
+    try:
+        if stat.S_ISDIR(moved.st_mode):
+            # Directories cannot be hard-linked; a rename is safe only while the name is still vacant.
+            try:
+                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                os.rename("payload", name, src_dir_fd=quarantine_fd, dst_dir_fd=parent_fd)
+        else:
+            os.link("payload", name, src_dir_fd=quarantine_fd, dst_dir_fd=parent_fd, follow_symlinks=False)
+            os.unlink("payload", dir_fd=quarantine_fd)
+    except OSError:
+        # Kept as `payload` for manual recovery. No automatic cleanup removes an entry under this name.
+        pass
+
+
 def _remove_posix(path, expected):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     with ExitStack() as pinned:
@@ -88,7 +116,12 @@ def _remove_posix(path, expected):
         current = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         if not _same_private_file(current, expected):
             return 0
-        quarantine = f".cache-retire-{uuid4().hex}"
+        if is_quarantine_name(path.parent.name):
+            # Already inside a private 0700 retirement directory: a leftover of an interrupted removal.
+            # A process of the same user could delete the file directly anyway, so no further move.
+            os.unlink(path.name, dir_fd=parent_fd)
+            return current.st_size
+        quarantine = f"{QUARANTINE_PREFIX}{uuid4().hex}"
         os.mkdir(quarantine, mode=0o700, dir_fd=parent_fd)
         try:
             quarantine_fd = os.open(quarantine, flags, dir_fd=parent_fd)
@@ -97,17 +130,12 @@ def _remove_posix(path, expected):
                 moved = os.stat("payload", dir_fd=quarantine_fd, follow_symlinks=False)
                 if not _same_private_file(moved, expected):
                     # A concurrent writer replaced the name. Restore without replacing any newer file.
-                    os.link("payload", path.name, src_dir_fd=quarantine_fd, dst_dir_fd=parent_fd,
-                            follow_symlinks=False)
-                    os.unlink("payload", dir_fd=quarantine_fd)
+                    _restore(quarantine_fd, parent_fd, path.name, moved)
                     return 0
-                try:
-                    os.unlink("payload", dir_fd=quarantine_fd)
-                except OSError:
-                    # Preserve a name for the payload when a failed unlink can be rolled back.
-                    os.link("payload", path.name, src_dir_fd=quarantine_fd, dst_dir_fd=parent_fd,
-                            follow_symlinks=False)
-                    raise
+                # Verified: give it back its own name so a scan after a crash recognises it, and never
+                # hard-link it a second time. A failed unlink then simply leaves the one retained name.
+                os.rename("payload", path.name, src_dir_fd=quarantine_fd, dst_dir_fd=quarantine_fd)
+                os.unlink(path.name, dir_fd=quarantine_fd)
                 return moved.st_size
             finally:
                 os.close(quarantine_fd)
@@ -115,5 +143,5 @@ def _remove_posix(path, expected):
             try:
                 os.rmdir(quarantine, dir_fd=parent_fd)
             except OSError:
-                # Preserve an interrupted or unrestorable entry for manual recovery.
+                # Not empty after an interrupted or unrestorable removal: kept for the next scan.
                 pass

@@ -24,6 +24,15 @@ def _sha256(path):
 
 
 @unittest.skipUnless(os.environ.get("RATATOSS_TEST_CHROMIUM"), "RATATOSS_TEST_CHROMIUM not set")
+
+
+def open_progress(page):
+    """Progress is the second tab of the "Luồng truyền" sidebar entry."""
+    page.get_by_role("navigation", name="Điều hướng chính").get_by_role(
+        "link", name="Luồng truyền", exact=True).click()
+    page.locator("#luong-truyen").get_by_role("link", name="Tiến độ", exact=True).click()
+
+
 class RealNodeUiTests(capacity.SharedVolumeCapacityTests):
     # Reuse start_job/launch/offer helpers only; the inherited API tests run in their own module.
     test_shared_volume_rechecks_before_consent = None
@@ -73,7 +82,7 @@ class RealNodeUiTests(capacity.SharedVolumeCapacityTests):
                 self.assertTrue(decided.value.ok)
                 self.routes[tuple(ids)] = nodes.LINK
 
-                page.get_by_role("navigation").get_by_role("link", name="Tiến độ", exact=True).click()
+                open_progress(page)
                 job = page.locator(f'[data-job-id="{job_id}"]')
                 retry = job.get_by_role("button", name="Thử lưu lại")
                 expect(retry).to_be_visible(timeout=30000)
@@ -81,7 +90,7 @@ class RealNodeUiTests(capacity.SharedVolumeCapacityTests):
 
                 # Reload keeps the NO_SPACE state and the retry control (server state, not page state).
                 page.reload()
-                page.get_by_role("navigation").get_by_role("link", name="Tiến độ", exact=True).click()
+                open_progress(page)
                 expect(retry).to_be_visible(timeout=20000)
                 expect(job.locator("input")).to_have_count(0)
 
@@ -143,6 +152,7 @@ class RealNodeUiTests(capacity.SharedVolumeCapacityTests):
         posts = []
         target_page.on("request", lambda r: posts.append(r.url) if r.method == "POST" else None)
         target_page.get_by_role("navigation").get_by_role("link", name="Thiết bị", exact=True).click()
+        target_page.get_by_role("tab", name="Bộ nhớ đệm").click()
         panel = target_page.locator("#bo-nho-dem")
         status, cache, _ = self.target_browser.request("GET", "/api/cache")
         self.assertEqual(status, 200, cache)

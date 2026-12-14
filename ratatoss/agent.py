@@ -32,7 +32,7 @@ from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
 from ._store_files import check_path, sync_directory
-from .controller_client import ControllerClient, ControllerError, ControllerUnavailable
+from .controller_client import MAX_RETRY_AFTER_S, ControllerClient, ControllerError, ControllerUnavailable
 from .embedded_controller import write_private_json
 from .manifest import DEFAULT_BATCH_SIZE, DEFAULT_PIECE_SIZE
 from .node_config import Credentials, LinkBudget, load_credentials, save_credentials
@@ -338,7 +338,7 @@ class NodeAgent:
             return await self._send_outbox_events(job_id)
 
     def _defer_outbox(self, job_id: str, retry_after: int | None = None) -> None:
-        delay = random.uniform(1, 3) if retry_after is None else retry_after
+        delay = random.uniform(1, 3) if retry_after is None else max(0, min(retry_after, MAX_RETRY_AFTER_S))
         self._backoff[job_id] = self.clock() + delay
 
     async def _send_outbox_events(self, job_id: str) -> bool:
@@ -504,8 +504,19 @@ class NodeAgent:
         report = None
         try:
             worker.phase = "preparing"
-            staging = await asyncio.to_thread(self.store.begin_receive, worker.job_id, worker.batch_id,
-                                              worker.assignment_id)
+            begin = asyncio.ensure_future(asyncio.to_thread(
+                self.store.begin_receive, worker.job_id, worker.batch_id, worker.assignment_id))
+            try:
+                staging = await asyncio.shield(begin)
+            except asyncio.CancelledError:
+                # The thread keeps running after a cancel. Wait for it so the abort below sees the
+                # attempt and releases its hold.
+                while not begin.done():
+                    with suppress(asyncio.CancelledError):
+                        await asyncio.wait({begin})
+                with suppress(Exception):
+                    begin.result()
+                raise
             sent_at = self.clock()
             try:
                 ready = await self._call("POST", f"/v1/assignments/{worker.assignment_id}/ready",
@@ -1316,6 +1327,8 @@ class NodeAgent:
         return {**extra,
             "job_id": job_id, "role": job["role"], "file_name": manifest.name,
             "scheduler": status.get("scheduler"),
+            **({"scheduler_note": status["scheduler_note"]}
+               if isinstance(status.get("scheduler_note"), str) and status["scheduler_note"] else {}),
             "state": state if job_id not in self.unpublished else "UNPUBLISHED",
             "consent": job["consent"], "allow_forward": job["allow_forward"],
             "error": error, "progress": progress,

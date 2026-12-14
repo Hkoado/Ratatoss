@@ -73,6 +73,7 @@ class NodeStore:
         self._locks = WeakValueDictionary()
         self._locks_guard = Lock()
         self._active_tx: dict[tuple[str, int], dict[Path, Event]] = {}
+        self._receive_holds: dict[str, tuple[str, int, Path]] = {}
         self._deferred_deliveries: set[str] = set()
         lock_path = self.root / "store.lock"
         if os.path.lexists(lock_path):
@@ -278,23 +279,56 @@ class NodeStore:
                     if (attempt["job_id"], attempt["batch_id"], attempt["boot_id"], attempt["role"],
                         attempt["state"]) != (job_id, batch_id, self.boot_id, "RX", "ASSIGNED"):
                         raise StoreError("ASSIGNMENT_CONFLICT")
-                    return staging
-                db.execute(
-                    """INSERT INTO local_batches (job_id, batch_id, state, updated_at_ms)
-                       VALUES (?, ?, 'MISSING', ?) ON CONFLICT(job_id, batch_id) DO NOTHING""",
-                    (job_id, batch_id, _now()),
-                )
-                db.execute(
-                    """INSERT INTO local_attempts
-                       (assignment_id, job_id, batch_id, boot_id, role, staging_path, state, created_at_ms)
-                       VALUES (?, ?, ?, ?, 'RX', ?, 'ASSIGNED', ?)""",
-                    (assignment_id, job_id, batch_id, self.boot_id, str(staging), _now()),
-                )
+                else:
+                    db.execute(
+                        """INSERT INTO local_batches (job_id, batch_id, state, updated_at_ms)
+                           VALUES (?, ?, 'MISSING', ?) ON CONFLICT(job_id, batch_id) DO NOTHING""",
+                        (job_id, batch_id, _now()),
+                    )
+                    db.execute(
+                        """INSERT INTO local_attempts
+                           (assignment_id, job_id, batch_id, boot_id, role, staging_path, state, created_at_ms)
+                           VALUES (?, ?, ?, ?, 'RX', ?, 'ASSIGNED', ?)""",
+                        (assignment_id, job_id, batch_id, self.boot_id, str(staging), _now()),
+                    )
+            # Hold only after the transaction committed: a failed COMMIT must not leak a hold.
+            self._hold_receive(job_id, batch_id, staging, assignment_id)
         return staging
+
+    def _hold_receive(self, job_id, batch_id, staging, assignment_id):
+        """Register a live RX like a TX so a cache cleanup never treats its staging as reclaimable.
+
+        close_job() closes the attempt row at once, but the transport process may still be
+        writing. The hold lasts until commit_receive or abort_receive, which the agent calls
+        only after the transport has stopped. Callers hold the job lock.
+        """
+        self._active_tx.setdefault((job_id, batch_id), {})[staging] = Event()
+        self._receive_holds[assignment_id] = (job_id, batch_id, staging)
+
+    def _release_receive(self, job_id, batch_id, staging):
+        with self._job_lock(job_id):
+            active = self._active_tx.get((job_id, batch_id))
+            if active is None:
+                return
+            active.pop(staging, None)
+            if not active:
+                del self._active_tx[(job_id, batch_id)]
 
     def commit_receive(self, assignment_id: str) -> Path:
         """Verify after the RX worker stops, publish, then commit availability and ACK."""
         assignment_id = _uuid(assignment_id)
+        try:
+            return self._commit_receive(assignment_id)
+        finally:
+            self._release_attempt(assignment_id)
+
+    def _release_attempt(self, assignment_id):
+        # In-memory only: it must not fail, or it would hide the error of the caller's finally.
+        held = self._receive_holds.pop(assignment_id, None)
+        if held is not None:
+            self._release_receive(*held)
+
+    def _commit_receive(self, assignment_id: str) -> Path:
         with self._db() as db:
             attempt = db.execute("SELECT * FROM local_attempts WHERE assignment_id = ?", (assignment_id,)).fetchone()
         if attempt is None or attempt["role"] != "RX" or attempt["boot_id"] != self.boot_id:
@@ -876,9 +910,9 @@ class NodeStore:
                     (_now(), job_id),
                 )
                 db.execute("DELETE FROM outbox WHERE job_id = ?", (job_id,))
-            for (active_job, _), events in self._active_tx.items():
+            for (active_job, _), events in list(self._active_tx.items()):
                 if active_job == job_id:
-                    for event in events.values():
+                    for event in list(events.values()):
                         event.set()
 
     def abort_receive(self, assignment_id: str, *, state: str = "FAILED") -> None:
@@ -886,6 +920,12 @@ class NodeStore:
         assignment_id = _uuid(assignment_id)
         if state not in ("FAILED", "CANCELED"):
             raise ValueError("Expected FAILED or CANCELED")
+        try:
+            self._abort_receive(assignment_id, state)
+        finally:
+            self._release_attempt(assignment_id)
+
+    def _abort_receive(self, assignment_id, state):
         with self._db() as db:
             attempt = db.execute("SELECT * FROM local_attempts WHERE assignment_id = ?",
                                  (assignment_id,)).fetchone()
@@ -893,12 +933,17 @@ class NodeStore:
             return
         with self._job_lock(attempt["job_id"]):
             with self._db(write=True) as db:
+                # Read the state under the lock: close_job() may have closed the row since the read above.
+                current = db.execute("SELECT state FROM local_attempts WHERE assignment_id = ?",
+                                     (assignment_id,)).fetchone()
                 closed = db.execute(
                     """UPDATE local_attempts SET state = ?, closed_at_ms = max(created_at_ms, ?)
                        WHERE assignment_id = ? AND closed_at_ms IS NULL""",
                     (state, _now(), assignment_id),
                 ).rowcount
-            if closed:
+            # close_job() may already have closed the row while the transport was still running.
+            # The caller stops the transport before aborting, so the staging is ours to discard.
+            if closed or (current is not None and current["state"] in ("CANCELED", "FAILED")):
                 discard_staging(self._receive_path(attempt["job_id"], assignment_id))
 
     def _scan_batches(self, job_id, manifest, source):

@@ -126,118 +126,136 @@
           </div>
         </dl>
         <div class="dashboard-panels">
-          <details class="rt-card paired-card" id="tong-quan-cap-ghep" open>
-            <summary>
-              <h2>Thiết bị đã ghép</h2>
-              <span class="paired-count" id="tong-quan-so-cap-ghep">0</span>
-              <svg class="rt-icon paired-chevron" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-                <path d="m6 9 6 6 6-6"></path>
-              </svg>
-            </summary>
-            <div class="rt-stack">
-              <div id="tong-quan-thiet-bi"><p class="rt-hint">Chưa có thông tin thiết bị.</p></div>
-              <a class="rt-button" href="#thiet-bi">Quản lý thiết bị</a>
+          <article class="rt-card rt-stack dashboard-card" id="tong-quan-the-thiet-bi" aria-labelledby="tong-quan-thiet-bi-tieu-de">
+            <h2 id="tong-quan-thiet-bi-tieu-de">Thiết bị đã ghép</h2>
+            <details class="drop-box" id="tong-quan-cap-ghep">
+              <summary>
+                <span><span class="paired-count" id="tong-quan-so-cap-ghep">0</span> thiết bị</span>
+                <svg class="rt-icon drop-chevron" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6"></path>
+                </svg>
+              </summary>
+              <div class="drop-list" id="tong-quan-thiet-bi"><p class="rt-hint">Chưa có thông tin thiết bị.</p></div>
+            </details>
+            <a class="rt-button dashboard-action" href="#thiet-bi">Quản lý thiết bị</a>
+          </article>
+          <article class="rt-card rt-stack dashboard-card" id="tong-quan-the-tien-do" aria-labelledby="tong-quan-tien-do-tieu-de">
+            <h2 id="tong-quan-tien-do-tieu-de">Tiến độ truyền tệp</h2>
+            <div class="rt-field" id="tong-quan-chon-luot" hidden>
+              <label for="tong-quan-luot">Lượt truyền</label>
+              <select class="rt-input" id="tong-quan-luot"></select>
             </div>
-          </details>
-          <article class="rt-card rt-stack">
-            <h2>Tiến độ truyền tệp</h2>
             <p id="tong-quan-ten-tep" hidden></p>
             <div id="tong-quan-tien-do" class="rt-transfer">
               <p class="rt-hint">Chưa có lượt truyền.</p>
             </div>
-            <a class="rt-button" href="#tien-do">Xem tiến độ</a>
+            <a class="rt-button dashboard-action" href="#tien-do">Xem tiến độ</a>
           </article>
         </div>
       </section>
 
       <section class="view" id="thiet-bi" aria-labelledby="thiet-bi-tieu-de" hidden>
         <div class="view-header"><h1 id="thiet-bi-tieu-de" tabindex="-1">Thiết bị</h1></div>
-        <div class="rt-card rt-stack">
-          <h2>Node cục bộ</h2>
-          <div id="thiet-bi-thong-tin"><p class="rt-hint">Chưa có thông tin Node.</p></div>
-          <form id="ghi-danh" class="rt-stack" hidden>
-            <p class="rt-hint">Nhập mã ghi danh quản trị viên gửi cho máy này.</p>
-            <label class="rt-field">
-              Tên thiết bị <input class="rt-input" name="display_name" required maxlength="64" autocomplete="off">
-            </label>
-            <label class="rt-field">
-              Mã ghi danh
-              <input class="rt-input" name="enrollment_code" required autocomplete="off" spellcheck="false">
-            </label>
-            <button class="rt-button rt-button-primary" type="submit">Ghi danh</button>
-          </form>
+        <div class="rt-tabs" role="tablist" aria-label="Quản lý thiết bị" id="thiet-bi-tabs">
+          <button class="rt-tab" type="button" role="tab" id="tab-node" aria-controls="panel-node" aria-selected="true">Node cục bộ</button>
+          <button class="rt-tab" type="button" role="tab" id="tab-bo-nho-dem" aria-controls="panel-bo-nho-dem" aria-selected="false" tabindex="-1">Bộ nhớ đệm</button>
+          <button class="rt-tab" type="button" role="tab" id="tab-ghep" aria-controls="panel-ghep" aria-selected="false" tabindex="-1">Ghép thiết bị</button>
+          <button class="rt-tab" type="button" role="tab" id="tab-da-ghep" aria-controls="panel-da-ghep" aria-selected="false" tabindex="-1">Đã ghép <span class="paired-count" id="tab-so-cap-ghep">0</span></button>
         </div>
-        <div id="bo-nho-dem" class="rt-card rt-stack" aria-labelledby="bo-nho-dem-tieu-de">
-          <h2 id="bo-nho-dem-tieu-de">Bộ nhớ đệm</h2>
-          <div id="bo-nho-dem-thong-tin"><p class="rt-hint">Đang đọc bộ nhớ đệm.</p></div>
-          <div class="rt-actions">
-            <button class="rt-button" type="button" id="don-bo-nho-dem" disabled>Dọn bộ nhớ đệm</button>
-          </div>
-          <p class="rt-hint" id="bo-nho-dem-ket-qua" role="status"></p>
-          <dialog class="rt-dialog" id="xac-nhan-don-bo-nho-dem" aria-labelledby="don-bo-nho-dem-tieu-de">
-            <div class="rt-stack">
-              <h3 id="don-bo-nho-dem-tieu-de">Dọn bộ nhớ đệm</h3>
-              <p id="don-bo-nho-dem-mo-ta">Node chỉ xóa phần đệm có thể thu hồi. Lượt truyền đang chạy được bỏ qua.</p>
-              <div class="rt-actions">
-                <button class="rt-button" type="button" id="huy-don-bo-nho-dem" autofocus>Hủy</button>
-                <button class="rt-button rt-button-primary" type="button" id="xac-nhan-don">Xác nhận dọn</button>
-              </div>
-            </div>
-          </dialog>
-        </div>
-        <div id="ghep" class="rt-card rt-stack" hidden>
-          <h2>Ghép thiết bị</h2>
-          <p class="rt-hint">Mở phiên ghép rồi gửi mã cho máy kia. Hai máy so cùng mã đối chiếu trước khi xác nhận.</p>
-          <button class="rt-button rt-button-primary" type="button" id="mo-ghep">Mở phiên ghép</button>
-          <form id="nhan-ma-ghep" class="rt-stack">
-            <label class="rt-field">
-              Mã ghép từ máy kia
-              <input class="rt-input" name="pair_code" required autocomplete="off" spellcheck="false">
-            </label>
-            <button class="rt-button" type="submit">Nhập mã</button>
-          </form>
-          <ul id="danh-sach-ghep" class="rt-list"></ul>
-        </div>
-        <div id="ghep-truc-tiep" class="rt-card rt-stack" hidden>
-          <h2>Ghép trực tiếp</h2>
-          <p class="rt-hint" id="ghep-truc-tiep-huong-dan">Không cần máy điều phối chung. Một máy tạo mã, máy kia nhập mã trong 10 phút. Hai người so cùng sáu chữ số rồi mới xác nhận.</p>
-          <div class="rt-field">
-            <label for="ten-ghep">Tên thiết bị này <span class="field-required" aria-hidden="true">*</span></label>
-            <input class="rt-input" id="ten-ghep" required aria-required="true" maxlength="64" autocomplete="off"
-                   aria-describedby="ten-ghep-loi">
-            <p class="field-error" id="ten-ghep-loi" hidden>Nhập tên thiết bị này trước khi tạo hoặc nhập mã ghép.</p>
-          </div>
-          <button class="rt-button rt-button-primary" type="button" id="tao-ma-ghep">Tạo mã ghép</button>
-          <form id="nhap-ma-ghep" class="rt-stack">
-            <label class="rt-field">
-              Mã ghép từ máy kia
-              <input class="rt-input" name="code" required autocomplete="off" spellcheck="false" placeholder="ABCD-EFGH-JKMN">
-            </label>
-            <button class="rt-button" type="submit">Ghép với máy kia</button>
-          </form>
-          <div id="phien-ghep" class="rt-stack" aria-live="polite"></div>
-        </div>
-        <details id="the-cap-ghep" class="rt-card paired-card" open hidden>
-          <summary>
-            <h2>Thiết bị đã ghép trực tiếp</h2>
-            <span class="paired-count" id="so-cap-ghep">0</span>
-            <svg class="rt-icon paired-chevron" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
-              <path d="m6 9 6 6 6-6"></path>
-            </svg>
-          </summary>
-          <ul id="cap-ghep-truc-tiep" class="rt-list"></ul>
-          <dialog class="rt-dialog" id="xac-nhan-huy-ghep" aria-labelledby="huy-ghep-tieu-de">
-            <form method="dialog" class="rt-stack">
-              <h3 id="huy-ghep-tieu-de">Hủy ghép thiết bị</h3>
-              <p id="huy-ghep-ten"></p>
-              <p>Lượt mời mới sẽ bị chặn. Các lời mời đang chờ có thể bị thu hồi khi máy kia nhận được cập nhật. Lượt đã đồng ý vẫn tiếp tục và có thể được rút ở màn Tiến độ.</p>
-              <div class="rt-actions">
-                <button class="rt-button" value="cancel" autofocus>Quay lại</button>
-                <button class="rt-button rt-button-primary" value="revoke">Xác nhận hủy ghép</button>
-              </div>
+        <div class="rt-tabpanel" role="tabpanel" id="panel-node" aria-labelledby="tab-node">
+          <div class="rt-card rt-stack">
+            <h2>Node cục bộ</h2>
+            <div id="thiet-bi-thong-tin"><p class="rt-hint">Chưa có thông tin Node.</p></div>
+            <form id="ghi-danh" class="rt-stack" hidden>
+              <p class="rt-hint">Nhập mã ghi danh quản trị viên gửi cho máy này.</p>
+              <label class="rt-field">
+                Tên thiết bị <input class="rt-input" name="display_name" required maxlength="64" autocomplete="off">
+              </label>
+              <label class="rt-field">
+                Mã ghi danh
+                <input class="rt-input" name="enrollment_code" required autocomplete="off" spellcheck="false">
+              </label>
+              <button class="rt-button rt-button-primary" type="submit">Ghi danh</button>
             </form>
-          </dialog>
-        </details>
+          </div>
+        </div>
+        <div class="rt-tabpanel" role="tabpanel" id="panel-bo-nho-dem" aria-labelledby="tab-bo-nho-dem" hidden>
+          <div id="bo-nho-dem" class="rt-card rt-stack" aria-labelledby="bo-nho-dem-tieu-de">
+            <h2 id="bo-nho-dem-tieu-de">Bộ nhớ đệm</h2>
+            <div id="bo-nho-dem-thong-tin"><p class="rt-hint">Đang đọc bộ nhớ đệm.</p></div>
+            <div class="rt-actions">
+              <button class="rt-button" type="button" id="don-bo-nho-dem" disabled>Dọn bộ nhớ đệm</button>
+            </div>
+            <p class="rt-hint" id="bo-nho-dem-ket-qua" role="status"></p>
+            <dialog class="rt-dialog" id="xac-nhan-don-bo-nho-dem" aria-labelledby="don-bo-nho-dem-tieu-de">
+              <div class="rt-stack">
+                <h3 id="don-bo-nho-dem-tieu-de">Dọn bộ nhớ đệm</h3>
+                <p id="don-bo-nho-dem-mo-ta">Node chỉ xóa phần đệm có thể thu hồi. Lượt truyền đang chạy được bỏ qua.</p>
+                <div class="rt-actions">
+                  <button class="rt-button" type="button" id="huy-don-bo-nho-dem" autofocus>Hủy</button>
+                  <button class="rt-button rt-button-primary" type="button" id="xac-nhan-don">Xác nhận dọn</button>
+                </div>
+              </div>
+            </dialog>
+          </div>
+        </div>
+        <div class="rt-tabpanel" role="tabpanel" id="panel-ghep" aria-labelledby="tab-ghep" hidden>
+          <div id="ghep" class="rt-card rt-stack" hidden>
+            <h2>Ghép thiết bị</h2>
+            <p class="rt-hint">Mở phiên ghép rồi gửi mã cho máy kia. Hai máy so cùng mã đối chiếu trước khi xác nhận.</p>
+            <button class="rt-button rt-button-primary" type="button" id="mo-ghep">Mở phiên ghép</button>
+            <form id="nhan-ma-ghep" class="rt-stack">
+              <label class="rt-field">
+                Mã ghép từ máy kia
+                <input class="rt-input" name="pair_code" required autocomplete="off" spellcheck="false">
+              </label>
+              <button class="rt-button" type="submit">Nhập mã</button>
+            </form>
+            <ul id="danh-sach-ghep" class="rt-list"></ul>
+          </div>
+          <div id="ghep-truc-tiep" class="rt-card rt-stack" hidden>
+            <h2>Ghép trực tiếp</h2>
+            <p class="rt-hint" id="ghep-truc-tiep-huong-dan">Không cần máy điều phối chung. Một máy tạo mã, máy kia nhập mã trong 10 phút. Hai người so cùng sáu chữ số rồi mới xác nhận.</p>
+            <div class="rt-field">
+              <label for="ten-ghep">Tên thiết bị này <span class="field-required" aria-hidden="true">*</span></label>
+              <input class="rt-input" id="ten-ghep" required aria-required="true" maxlength="64" autocomplete="off"
+                     aria-describedby="ten-ghep-loi">
+              <p class="field-error" id="ten-ghep-loi" hidden>Nhập tên thiết bị này trước khi tạo hoặc nhập mã ghép.</p>
+            </div>
+            <button class="rt-button rt-button-primary" type="button" id="tao-ma-ghep">Tạo mã ghép</button>
+            <form id="nhap-ma-ghep" class="rt-stack">
+              <label class="rt-field">
+                Mã ghép từ máy kia
+                <input class="rt-input" name="code" required autocomplete="off" spellcheck="false" placeholder="ABCD-EFGH-JKMN">
+              </label>
+              <button class="rt-button" type="submit">Ghép với máy kia</button>
+            </form>
+            <div id="phien-ghep" class="rt-stack" aria-live="polite"></div>
+          </div>
+        </div>
+        <div class="rt-tabpanel" role="tabpanel" id="panel-da-ghep" aria-labelledby="tab-da-ghep" hidden>
+          <details id="the-cap-ghep" class="rt-card paired-card" open hidden>
+            <summary>
+              <h2>Thiết bị đã ghép trực tiếp</h2>
+              <span class="paired-count" id="so-cap-ghep">0</span>
+              <svg class="rt-icon paired-chevron" width="20" height="20" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="m6 9 6 6 6-6"></path>
+              </svg>
+            </summary>
+            <ul id="cap-ghep-truc-tiep" class="rt-list"></ul>
+            <dialog class="rt-dialog" id="xac-nhan-huy-ghep" aria-labelledby="huy-ghep-tieu-de">
+              <form method="dialog" class="rt-stack">
+                <h3 id="huy-ghep-tieu-de">Hủy ghép thiết bị</h3>
+                <p id="huy-ghep-ten"></p>
+                <p>Lượt mời mới sẽ bị chặn. Các lời mời đang chờ có thể bị thu hồi khi máy kia nhận được cập nhật. Lượt đã đồng ý vẫn tiếp tục và có thể được rút ở màn Tiến độ.</p>
+                <div class="rt-actions">
+                  <button class="rt-button" value="cancel" autofocus>Quay lại</button>
+                  <button class="rt-button rt-button-primary" value="revoke">Xác nhận hủy ghép</button>
+                </div>
+              </form>
+            </dialog>
+          </details>
+        </div>
       </section>
 
       <section class="view" id="gui" aria-labelledby="gui-tieu-de" hidden>
@@ -252,9 +270,9 @@
             </div>
             <output id="dung-luong-tep" class="rt-hint" aria-live="polite">Chưa chọn tệp.</output>
           </div>
-          <fieldset id="dich-gui" class="rt-fieldset">
-            <legend>Gửi tới thiết bị đã ghép</legend>
-            <p class="rt-hint">Chưa có thiết bị đã ghép.</p>
+          <fieldset id="dich-gui" class="rt-fieldset device-box">
+            <legend>Thiết bị đã ghép · 0</legend>
+            <div class="device-list"><p class="rt-hint">Chưa có thiết bị đã ghép.</p></div>
           </fieldset>
           <p class="rt-hint">Thiết bị được phép chuyển tiếp có thể đọc dữ liệu của lượt gửi.</p>
           <button class="rt-button rt-button-primary" type="submit">Gửi lời mời</button>
@@ -263,6 +281,11 @@
 
       <section class="view" id="nhan" aria-labelledby="nhan-tieu-de" hidden>
         <div class="view-header"><h1 id="nhan-tieu-de" tabindex="-1">Nhận</h1></div>
+        <section id="nhan-may" class="rt-card device-box" aria-labelledby="nhan-may-tieu-de">
+          <h2 id="nhan-may-tieu-de">Lọc theo máy gửi</h2>
+          <div class="device-list" id="nhan-may-ds"></div>
+        </section>
+        <p class="rt-card rt-hint" id="nhan-loc-trong" hidden>Chưa có lời mời từ máy này.</p>
         <div id="danh-sach-nhan" class="rt-transfer rt-stack">
           <p class="rt-card rt-hint">Chưa có lượt gửi đến.</p>
         </div>

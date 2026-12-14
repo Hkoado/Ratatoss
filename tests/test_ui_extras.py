@@ -109,7 +109,15 @@ class UiExtrasChromeTests(unittest.TestCase):
 
     def open_view(self, name):
         # Views other than the overview are hidden until the user picks them in the side nav.
-        self.page.get_by_role("navigation", name="Điều hướng chính").get_by_role("link", name=name, exact=True).click()
+        nav = self.page.get_by_role("navigation", name="Điều hướng chính")
+        if name == "Tiến độ":
+            # Progress is the second tab of the "Luồng truyền" entry.
+            nav.get_by_role("link", name="Luồng truyền", exact=True).click()
+            self.page.locator("#luong-truyen").get_by_role("link", name="Tiến độ", exact=True).click()
+            return
+        nav.get_by_role("link", name=name, exact=True).click()
+        if name == "Thiết bị":
+            self.page.get_by_role("tab", name="Bộ nhớ đệm").click()
 
     def test_offer_space_blocks_only_known_insufficient(self):
         from playwright.sync_api import expect

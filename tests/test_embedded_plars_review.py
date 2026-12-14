@@ -2,6 +2,7 @@
 
 import logging
 import os
+import unittest
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -228,11 +229,14 @@ class EmbeddedPlarsRoundTwoTests(Fixture):
         self.write_profile(PROFILE + RELAY_PROFILE)
         self.assertIn("relay", self.runtime(relay=True).config.schedule.relay_links)
 
+    # The wheel smoke runs a copy of tests/ outside the checkout; GITHUB_WORKSPACE names it.
+    EXAMPLE = (Path(os.environ.get("GITHUB_WORKSPACE") or Path(__file__).resolve().parents[1])
+               / "spec" / "operations" / "embedded-plars.example.toml")
+
+    @unittest.skipUnless(EXAMPLE.is_file(), "spec/ is only in a checkout")
     def test_example_profile_in_spec_loads(self):
         # F6: the annotated example must stay a valid embedded profile.
-        # The wheel smoke runs a copy of tests/ outside the checkout; GITHUB_WORKSPACE names it.
-        root = Path(os.environ.get("GITHUB_WORKSPACE") or Path(__file__).resolve().parents[1])
-        example = root / "spec" / "operations" / "embedded-plars.example.toml"
+        example = self.EXAMPLE
         self.write_profile(example.read_text(encoding="utf-8"))
         runtime = self.runtime(relay=True)
         self.assertIsNotNone(runtime.config.plars)

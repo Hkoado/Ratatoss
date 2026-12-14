@@ -285,6 +285,23 @@ class CacheApiTests(unittest.TestCase):
         self.assertEqual(self.fixture.read_bytes(), self.payload)
         self.assertEqual(reserved.read_bytes(), self.payload)
 
+    def test_receive_staging_owned_by_an_attempt_is_counted_once(self):
+        job_id, assignment_id = str(uuid4()), str(uuid4())
+        self.store.register_target(job_id, str(uuid4()), str(uuid4()), build_manifest(self.fixture),
+                                   self.directory / "never-published.bin",
+                                   consent_request_key=str(uuid4()), allow_forward=False)
+        staging = self.store.begin_receive(job_id, 0, assignment_id)
+        staging.write_bytes(b"half")
+        self.store.close_job(job_id)
+        root = self.store.root
+        self.store.close()  # The transport is gone after a restart: no hold on the staging remains.
+        self.store = self.enterContext(NodeStore(root))
+        browser = self.browser()
+        state = browser.request("GET", "/api/cache")[1]
+        self.assertEqual((state["total_bytes"], state["reclaimable_bytes"]), (4, 4))
+        self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": 4})
+        self.assertFalse(staging.exists())
+
     def test_orphan_staging_of_job_with_a_live_transfer_is_kept(self):
         job_id, _ = self.source()
         with self.store.tx_batch(job_id, 0) as staging:

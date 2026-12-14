@@ -4,7 +4,7 @@ from pathlib import Path
 from time import time_ns
 from uuid import UUID
 
-from ._cache_files import removal_supported, remove_cache_file
+from ._cache_files import QUARANTINE_PREFIX, is_quarantine_name, removal_supported, remove_cache_file
 from ._store_files import check_path, sync_directory
 
 DAY_MS = 86_400_000
@@ -93,12 +93,37 @@ def _cache_file(path):
     return None
 
 
-def _orphan_parts(store, job_id, owned):
-    """Leftover staging of a closed job: private files, or a link to one of the job's own cache files."""
+def _quarantines(store, job_id):
+    """Retirement directories of the job, without following links."""
+    directory = store._directory(job_id)
+    try:
+        check_path(directory, directory=True)
+        found = sorted(directory.glob(f"{QUARANTINE_PREFIX}*"))
+    except (OSError, ValueError):
+        return []
+    valid = []
+    for quarantine in found:
+        try:
+            check_path(quarantine, directory=True)
+        except (OSError, ValueError):
+            continue
+        if is_quarantine_name(quarantine.name):
+            valid.append(quarantine)
+    return valid
+
+
+def _orphan_parts(store, job_id, owned, quarantines=()):
+    """Leftover staging of a closed job: private files, or a link to one of the job's own cache files.
+
+    Looks in the job directory and in its retirement directories (an interrupted removal of a part).
+    Paths already owned through the database are measured as cache files, never twice.
+    """
     directory = store._directory(job_id)
     try:
         check_path(directory, directory=True)
         names = sorted(path for pattern in PART_PATTERNS for path in directory.glob(pattern))
+        names += sorted(path for quarantine in quarantines for pattern in PART_PATTERNS
+                        for path in quarantine.glob(pattern))
     except (OSError, ValueError):
         return {}
     own_ids = set()
@@ -110,6 +135,8 @@ def _orphan_parts(store, job_id, owned):
         own_ids.add((info.st_dev, info.st_ino))
     parts = {}
     for path in names:
+        if path in owned:
+            continue
         try:
             info = check_path(path)
         except (OSError, ValueError):
@@ -119,6 +146,27 @@ def _orphan_parts(store, job_id, owned):
         if info.st_nlink == 1 or (info.st_nlink == 2 and (info.st_dev, info.st_ino) in own_ids):
             parts[path] = info
     return parts
+
+
+def _retired(owned, quarantines):
+    """Owned cache files stranded by an interrupted removal, and empty retirement directories.
+
+    A verified file waits in `.cache-retire-<hex>/` under its own name. Only a name the job owns is
+    recognised; the `payload` entry of an unrestorable replacement is never listed.
+    """
+    names = {path.name for path in owned}
+    files, empties = {}, []
+    for quarantine in quarantines:
+        try:
+            entries = list(quarantine.iterdir())
+        except OSError:
+            continue
+        if not entries:
+            empties.append(quarantine)
+        for entry in entries:
+            if entry.name in names and (info := _cache_file(entry)):
+                files[entry] = info
+    return files, empties
 
 
 def _queued_intent(store, job_id):
@@ -169,9 +217,11 @@ def scan_cache(store, retention_days: int | None, busy, *, remove: bool = False,
             if remove and not eligible:
                 continue
             owned = _cache_paths(store, db, job)
-            candidates = {path: info for path in owned if (info := _cache_file(path))}
-            parts = _orphan_parts(store, job_id, owned) if quiescent else {}
-            if not candidates and not parts:
+            quarantines = _quarantines(store, job_id)
+            retired, empties = _retired(owned, quarantines)
+            candidates = {path: info for path in (*owned, *retired) if (info := _cache_file(path))}
+            parts = _orphan_parts(store, job_id, owned, quarantines) if quiescent else {}
+            if not candidates and not parts and not (eligible and remove and empties):
                 continue
             protected = _user_deliveries(db)
             if protected is None:
@@ -199,7 +249,7 @@ def scan_cache(store, retention_days: int | None, busy, *, remove: bool = False,
                     directory_changed |= bool(size)
             if remove and parts:
                 # Dropping a staging link leaves the batch with a single name; measure it afresh.
-                candidates = {path: info for path in owned if (info := _cache_file(path))}
+                candidates = {path: info for path in (*owned, *retired) if (info := _cache_file(path))}
             for path, info in candidates.items():
                 identity = (info.st_dev, info.st_ino)
                 if path in final_paths or identity in final_ids:
@@ -215,6 +265,16 @@ def scan_cache(store, retention_days: int | None, busy, *, remove: bool = False,
                         continue
                     removed += size
                     directory_changed |= size > 0
+            if eligible and remove:
+                for quarantine in quarantines:
+                    try:
+                        # Re-checked just before: a directory swapped for a link is never removed.
+                        check_path(quarantine, directory=True)
+                        quarantine.rmdir()
+                        directory_changed = True
+                    except (OSError, ValueError):
+                        # Still holds an entry, or was swapped for a link: left for the next scan.
+                        pass
             if directory_changed:
                 try:
                     sync_directory(store._directory(job_id))

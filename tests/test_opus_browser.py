@@ -17,6 +17,13 @@ from ratatoss.node_config import load_credentials
 from test_node_agent import LINK, RELAY, BATCH, Browser, NodeServer, _NoDirectPath, wait
 
 
+def open_progress(page):
+    """Progress is the second tab of the "Luồng truyền" sidebar entry."""
+    page.get_by_role("navigation", name="Điều hướng chính").get_by_role(
+        "link", name="Luồng truyền", exact=True).click()
+    page.locator("#luong-truyen").get_by_role("link", name="Tiến độ", exact=True).click()
+
+
 class _CountingAdapter:
     """Counts send/receive invocations before delegating to the wrapped adapter."""
 
@@ -95,7 +102,7 @@ class OpusRelayBrowserTests(nodes.Lab):
         # No relay transport call on either end before the target's own confirmation.
         self.assertEqual(sum(relay_calls.values()), 0, dict(relay_calls))
 
-        page.get_by_role("navigation").get_by_role("link", name="Tiến độ").click()
+        open_progress(page)
         page.get_by_role("button", name="Chuyển đường truyền").click()
         confirm = page.get_by_role("button", name="Xác nhận chuyển")
         expect(confirm).to_be_focused()
@@ -110,7 +117,7 @@ class OpusRelayBrowserTests(nodes.Lab):
         # Reload: confirmation is persisted state, not page-local. The relay hint only renders
         # while the proposal is open, so assert what stays true: the prompt never returns.
         page.reload()
-        page.get_by_role("navigation").get_by_role("link", name="Tiến độ").click()
+        open_progress(page)
         expect(page.locator(f'[data-id="{job_id}"]')).to_have_count(1, timeout=20000)
         expect(page.get_by_role("button", name="Chuyển đường truyền")).to_have_count(0)
 
@@ -195,7 +202,7 @@ class OpusRetryDeliveryBrowserTests(nodes.Lab):
         page = chrome.new_page()
         page.goto(f"http://127.0.0.1:{b_server.port}/")
         page.reload()
-        page.get_by_role("navigation").get_by_role("link", name="Tiến độ").click()
+        open_progress(page)
         job = page.locator(f'[data-id="{job_id}"]')
         expect(job).to_have_count(1, timeout=20000)
         name_box = job.get_by_label("Tên tệp mới")
@@ -214,7 +221,7 @@ class OpusRetryDeliveryBrowserTests(nodes.Lab):
 
         # Reload again, then rename to a free name through the real controls.
         page.reload()
-        page.get_by_role("navigation").get_by_role("link", name="Tiến độ").click()
+        open_progress(page)
         expect(name_box).to_be_visible(timeout=20000)
         alternative = original.with_name("Bản nhận mới.bin")
         name_box.fill(alternative.name)
@@ -234,7 +241,7 @@ class OpusRetryDeliveryBrowserTests(nodes.Lab):
 
         # After reload the rename control is gone and no further write happens.
         page.reload()
-        page.get_by_role("navigation").get_by_role("link", name="Tiến độ").click()
+        open_progress(page)
         expect(page.get_by_role("button", name="Lưu lại")).to_have_count(0, timeout=20000)
         self.assertEqual(original.read_bytes(), b"Existing user file")
 

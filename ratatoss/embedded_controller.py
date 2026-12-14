@@ -101,6 +101,7 @@ class PairedSchedule(FixedSchedule):
 
 class EmbeddedRuntime(ControllerRuntime):
     def __init__(self, root, pairing, display_name, profiles):
+        note = None
         try:
             configured = load_embedded_plars(root / PLARS_PROFILE, profiles, pairing.identity.device_id)
             if configured is not None:
@@ -110,16 +111,18 @@ class EmbeddedRuntime(ControllerRuntime):
             # Our own and tomllib's messages name fields and positions, never values or paths.
             LOGGER.warning("Embedded PLARS profile ignored (%s: %s); using the fixed schedule",
                            type(error).__name__, error)
-            configured = None
+            configured, note = None, "PLARS_CONFIG_INVALID"
         except OSError as error:
             LOGGER.warning("Embedded PLARS profile unreadable (%s); using the fixed schedule",
                            type(error).__name__)
-            configured = None
+            configured, note = None, "PLARS_CONFIG_UNREADABLE"
         max_sessions, slots, plars = configured or (4, {name: 4 for name in profiles}, None)
         schedule = PairedSchedule(routes={}, link_slots=slots, max_sessions=max_sessions,
                                   relay_links=frozenset(slots) - {"direct"},
                                   plars_mode=plars.mode if plars is not None else None, plars=plars)
         super().__init__(root / "embedded-controller.sqlite3", ControllerConfig(schedule, profiles, plars=plars))
+        # A code, never a path or a configured value: why the schedule is fixed although a profile exists.
+        self.scheduler_note = note
         self.root = root
         self.pairing = pairing
         self.display_name = display_name
@@ -192,6 +195,8 @@ class EmbeddedRuntime(ControllerRuntime):
 
     def job_status(self, registry, device_id, job_id):
         status = super().job_status(registry, device_id, job_id)
+        if self.scheduler_note is not None:
+            status["scheduler_note"] = self.scheduler_note
         member_ids = set()
         if status["view"] == "TARGET":
             authority = self.authority(registry, job_id)

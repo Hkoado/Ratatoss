@@ -125,6 +125,17 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": self.size})
         self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": 0})
 
+    @unittest.skipUnless(os.name == "nt", "Windows refuses to delete a file another handle holds without delete sharing")
+    def test_file_held_open_on_windows_is_kept_then_retired_after_release(self):
+        _, held = self.source(close=True)
+        browser = self.browser()
+        with open(held, "rb") as handle:
+            self.assertEqual(handle.read(), self.payload)
+            self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": 0})
+            self.assertEqual(held.read_bytes(), self.payload)
+        self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": self.size})
+        self.assertEqual(browser.post("/api/cache/cleanup"), {"freed_bytes": 0})
+
     def test_pending_l02_publication_and_cancellation_journal_are_retained(self):
         active_id, active = self.source()
         closed_id, closed = self.source(close=True)
