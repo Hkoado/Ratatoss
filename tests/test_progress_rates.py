@@ -35,11 +35,11 @@ class TrackerTests(unittest.TestCase):
         k = ("j", "d")
         t.observe(k, 0, TOTAL, 0.0)
         t.observe(k, 100, TOTAL, 1.0)
-        self.assertIsNone(t.observe(k, 100, TOTAL, 30.0)["eta_seconds"])  # stalled
-        t.observe(k, 400, TOTAL, 31.0)
-        self.assertIsNone(t.observe(k, 50, TOTAL, 32.0)["speed_bps"])  # decrease
-        self.assertEqual(t.observe(k, TOTAL, TOTAL, 33.0), {"speed_bps": None, "eta_seconds": 0.0})
-        t.observe(k, 10, TOTAL, 40.0)
+        self.assertIsNone(t.observe(k, 100, TOTAL, 40.0)["eta_seconds"])  # stalled > 30 s
+        t.observe(k, 400, TOTAL, 41.0)
+        self.assertIsNone(t.observe(k, 50, TOTAL, 42.0)["speed_bps"])  # decrease
+        self.assertEqual(t.observe(k, TOTAL, TOTAL, 43.0), {"speed_bps": None, "eta_seconds": 0.0})
+        t.observe(k, 10, TOTAL, 50.0)
         self.assertIsNone(t.observe(k, 20, TOTAL, 1.0)["speed_bps"])  # clock restart
 
     def test_keys_are_independent(self):
@@ -48,6 +48,73 @@ class TrackerTests(unittest.TestCase):
         t.observe(("j", "b"), 0, TOTAL, 0.0)
         self.assertEqual(t.observe(("j", "a"), 100, TOTAL, 1.0)["speed_bps"], 100.0)
         self.assertEqual(t.observe(("j", "b"), 10, TOTAL, 1.0)["speed_bps"], 10.0)
+
+
+MIB = 1024 ** 2
+BATCH = 64 * MIB
+
+
+class StepRateTests(unittest.TestCase):
+    """verified_bytes grows one whole batch at a time (round 2, reviewer MAJOR)."""
+
+    def run_steps(self, step_s, seconds, total=20 * BATCH, poll=1.0, tracker=None, t0=0.0, key=("j", "d")):
+        t = tracker or RateTracker()
+        out = []
+        n = 0
+        while n * poll <= seconds:
+            now = t0 + n * poll
+            verified = int((n * poll) // step_s) * BATCH  # change at multiples of step_s
+            out.append((now, verified, t.observe(key, verified, total, now)))
+            n += 1
+        return t, out
+
+    def test_slow_steps_report_true_rate_and_eta_between_steps(self):
+        total = 20 * BATCH
+        _, out = self.run_steps(32.0, 200)  # 2 MiB/s, step longer than the 10 s window
+        for now, verified, res in out:
+            if now < 64:  # needs two change points (baseline + 1 step is allowed from t=32)
+                continue
+            self.assertIsNotNone(res["speed_bps"], now)
+            self.assertAlmostEqual(res["speed_bps"], 2 * MIB, delta=0.1 * 2 * MIB, msg=now)
+            last_change = (now // 32) * 32
+            expected = (total - verified) / (2 * MIB) - (now - last_change)
+            self.assertAlmostEqual(res["eta_seconds"], expected, delta=0.1 * expected + 1, msg=now)
+        known = sum(1 for n, _, r in out if n >= 32 and r["speed_bps"] is not None)
+        self.assertEqual(known, sum(1 for n, _, _ in out if n >= 32))
+
+    def test_steps_faster_than_window_still_correct(self):
+        _, out = self.run_steps(2.0, 60, total=200 * BATCH)  # 32 MiB/s
+        for now, _, res in out:
+            if now >= 4:
+                self.assertAlmostEqual(res["speed_bps"], 32 * MIB, delta=0.1 * 32 * MIB, msg=now)
+
+    def test_long_stall_becomes_unknown_then_recovers(self):
+        t, out = self.run_steps(32.0, 70)
+        self.assertIsNotNone(out[-1][2]["speed_bps"])
+        last_change, verified = 64.0, 2 * BATCH
+        self.assertIsNone(t.observe(("j", "d"), verified, 20 * BATCH, last_change + 100.0)["speed_bps"])
+        self.assertIsNone(t.observe(("j", "d"), verified, 20 * BATCH, last_change + 100.0)["eta_seconds"])
+        resumed = t.observe(("j", "d"), verified + BATCH, 20 * BATCH, last_change + 132.0)
+        self.assertIsNotNone(resumed["speed_bps"])
+
+    def test_reconnect_and_restart_reset_then_measure_again(self):
+        t, _ = self.run_steps(32.0, 100)
+        key = ("j", "d")
+        self.assertIsNone(t.observe(key, 3 * BATCH, 20 * BATCH, 101.0, live=False)["speed_bps"])
+        self.assertIsNone(t.observe(key, 3 * BATCH, 20 * BATCH, 102.0)["speed_bps"])  # fresh baseline only
+        self.assertIsNone(t.observe(key, 3 * BATCH, 20 * BATCH, 120.0)["speed_bps"])
+        res = t.observe(key, 4 * BATCH, 20 * BATCH, 134.0)
+        self.assertAlmostEqual(res["speed_bps"], BATCH / 32.0, delta=0.2 * MIB)
+        self.assertIsNone(t.observe(key, 5 * BATCH, 20 * BATCH, 5.0)["speed_bps"])  # clock went back
+
+    def test_holds_last_measured_rate_between_steps_not_poll_deltas(self):
+        t = RateTracker()
+        key = ("j", "d")
+        t.observe(key, 0, 1000, 0.0)
+        t.observe(key, 100, 1000, 20.0)
+        res = t.observe(key, 100, 1000, 35.0)  # 15 s without change, window is 10 s
+        self.assertEqual(res["speed_bps"], 5.0)
+        self.assertEqual(res["eta_seconds"], 900 / 5.0 - 15.0)
 
 
 class LiveViewTests(unittest.TestCase):

@@ -41,6 +41,7 @@ class ControllerRuntime:
         self._tick_lock = Lock()
         self._slot_reports: dict[str, SlotReport] = {}
         self._plars = PlarsScheduler(config) if config.plars is not None else None
+        self._decision_log_failed = False
 
     def relay_authorized(self, registry: Registry, assignment: Mapping) -> bool:
         """ADR 0003: a relay link carries a batch only for a target that confirmed it."""
@@ -101,6 +102,11 @@ class ControllerRuntime:
                         with self.config.plars.decision_log.open("a", encoding="utf-8") as log:
                             log.writelines(dumps(record) + "\n" for record in decisions)
                         self._plars.receipt_cursor = receipt_cursor
-                    except OSError as error:
-                        LOGGER.warning("PLARS decision log write failed (%s)", type(error).__name__)
+                        self._decision_log_failed = False
+                    except (OSError, ValueError) as error:
+                        # A log failure must never stop scheduling. Warn once per outage.
+                        if not self._decision_log_failed:
+                            LOGGER.warning("PLARS decision log write failed (%s); scheduling continues",
+                                           type(error).__name__)
+                        self._decision_log_failed = True
             return issued

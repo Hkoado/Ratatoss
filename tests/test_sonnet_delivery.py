@@ -18,6 +18,7 @@ import asyncio
 import errno
 import hashlib
 import shutil
+import sqlite3
 import threading
 import unittest
 from pathlib import Path
@@ -107,6 +108,97 @@ class RestartedDeliveryTests(unittest.IsolatedAsyncioTestCase):
         complete = agent(restarted_store)._job_view(job)
         self.assertIsNone(complete["error"])
         self.assertFalse(complete["can_retry_delivery"])
+
+
+class NoSpaceBackoffTests(unittest.IsolatedAsyncioTestCase):
+    """After NO_SPACE the agent must measure free space before reassembling the whole file."""
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parent / f".tmp-delivery-backoff-{uuid4().hex}"
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, self.root)
+        source = self.root / "source.bin"
+        source.write_bytes(PAYLOAD)
+        self.job_id = str(uuid4())
+        self.jobs = self.root / "jobs"
+        (self.jobs / self.job_id).mkdir(parents=True)
+        self.output = self.root / "download.bin"
+        self.job = {
+            "job_id": self.job_id, "closed": False, "role": "TARGET", "consent": "ACCEPT",
+            "inventory": (0, 1), "manifest": build_manifest(source, piece_size=PIECE, batch_size=BATCH),
+            "delivery_state": "PLANNED", "delivery_path": str(self.output), "verified_bytes": len(PAYLOAD),
+            "offer_id": str(uuid4()), "allow_forward": False,
+        }
+        self.store = Mock(root=self.root, jobs=self.jobs)
+        self.store.local_job.side_effect = lambda _: self.job.copy()
+        self.now = [0.0]
+        self.agent = NodeAgent(self.store, None, adapters=lambda _: None, budgets={}, max_source_bytes=len(PAYLOAD),
+                               load_saved_credentials=False, clock=lambda: self.now[0])
+        self.free = [0]
+        patcher = patch("ratatoss.agent.free_space", lambda _path: self.free[0])
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def fail_once(self):
+        self.store.publish_delivery.side_effect = enospc
+        await self.agent._maybe_publish(self.job_id)
+        self.assertEqual(self.store.publish_delivery.call_count, 1)
+        self.assertEqual(self.agent._job_view(self.job)["error"], "NO_SPACE")
+
+    def succeed(self):
+        def publish(_job_id, *, destination):
+            self.job["delivery_state"] = "PUBLISHED"
+            return self.output
+        self.store.publish_delivery.side_effect = publish
+
+    async def test_automatic_retry_never_assembles_while_free_space_is_short(self):
+        await self.fail_once()
+        for second in range(1, 601):
+            self.now[0] = float(second)
+            await self.agent._maybe_publish(self.job_id, automatic=True)
+        self.assertEqual(self.store.publish_delivery.call_count, 1)
+        self.assertEqual(self.agent._delivery_backoff[self.job_id], 300.0)
+        self.assertFalse(self.output.exists())
+        self.free[0] = len(PAYLOAD)
+        self.succeed()
+        self.now[0] += 301
+        await self.agent._maybe_publish(self.job_id, automatic=True)
+        self.assertEqual(self.store.publish_delivery.call_count, 2)
+        self.assertIsNone(self.agent._job_view(self.job)["error"])
+        self.assertFalse((self.jobs / self.job_id / "delivery-no-space").exists())
+
+    async def test_unmeasurable_free_space_blocks_automatic_retry(self):
+        await self.fail_once()
+        self.free[0] = None
+        for second in (10, 20, 400, 800):
+            self.now[0] = float(second)
+            await self.agent._maybe_publish(self.job_id, automatic=True)
+        self.assertEqual(self.store.publish_delivery.call_count, 1)
+
+    async def test_manual_retry_with_short_space_returns_507_and_writes_nothing(self):
+        await self.fail_once()
+        before = sorted(path.name for path in (self.jobs / self.job_id).iterdir())
+        self.free[0] = len(PAYLOAD) - 1
+        with self.assertRaises(AgentError) as refused:
+            await self.agent.retry_delivery(self.job_id, "")
+        self.assertEqual((refused.exception.status, refused.exception.code), (507, "NO_SPACE"))
+        self.assertEqual(self.store.publish_delivery.call_count, 1)
+        self.assertEqual(sorted(path.name for path in (self.jobs / self.job_id).iterdir()), before)
+        self.assertEqual(self.agent._job_view(self.job)["error"], "NO_SPACE")
+        self.free[0] = len(PAYLOAD)
+        self.succeed()
+        result = await self.agent.retry_delivery(self.job_id, "")
+        self.assertEqual(result["location"], str(self.output))
+        self.assertEqual(self.store.publish_delivery.call_count, 2)
+
+    async def test_sqlite_disk_full_while_publishing_is_no_space(self):
+        self.store.publish_delivery.side_effect = sqlite3.OperationalError("database or disk is full")
+        await self.agent._maybe_publish(self.job_id)
+        self.assertEqual(self.agent._job_view(self.job)["error"], "NO_SPACE")
+        self.store.publish_delivery.side_effect = sqlite3.OperationalError("database is locked")
+        self.now[0] = 1000.0
+        with self.assertRaises(sqlite3.OperationalError):
+            await self.agent._assemble_delivery(self.job_id)
 
 
 class DeliveryLab(unittest.TestCase):

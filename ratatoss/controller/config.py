@@ -5,7 +5,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from math import ceil, floor
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from types import MappingProxyType
 
 from ..manifest import decode_manifest_object
@@ -267,6 +267,7 @@ def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin
         return None
     _fields(config, {"max_sessions", "links", "plars"}, set(), "embedded PLARS")
     settings, limits = _plars_settings(config["plars"], path.parent, allow_samples=False)
+    settings["decision_log"] = _embedded_log(config["plars"]["decision_log"], path.parent)
     if settings["mode"] == "auto":
         # Nothing feeds route samples to the embedded controller, so auto would
         # stay on its initial mode forever. Lock a configured mode instead.
@@ -275,6 +276,9 @@ def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin
     _fields(links, {"direct"}, {"relay"}, "embedded PLARS links")
     if links.keys() - profiles.keys():
         raise ValueError("Embedded PLARS links must use configured Node transport profiles")
+    if profiles.keys() - links.keys():
+        # Dropping a Node link (e.g. relay) would silently remove its fallback path.
+        raise ValueError("Embedded PLARS profile must declare every Node transport link")
     templates, estimates, slots = {}, {}, {}
     for link, entry in links.items():
         _fields(entry, {"max_sessions", "origin_resources", "origin_wan", "peer_resources", "peer_wan"},
@@ -292,6 +296,18 @@ def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin
     policy = PlarsConfig(telemetry, paths=MappingProxyType({}), sample_digest=None,
                          path_resolver=path_metadata, link_estimates=MappingProxyType(estimates), **settings)
     return _positive(config["max_sessions"], "max_sessions"), MappingProxyType(slots), policy
+
+
+def _embedded_log(raw: str, parent: Path) -> Path:
+    """Keep the decision log a relative path inside the Node data directory."""
+    if ("\0" in raw or PureWindowsPath(raw).anchor or PurePosixPath(raw).is_absolute()
+            or ".." in PureWindowsPath(raw).parts):
+        raise ValueError("Embedded PLARS decision_log must be a relative path inside the data directory")
+    base = parent.resolve()
+    resolved = (base / raw).resolve()
+    if resolved == base or not resolved.is_relative_to(base):
+        raise ValueError("Embedded PLARS decision_log must be a relative path inside the data directory")
+    return resolved
 
 
 def _plars_samples(reference: object, parent: Path,

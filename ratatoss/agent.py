@@ -21,6 +21,7 @@ import math
 import os
 import random
 import re
+import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping
@@ -36,7 +37,7 @@ from .embedded_controller import write_private_json
 from .manifest import DEFAULT_BATCH_SIZE, DEFAULT_PIECE_SIZE
 from .node_config import Credentials, LinkBudget, load_credentials, save_credentials
 from .node_offer_manifest import OfferManifestError, verify_offer_manifest
-from .receive_capacity import receive_space
+from .receive_capacity import free_space, receive_space
 from .progress_rates import RateTracker
 from .store import NodeStore, StoreError
 from .transport import Batch, CrocError
@@ -45,6 +46,8 @@ LOGGER = logging.getLogger(__name__)
 FAIL_CODES = ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT", "DIRECT_PATH_UNAVAILABLE")
 WAITING_SOURCE_AFTER_S = 10.0
 DELIVERY_NO_SPACE_RETRY_S = 5.0
+# Proposed, not measured: automatic retries after NO_SPACE double from 5 s up to 5 min.
+DELIVERY_NO_SPACE_RETRY_MAX_S = 300.0
 _UNSAFE_NAME = re.compile(r'[<>:"|?*\x00-\x1f]')
 _UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 
@@ -169,6 +172,7 @@ class NodeAgent:
         self.job_errors: dict[str, str] = {}
         self._delivery_retry_at: dict[str, float] = {}
         self._marker_checked: set[str] = set()
+        self._delivery_backoff: dict[str, float] = {}
         self.relay_confirmed: dict[str, set[str]] = {}
         self.open_pair_codes: dict[str, dict] = {}
         self._waiting_since: dict[str, float] = {}
@@ -596,6 +600,12 @@ class NodeAgent:
             await self._report_failure(worker.assignment_id, report)
         self.wake()
 
+    def _schedule_no_space_retry(self, job_id: str) -> None:
+        delay = min(self._delivery_backoff.get(job_id, DELIVERY_NO_SPACE_RETRY_S / 2) * 2,
+                    DELIVERY_NO_SPACE_RETRY_MAX_S)
+        self._delivery_backoff[job_id] = delay
+        self._delivery_retry_at[job_id] = self.clock() + delay
+
     def _no_space_marker(self, job_id: str) -> Path | None:
         try:
             return Path(self.store.jobs) / job_id / "delivery-no-space"
@@ -615,6 +625,7 @@ class NodeAgent:
         if found:
             self.job_errors[job_id] = "NO_SPACE"
             self._delivery_retry_at[job_id] = self.clock() + DELIVERY_NO_SPACE_RETRY_S
+            self._delivery_backoff[job_id] = DELIVERY_NO_SPACE_RETRY_S
 
     def _set_no_space_marker(self, job_id: str, present: bool) -> None:
         marker = self._no_space_marker(job_id)
@@ -640,6 +651,12 @@ class NodeAgent:
             or (automatic and self.clock() < self._delivery_retry_at.get(job_id, -math.inf))
         ):
             return
+        if automatic and self.job_errors.get(job_id) == "NO_SPACE":
+            # Never reassemble a whole file into a volume already known to be too small.
+            free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
+            if free is None or free < job["manifest"].size:
+                self._schedule_no_space_retry(job_id)
+                return
         with suppress(AgentError):
             await self._assemble_delivery(job_id)
 
@@ -647,8 +664,12 @@ class NodeAgent:
         self.rechecking.add(job_id)
         try:
             saved = await asyncio.to_thread(self.store.publish_delivery, job_id, destination=destination)
-        except (StoreError, OSError, ValueError) as exc:
-            if isinstance(exc, StoreError):
+        except (StoreError, OSError, ValueError, sqlite3.OperationalError) as exc:
+            if isinstance(exc, sqlite3.OperationalError):
+                if "disk is full" not in str(exc).lower():
+                    raise
+                code = "NO_SPACE"
+            elif isinstance(exc, StoreError):
                 code = exc.args[0]
             elif isinstance(exc, OSError) and (exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112):
                 code = "NO_SPACE"
@@ -658,7 +679,7 @@ class NodeAgent:
             self._marker_checked.add(job_id)
             self._set_no_space_marker(job_id, code == "NO_SPACE")
             if code == "NO_SPACE":
-                self._delivery_retry_at[job_id] = self.clock() + DELIVERY_NO_SPACE_RETRY_S
+                self._schedule_no_space_retry(job_id)
                 raise AgentError(code, "Không đủ dung lượng để lưu tệp. Hãy giải phóng dung lượng và thử lại.", 507) from None
             if code == "PATH_CONFLICT":
                 raise AgentError(code, "Đã có tệp cùng tên ở vị trí lưu. Hãy chọn tên khác.") from None
@@ -666,6 +687,7 @@ class NodeAgent:
         else:
             self.job_errors.pop(job_id, None)
             self._delivery_retry_at.pop(job_id, None)
+            self._delivery_backoff.pop(job_id, None)
             self._set_no_space_marker(job_id, False)
             return saved
         finally:
@@ -703,6 +725,9 @@ class NodeAgent:
         elif (not file_name and job["delivery_state"] in ("PLANNED", "PUBLISHING")
               and self.job_errors.get(job_id) == "NO_SPACE"):
             destination = None
+            free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
+            if free is not None and free < job["manifest"].size:
+                raise AgentError("NO_SPACE", "Không đủ dung lượng để lưu tệp. Hãy giải phóng dung lượng và thử lại.", 507)
         else:
             raise state_conflict
         saved = await self._assemble_delivery(job_id, destination)

@@ -15,6 +15,15 @@ def _existing_directory(path: Path) -> tuple[Path, int]:
     raise FileNotFoundError(path)
 
 
+def free_space(path: Path) -> int | None:
+    """Free bytes on the volume holding ``path`` (nearest existing parent), or None if unmeasurable."""
+    try:
+        directory, _ = _existing_directory(Path(path))
+        return shutil.disk_usage(directory).free
+    except (OSError, ValueError):
+        return None
+
+
 def receive_space(size: int, batches: Path, destination: Path) -> dict | None:
     if type(size) is not int or size < 0:
         return None

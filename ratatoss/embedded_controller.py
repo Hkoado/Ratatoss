@@ -103,6 +103,9 @@ class EmbeddedRuntime(ControllerRuntime):
     def __init__(self, root, pairing, display_name, profiles):
         try:
             configured = load_embedded_plars(root / PLARS_PROFILE, profiles, pairing.identity.device_id)
+            if configured is not None:
+                # The loader keeps the log inside the data directory; create its folder once.
+                configured[2].decision_log.parent.mkdir(parents=True, exist_ok=True)
         except ValueError as error:
             # Our own and tomllib's messages name fields and positions, never values or paths.
             LOGGER.warning("Embedded PLARS profile ignored (%s: %s); using the fixed schedule",
