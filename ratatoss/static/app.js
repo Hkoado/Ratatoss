@@ -162,7 +162,7 @@
     } else if (!progress.file_verified && outcome && progress.outcome !== prior?.progress.outcome) {
       notify(kind, outcome, fileName, "#tien-do");
     } else if (job.error && job.error !== prior?.error) {
-      notify(kind, "Truyền tệp gặp lỗi", `${fileName} · ${friendlyError(job.error)}`, "#tien-do");
+      notify(kind, "Truyền tệp gặp lỗi", `${fileName} · ${friendlyError(errorCode(job.error))}`, "#tien-do");
     } else if (progress.reason && progress.reason !== prior?.progress.reason) {
       notify(kind, "Truyền tệp gặp lỗi", `${fileName} · ${progress.reason}`, "#tien-do");
     } else if (sending && progress.outcome === "open"
@@ -211,18 +211,22 @@
     for (const job of state.jobs) trackJobNotifications(job, priorJobs.get(job.job_id), controller);
   }
 
+  // A sidebar entry may own several views (data-views), shown one at a time as tabs.
+  const viewIds = (link) => (link.dataset.views || link.hash.slice(1)).split(" ");
+
   function showView(moveFocus = false) {
     if (moveFocus && location.hash === "#web-chinh") return;
     const links = [...document.querySelectorAll(".side-nav a")];
-    const current = links.find((link) => link.hash === location.hash) || links[0];
+    const wanted = location.hash.slice(1);
+    const current = links.find((link) => viewIds(link).includes(wanted)) || links[0];
+    const shown = viewIds(current).includes(wanted) ? wanted : viewIds(current)[0];
     for (const link of links) {
-      const selected = link === current;
-      if (selected) link.setAttribute("aria-current", "page");
+      if (link === current) link.setAttribute("aria-current", "page");
       else link.removeAttribute("aria-current");
-      $(link.hash.slice(1)).hidden = !selected;
+      for (const id of viewIds(link)) $(id).hidden = id !== shown;
     }
     if (moveFocus) {
-      $(current.hash.slice(1)).querySelector("h1").focus({ preventScroll: true });
+      $(shown).querySelector("h1").focus({ preventScroll: true });
       window.scrollTo(0, 0);
     }
   }
@@ -306,6 +310,8 @@
     "circle-check": '<circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/>',
     "circle-alert": '<circle cx="12" cy="12" r="10"/><path d="M12 8v4"/><path d="M12 16h.01"/>',
     check: '<path d="M20 6 9 17l-5-5"/>',
+    monitor: '<rect width="20" height="14" x="2" y="3" rx="2"/><path d="M8 21h8"/><path d="M12 17v4"/>',
+    "layout-list": '<path d="M3 5h.01M3 12h.01M3 19h.01M8 5h13M8 12h13M8 19h13"/>',
     copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/>'
       + '<path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   };
@@ -482,10 +488,9 @@
     peersKey = key;
     const box = $("dich-gui");
     const checked = new Set([...box.querySelectorAll("input:checked")].map((input) => input.value));
-    box.replaceChildren(element("legend", null, "Gửi tới thiết bị đã ghép"));
-    if (!peers.length) box.append(element("p", "rt-hint", "Chưa có thiết bị đã ghép."));
+    const list = element("div", "device-list");
     for (const pair of peers) {
-      const label = element("label", "rt-choice");
+      const label = element("label", "rt-choice device-row");
       const input = element("input", "rt-checkbox");
       input.type = "checkbox";
       input.name = "target";
@@ -495,16 +500,84 @@
       name.append(element("strong", null, pair.peer_name || "Thiết bị đã ghép"));
       const code = pair.identity_code || pair.peer_device_id.slice(-6);
       name.append(element("small", "rt-hint", `Mã ${code}`));
-      label.append(input, name);
-      box.append(label);
+      label.append(icon("monitor", 20, "device-icon"), name, input);
+      list.append(label);
     }
+    if (!peers.length) list.append(element("p", "rt-hint", "Chưa có thiết bị đã ghép."));
+    box.replaceChildren(element("legend", null, `Thiết bị đã ghép · ${peers.length}`), list);
   }
 
-  function keyed(container, roots, id) {
+  // Receive screen: pick which paired device's offers to show. Offers keep their DOM nodes; only
+  // `hidden` changes, so an open dialog and its focus survive a filter change or a poll.
+  let offerFilter = "all";
+  let receiveView = { peers: [], offers: [] };
+  const filterRows = new Map();
+
+  const offerGroup = (offer, peers) =>
+    peers.find((peer) => peer.peer_name && peer.peer_name === offer.source_name)?.peer_device_id || "other";
+
+  function applyOfferFilter() {
+    const { peers, offers } = receiveView;
+    const rows = [["all", "Tất cả", offers.filter((offer) => offer.state === "PENDING").length, null]];
+    for (const peer of peers) {
+      rows.push([peer.peer_device_id, peer.peer_name || "Thiết bị đã ghép",
+        offers.filter((offer) => offer.state === "PENDING" && offerGroup(offer, peers) === peer.peer_device_id).length,
+        peer.identity_code || peer.peer_device_id.slice(-6)]);
+    }
+    const others = offers.filter((offer) => offerGroup(offer, peers) === "other");
+    if (others.length) rows.push(["other", "Máy khác", others.filter((offer) => offer.state === "PENDING").length, null]);
+    if (!rows.some(([id]) => id === offerFilter)) offerFilter = "all";
+    const list = $("nhan-may-ds");
+    const ids = new Set(rows.map(([id]) => id));
+    for (const [id, button] of filterRows) {
+      if (!ids.has(id)) {
+        button.remove();
+        filterRows.delete(id);
+      }
+    }
+    for (const [id, label, count, code] of rows) {
+      let button = filterRows.get(id);
+      if (!button) {
+        button = element("button", "device-row device-filter");
+        button.type = "button";
+        const name = element("span", "target-label");
+        name.append(element("strong"), element("small", "rt-hint"));
+        button.append(icon(id === "all" ? "layout-list" : "monitor", 20, "device-icon"), name,
+          element("span", "device-count"));
+        button.addEventListener("click", () => {
+          offerFilter = id;
+          applyOfferFilter();
+        });
+        filterRows.set(id, button);
+      }
+      button.querySelector("strong").textContent = label;
+      const small = button.querySelector("small");
+      small.textContent = code ? `Mã ${code}` : "";
+      small.hidden = !code;
+      button.querySelector(".device-count").textContent = `${count} đang chờ`;
+      button.setAttribute("aria-pressed", String(id === offerFilter));
+    }
+    const order = rows.map(([id]) => id).join("|");
+    if (list.dataset.order !== order) {
+      list.dataset.order = order;
+      for (const [id] of rows) list.append(filterRows.get(id));
+    }
+    let visible = 0;
+    for (const offer of offers) {
+      const root = offerRoots.get(offer.offer_id);
+      if (!root) continue;
+      root.hidden = offerFilter !== "all" && offerGroup(offer, peers) !== offerFilter;
+      if (!root.hidden) visible += 1;
+    }
+    $("nhan-loc-trong").hidden = visible > 0 || !offers.length;
+  }
+
+  function keyed(container, roots, id, key) {
     let root = roots.get(id);
     if (!root) {
       root = element("div", "rt-transfer-item");
       root.dataset.id = id;
+      if (key) root.dataset[key] = id;
       roots.set(id, root);
       container.querySelector(":scope > .rt-hint")?.remove();
     }
@@ -523,7 +596,7 @@
     }
   }
 
-  function renderOffers(offers) {
+  function renderOffers(offers, peers = []) {
     const container = $("danh-sach-nhan");
     const ids = new Set();
     let next = container.firstElementChild;
@@ -537,24 +610,27 @@
       ui().renderOffer(root, view);
     }
     prune(container, offerRoots, ids, "Chưa có lượt gửi đến.");
+    receiveView = { peers, offers };
+    applyOfferFilter();
   }
 
   function renderJobs(jobs) {
     const container = $("danh-sach-tien-do");
     const ordered = [];
     for (const job of jobs) {
-      const root = keyed(container, progressRoots, job.job_id);
+      const root = keyed(container, progressRoots, job.job_id, "jobId");
       ordered.push(root);
       if (!root.firstElementChild) {
         root.classList.add("rt-card");
         root.append(element("div", "job-header"), element("div", "job-relay"),
-          element("div", "job-progress"), element("div", "job-targets"));
+          element("div", "job-progress"), element("div", "job-delivery"), element("div", "job-targets"));
       }
-      const [header, relay, body, targets] = root.children;
+      const [header, relay, body, delivery, targets] = root.children;
       header.replaceChildren(element("strong", null, job.file_name), " · ",
         job.role === "SOURCE" ? "Gửi đi" : "Nhận về");
       if (job.state === "UNPUBLISHED") header.append(element("p", "rt-hint", "Chưa công bố tới điều phối. Node sẽ thử lại."));
-      if (job.error) header.append(element("p", "rt-hint", friendlyError(job.error)));
+      if (job.error) header.append(element("p", "rt-hint", friendlyError(errorCode(job.error))));
+      header.append(element("p", "rt-hint job-scheduler", schedulerLabel(job)));
       if (job.role === "SOURCE" && ["OPEN", "UNPUBLISHED"].includes(job.state)) {
         const cancel = element("button", "rt-button", "Hủy lượt gửi");
         cancel.type = "button";
@@ -563,6 +639,7 @@
       }
       renderRelay(relay, job);
       ui().renderProgress(body, job.progress);
+      renderDeliveryRetry(delivery, job);
       renderTargetProgress(targets, job);
     }
     prune(container, progressRoots, new Set(jobs.map((job) => job.job_id)), "Chưa có lượt truyền.");
@@ -572,6 +649,96 @@
       if (root !== next && !root.querySelector("dialog[open]")) container.insertBefore(root, next);
       next = root.nextElementSibling;
     }
+  }
+
+  const schedulers = { PLARS: "PLARS", fixed: "cố định" };
+  // Why a fixed schedule runs although a PLARS profile exists. Codes only; an unknown code adds nothing.
+  const schedulerNotes = {
+    PLARS_CONFIG_INVALID: "cấu hình PLARS không hợp lệ",
+    PLARS_CONFIG_UNREADABLE: "không đọc được cấu hình PLARS",
+  };
+
+  function schedulerLabel(job) {
+    const name = schedulers[job.scheduler] ?? "không xác định";
+    const note = job.scheduler === "fixed" && Object.hasOwn(schedulerNotes, job.scheduler_note)
+      ? ` (${schedulerNotes[job.scheduler_note]})` : "";
+    return `Lập lịch: ${name}${note}`;
+  }
+
+  function errorCode(error) {
+    return typeof error === "string" ? error : error?.code ?? null;
+  }
+
+  function renderDeliveryRetry(box, job) {
+    if (box.dataset.saving) return;
+    const mode = !job.can_retry_delivery ? ""
+      : job.role === "TARGET" && errorCode(job.error) === "NO_SPACE" ? "space" : "name";
+    if (box.dataset.mode === mode && (box.firstElementChild || !mode)) return;
+    box.dataset.mode = mode;
+    box.replaceChildren();
+    if (!mode) return;
+    if (mode === "space") {
+      renderSpaceRetry(box, job);
+      return;
+    }
+
+    const form = element("form", "rt-stack");
+    const label = element("label", "rt-field", "Tên tệp mới");
+    const fileName = element("input", "rt-input");
+    fileName.type = "text";
+    fileName.required = true;
+    fileName.maxLength = 255;
+    label.append(fileName);
+    const actions = element("div", "rt-actions");
+    const save = element("button", "rt-button rt-button-primary", "Lưu lại");
+    save.type = "submit";
+    actions.append(save);
+    const error = element("p", "rt-hint");
+    error.setAttribute("role", "alert");
+    error.hidden = true;
+    form.append(label, element("p", "rt-hint", "Tệp sẽ được lưu trong thư mục nhận ban đầu."), actions, error);
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (save.disabled) return;
+      box.dataset.saving = "1";
+      save.disabled = true;
+      error.hidden = true;
+      await act(() => post(`/api/jobs/${job.job_id}/retry-delivery`, { file_name: fileName.value }),
+        "Đã lưu tệp với tên mới.", (message) => {
+          error.textContent = message;
+          error.hidden = false;
+          save.disabled = false;
+          fileName.focus();
+        });
+      delete box.dataset.saving;
+    });
+    box.append(form);
+  }
+
+  // NO_SPACE keeps the original name and folder: retry with an empty file_name once space is freed.
+  function renderSpaceRetry(box, job) {
+    const save = element("button", "rt-button rt-button-primary", "Thử lưu lại");
+    save.type = "button";
+    const error = element("p", "rt-hint");
+    error.setAttribute("role", "alert");
+    error.hidden = true;
+    save.addEventListener("click", async () => {
+      if (save.disabled) return;
+      box.dataset.saving = "1";
+      save.disabled = true;
+      error.hidden = true;
+      await act(() => post(`/api/jobs/${job.job_id}/retry-delivery`, { file_name: "" }),
+        "Đã gửi yêu cầu lưu lại tệp.", (message) => {
+          error.textContent = message;
+          error.hidden = false;
+        });
+      save.disabled = false;
+      delete box.dataset.saving;
+    });
+    const actions = element("div", "rt-actions");
+    actions.append(save);
+    box.append(element("p", "rt-hint", "Giải phóng chỗ trống ở vị trí lưu rồi thử lưu lại. "
+      + "Tệp giữ nguyên tên và thư mục nhận ban đầu."), actions, error);
   }
 
   const relayReasons = {
@@ -660,6 +827,10 @@
     }
   }
 
+  let dropTouched = false;
+  let overviewJob = null;
+  let overviewArgs = null;
+
   function renderOverview(peers, offers, jobs) {
     $("luot-truyen-dang-mo").textContent = jobs.filter((job) => job.progress.outcome === "open").length;
     $("so-thiet-bi-da-ghep").textContent = peers.length;
@@ -667,6 +838,9 @@
     $("luot-truyen-da-xac-minh").textContent = jobs.filter((job) => job.progress.file_verified).length;
 
     $("tong-quan-so-cap-ghep").textContent = peers.length;
+    const drop = $("tong-quan-cap-ghep");
+    // A short list starts open and a long one folded; once the user toggles it, polls leave it alone.
+    if (!dropTouched && drop.open !== peers.length <= 3) drop.open = peers.length <= 3;
     const overviewPeers = $("tong-quan-thiet-bi");
     const overviewKey = JSON.stringify(peers.map((peer) => [peer.peer_device_id, peer.peer_name]));
     if (overviewPeers.dataset.key !== overviewKey) {
@@ -680,8 +854,21 @@
       }
     }
 
+    const picker = $("tong-quan-luot");
+    const pickerKey = JSON.stringify(jobs.map((job) => [job.job_id, job.file_name, job.role]));
+    $("tong-quan-chon-luot").hidden = jobs.length < 2;
+    if (picker.dataset.key !== pickerKey) {
+      picker.dataset.key = pickerKey;
+      picker.replaceChildren(...jobs.map((job) => {
+        const option = element("option", null, `${job.file_name} · ${job.role === "SOURCE" ? "Gửi đi" : "Nhận về"}`);
+        option.value = job.job_id;
+        return option;
+      }));
+    }
+    if (!jobs.some((job) => job.job_id === overviewJob)) overviewJob = jobs[0]?.job_id ?? null;
+    if (overviewJob !== null) picker.value = overviewJob;
     const overviewProgress = $("tong-quan-tien-do");
-    const recent = jobs[0];
+    const recent = jobs.find((job) => job.job_id === overviewJob);
     const filename = $("tong-quan-ten-tep");
     filename.hidden = !recent;
     filename.textContent = recent?.file_name || "";
@@ -690,6 +877,7 @@
     } else {
       overviewProgress.replaceChildren(element("p", "rt-hint", "Chưa có lượt truyền."));
     }
+    overviewArgs = [peers, offers, jobs];
   }
 
   function render(state) {
@@ -703,7 +891,7 @@
     renderDevice(state.device);
     renderPairs(pairs);
     renderTargets(peers);
-    renderOffers(state.offers);
+    renderOffers(state.offers, peers);
     renderJobs(state.jobs);
     flow?.update(state.jobs);
   }
@@ -882,6 +1070,7 @@
     list.replaceChildren();
     const active = state.pairs.filter((item) => item.state === "ACTIVE");
     $("so-cap-ghep").textContent = active.length;
+    $("tab-so-cap-ghep").textContent = active.length;
     for (const pair of active) {
       const item = element("li", "paired-row");
       const name = element("div", "paired-name");
@@ -937,6 +1126,8 @@
     SOURCE_CHANGED: "Tệp nguồn đã thay đổi. Hãy chọn lại tệp.",
     NO_SPACE: "Không đủ dung lượng. Hãy giải phóng chỗ trống và thử lại.",
     SAVE_CONFLICT: "Đã có tệp cùng tên ở vị trí lưu. Hãy chọn tên khác.",
+    PATH_CONFLICT: "Đã có tệp cùng tên ở vị trí lưu. Hãy chọn tên khác.",
+    INVALID_FILE_NAME: "Nhập một tên tệp hợp lệ, không kèm đường dẫn.",
     TRANSPORT_TIMEOUT: "Phiên truyền hết thời gian. Các batch đã xác minh vẫn được giữ.",
     INVALID_TARGETS: "Thiết bị nhận đã thay đổi. Hãy chọn lại đích đã ghép.",
     FILE_HASH_MISMATCH: "SHA-256 không khớp. Tệp chưa được xác minh.",
@@ -962,6 +1153,78 @@
     setTimeout(() => { status.dataset.sticky = "0"; }, 4000);
   }
 
+  const cacheNumber = new Intl.NumberFormat("vi-VN");
+  const cacheBytes = (value) => (Number.isFinite(value) && value >= 0
+    ? `${cacheNumber.format(value)} byte` : "Không xác định");
+
+  async function loadCache() {
+    const info = $("bo-nho-dem-thong-tin");
+    const clean = $("don-bo-nho-dem");
+    try {
+      const response = await request("/api/cache", { credentials: "same-origin", cache: "no-store" });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const error = new Error(data?.error?.message || `HTTP ${response.status}`);
+        error.code = data?.error?.code;
+        throw error;
+      }
+      const list = element("dl", "rt-facts");
+      const add = (label, value) => list.append(element("dt", null, label), element("dd", null, value));
+      const days = data.retention_days;
+      add("Tổng dung lượng", cacheBytes(data.total_bytes));
+      add("Có thể thu hồi", cacheBytes(data.reclaimable_bytes));
+      add("Thời gian giữ", Number.isInteger(days) && days >= 0 ? `${cacheNumber.format(days)} ngày`
+        : days === null ? "Không tự động dọn" : "Không xác định");
+      info.replaceChildren(list);
+      if (data.config_error === "INVALID_RETENTION_DAYS") {
+        info.append(element("p", "rt-hint", "Giá trị RATATOSS_CACHE_RETENTION_DAYS không hợp lệ nên Node "
+          + "tắt dọn tự động. Dọn thủ công vẫn bỏ qua lượt truyền đang chạy hoặc vừa đóng."));
+      }
+      clean.disabled = false;
+    } catch (error) {
+      info.replaceChildren(element("p", "rt-hint",
+        error.code ? friendlyError(error.code, error.message) : "Chưa đọc được bộ nhớ đệm của Node."));
+      clean.disabled = true;
+    }
+  }
+
+  function bindCache() {
+    const panel = $("bo-nho-dem");
+    if (demo) {
+      // The demo has no real Node cache; never show invented numbers.
+      panel.hidden = true;
+      return;
+    }
+    const clean = $("don-bo-nho-dem");
+    const dialog = $("xac-nhan-don-bo-nho-dem");
+    const result = $("bo-nho-dem-ket-qua");
+    clean.addEventListener("click", () => {
+      if (clean.disabled) return;
+      dialog.showModal();
+      $("huy-don-bo-nho-dem").focus();
+    });
+    $("huy-don-bo-nho-dem").addEventListener("click", () => {
+      dialog.close();
+      clean.focus();
+    });
+    $("xac-nhan-don").addEventListener("click", async () => {
+      dialog.close();
+      clean.disabled = true;
+      result.textContent = "Đang dọn bộ nhớ đệm…";
+      await act(async () => {
+        const data = await post("/api/cache/cleanup");
+        result.textContent = `Đã giải phóng ${cacheBytes(data.freed_bytes)}.`;
+        return data;
+      }, "Đã dọn bộ nhớ đệm.", (message) => { result.textContent = message; });
+      await loadCache();
+      clean.focus();
+    });
+    window.addEventListener("hashchange", () => {
+      if (location.hash === "#thiet-bi") loadCache();
+    });
+    loadCache();
+  }
+
   function bindTheme() {
     const button = $("doi-giao-dien");
     const theme = window.RatatossTheme;
@@ -977,8 +1240,59 @@
     sync();
   }
 
+  // Device screen tabs. A tab shows only while its panel has a visible child: the renderers
+  // toggle `hidden` on the cards and the observer follows.
+  function bindTabs() {
+    const list = $("thiet-bi-tabs");
+    const tabs = [...list.querySelectorAll('[role="tab"]')];
+    const panelOf = (tab) => $(tab.getAttribute("aria-controls"));
+    let selected = tabs[0];
+    const set = (element_, name, value) => {
+      if (element_[name] !== value) element_[name] = value;
+    };
+    function sync() {
+      for (const tab of tabs) set(tab, "hidden", ![...panelOf(tab).children].some((child) => !child.hidden));
+      if (selected.hidden) selected = tabs.find((tab) => !tab.hidden) || tabs[0];
+      for (const tab of tabs) {
+        const on = tab === selected;
+        if (tab.getAttribute("aria-selected") !== String(on)) tab.setAttribute("aria-selected", String(on));
+        set(tab, "tabIndex", on ? 0 : -1);
+        set(panelOf(tab), "hidden", !on);
+      }
+    }
+    const observer = new MutationObserver(sync);
+    for (const tab of tabs) {
+      observer.observe(panelOf(tab), { attributes: true, attributeFilter: ["hidden"], subtree: true });
+      tab.addEventListener("click", () => {
+        selected = tab;
+        sync();
+      });
+    }
+    list.addEventListener("keydown", (event) => {
+      const open = tabs.filter((tab) => !tab.hidden);
+      const at = open.indexOf(document.activeElement);
+      if (at < 0) return;
+      const next = { ArrowRight: open[(at + 1) % open.length], ArrowLeft: open[(at - 1 + open.length) % open.length],
+        Home: open[0], End: open[open.length - 1] }[event.key];
+      if (!next) return;
+      event.preventDefault();
+      selected = next;
+      sync();
+      next.focus();
+    });
+    sync();
+  }
+
   function bind() {
     bindTheme();
+    bindTabs();
+    $("tong-quan-cap-ghep").querySelector("summary").addEventListener("click", () => {
+      dropTouched = true;
+    });
+    $("tong-quan-luot").addEventListener("change", (event) => {
+      overviewJob = event.target.value;
+      if (overviewArgs) renderOverview(...overviewArgs);
+    });
     $("ghi-danh").addEventListener("submit", (event) => {
       event.preventDefault();
       const form = new FormData(event.target);
@@ -1123,6 +1437,7 @@
     showView();
     window.addEventListener("hashchange", () => showView(true));
     bind();
+    bindCache();
     if (!demo) session().catch(() => {});
     loadIdentity();
     refresh();

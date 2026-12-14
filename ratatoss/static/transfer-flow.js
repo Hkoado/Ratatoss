@@ -417,14 +417,16 @@ function recipientRows(job) {
 // With `sample` the view shows the synthetic scenarios from preview/transfer-flow-demo.js instead.
 export function mountTransferFlow({ sample = null } = {}) {
   const suffix = sample ? " mẫu" : "";
-  const navigation = element("a");
+  // One sidebar entry owns both views: the static "Tiến độ" link becomes "Luồng truyền" and the
+  // two views switch through a tab bar. Without this module the plain "Tiến độ" link stays.
+  const navigation = document.querySelector('.side-nav a[href="#tien-do"]');
   navigation.href = "#luong-truyen";
+  navigation.dataset.views = "luong-truyen tien-do";
   // Same icon size and stroke as the other sidebar links (UI Kit "activity").
   const activity = icon("M3 12h4l3-8 4 16 3-8h4");
   activity.setAttribute("width", "20");
   activity.setAttribute("height", "20");
-  navigation.append(activity, "Luồng truyền");
-  document.querySelector(".side-nav").append(navigation);
+  navigation.replaceChildren(activity, "Luồng truyền");
   document.querySelector(".node-shell").classList.add("flow-enabled");
 
   const view = element("section", "view", undefined);
@@ -446,14 +448,37 @@ export function mountTransferFlow({ sample = null } = {}) {
   document.querySelector(".content").append(view);
 
   const overview = panel("Luồng truyền" + suffix);
+  overview.classList.add("dashboard-wide");
   const link = element("a", "rt-button", "Xem luồng truyền" + suffix);
   link.href = "#luong-truyen";
   const overviewBody = element("div", "rt-stack");
   overview.append(overviewBody, link);
   document.querySelector(".dashboard-panels").append(overview);
-  const fromProgress = element("a", "rt-button", "Xem luồng truyền" + suffix);
-  fromProgress.href = "#luong-truyen";
-  document.querySelector("#tien-do .view-header").append(fromProgress);
+
+  // Same tab bar at the top of both views; hash links keep routing and notification targets intact.
+  const tabLinks = [];
+  for (const [id, label] of [["luong-truyen", "Luồng truyền"], ["tien-do", "Tiến độ"]]) {
+    const bar = element("div", "rt-tabs flow-tabs");
+    bar.setAttribute("role", "group");
+    bar.setAttribute("aria-label", "Luồng truyền và tiến độ");
+    for (const [target, text] of [["luong-truyen", "Luồng truyền"], ["tien-do", "Tiến độ"]]) {
+      const tab = element("a", "rt-tab", text);
+      tab.href = "#" + target;
+      tab.dataset.target = target;
+      bar.append(tab);
+      tabLinks.push(tab);
+    }
+    document.getElementById(id).querySelector(".view-header").after(bar);
+  }
+  const markTabs = () => {
+    const current = location.hash === "#tien-do" ? "tien-do" : "luong-truyen";
+    for (const tab of tabLinks) {
+      if (tab.dataset.target === current) tab.setAttribute("aria-current", "page");
+      else tab.removeAttribute("aria-current");
+    }
+  };
+  markTabs();
+  window.addEventListener("hashchange", markTabs);
 
   let selected = null;
   let diagrams = [];

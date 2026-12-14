@@ -219,7 +219,6 @@ button.flow-node { cursor: pointer; }
 }
 
 @media (max-width: 760px) {
-  .flow-enabled .side-nav { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .flow-metrics .rt-card { padding: var(--rt-space-2); }
   .flow-metrics .rt-metric dd { font-size: var(--rt-font-xl); }
 }

@@ -62,6 +62,9 @@ class FixedSchedule:
                     batch_id: int) -> tuple[str, ...]:
         return self.sources(origin, target, batch_id)
 
+    def route_budget(self, source: str, target: str, link: str, profile: LeaseProfile) -> LeaseProfile:
+        return self.plars_route_budgets.get((source, target, link), profile)
+
 def issue_assignments(registry: Registry, schedule: FixedSchedule,
                       profiles: Mapping[str, LeaseProfile]) -> list[str]:
     """Reserve available slots and create leases in the caller's write transaction."""
@@ -173,8 +176,8 @@ class _RouteChooser:
     def fits(self, source: str, target: str, link: str | None, batch_bytes: int) -> bool:
         if link is None or not self.schedule.link_slots.get(link, 0):
             return False
-        profile = self.schedule.plars_route_budgets.get((source, target, link), self.profiles.get(link))
-        return profile is not None and profile.fits(batch_bytes)
+        profile = self.profiles.get(link)
+        return profile is not None and self.schedule.route_budget(source, target, link, profile).fits(batch_bytes)
 
     def pause_reason(self, job_id: str, source: str, target: str, link: str) -> str | None:
         key = (job_id, source, target, link)

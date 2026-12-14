@@ -95,6 +95,8 @@
   }
 
   function offerDeadline(iso) {
+    // new Date(null) is the epoch, so a missing deadline must not reach the Date parser.
+    if (typeof iso !== "string" || !iso) return "Chưa rõ thời hạn";
     const timestamp = new Date(iso);
     if (Number.isNaN(timestamp.valueOf())) return "Chưa rõ thời hạn";
     const time = element("time", "", timestamp.toLocaleString("vi-VN", {
@@ -162,9 +164,27 @@
     field(details, "Người gửi", view.source_name);
     field(details, "Dung lượng", `${number.format(view.size_bytes)} byte`);
     field(details, "Thời hạn", offerDeadline(view.expires_at));
-    field(details, "Vị trí lưu", view.save_location ?? "Chưa chọn vị trí lưu");
+    const space = view.space && typeof view.space === "object" ? view.space : null;
+    field(details, "Vị trí lưu", view.save_location ?? space?.location ?? "Chưa chọn vị trí lưu");
+    // Block acceptance only when the Node reports the space as known to be insufficient.
+    const noSpace = space?.sufficient === false;
+    if (space) {
+      const volumes = Array.isArray(space.volumes) ? space.volumes : [];
+      const list = element("ul", "rt-transfer-space");
+      for (const volume of volumes) {
+        list.append(element("li", null, `Cần ${number.format(volume.required_bytes)} byte · `
+          + `còn trống ${number.format(volume.free_bytes)} byte`));
+      }
+      field(details, "Dung lượng trống", volumes.length ? list : "Chưa xác định dung lượng trống");
+    } else {
+      field(details, "Dung lượng trống", "Chưa xác định dung lượng trống");
+    }
     content.append(details);
 
+    if (noSpace) {
+      content.append(element("p", "rt-transfer-note rt-transfer-danger",
+        "Không đủ dung lượng trống ở vị trí lưu. Giải phóng chỗ trống rồi quay lại để chấp nhận."));
+    }
     if (view.reason) content.append(element("p", "rt-transfer-note", view.reason));
     let retainedControls = null;
     if (actionable && !sending && view.can_act !== false) {
@@ -179,6 +199,10 @@
       if (view.state === "PENDING") {
         // The default follows the snapshot. Native checkbox edits keep their value.
         controls.querySelector(".rt-checkbox").defaultChecked = view.allow_forward === true;
+        const accept = controls.querySelector('[data-transfer-focus="accept"]');
+        accept.disabled = noSpace;
+        if (noSpace) accept.title = "Không đủ dung lượng trống";
+        else accept.removeAttribute("title");
       }
       if (!retainedControls) {
         controls.dataset.offerAction = view.state;
@@ -194,6 +218,20 @@
     const seconds = Math.ceil(eta / 1000);
     if (seconds < 60) return `Còn khoảng ${number.format(seconds)} giây`;
     return `Còn khoảng ${number.format(Math.ceil(seconds / 60))} phút`;
+  }
+
+  const speedUnits = ["B", "KB", "MB", "GB", "TB"];
+  const decimal = new Intl.NumberFormat("vi-VN", { maximumFractionDigits: 1 });
+
+  function speedText(bytesPerSecond) {
+    if (!Number.isFinite(bytesPerSecond) || bytesPerSecond < 0) return null;
+    let value = bytesPerSecond;
+    let unit = 0;
+    while (value >= 1024 && unit < speedUnits.length - 1) {
+      value /= 1024;
+      unit += 1;
+    }
+    return `${decimal.format(value)} ${speedUnits[unit]}/giây`;
   }
 
   function progressMeter(view) {
@@ -255,7 +293,19 @@
       if (view.receipt === "pending") report("Đã lưu trên máy · chờ báo người gửi");
     }
     if (messages.childElementCount) content.append(messages);
-    const eta = etaText(view.eta);
+    // speed_bps / eta_seconds come from measured samples; null means no basis yet.
+    const measured = Object.hasOwn(view, "speed_bps") || Object.hasOwn(view, "eta_seconds");
+    const moving = measured && view.outcome === "open" && !view.file_verified;
+    if (moving) {
+      const speed = speedText(view.speed_bps);
+      content.append(element("p", "rt-transfer-note", `Tốc độ: ${speed ?? "chưa xác định"}`));
+    }
+    const seconds = view.eta_seconds;
+    const measuredEta = moving && Number.isFinite(seconds) && seconds >= 0 ? etaText(seconds * 1000) : null;
+    if (moving && !measuredEta && view.eta == null) {
+      content.append(element("p", "rt-transfer-note", "Thời gian còn lại: chưa xác định"));
+    }
+    const eta = measuredEta ?? etaText(view.eta ?? null);
     if (eta) content.append(element("p", "rt-transfer-note", eta));
     if (view.eta === "estimating") announcement.push(eta);
     const digest = typeof view.sha256 === "string" && /^[a-f0-9]{64}$/i.test(view.sha256)

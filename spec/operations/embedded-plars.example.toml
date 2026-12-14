@@ -1,0 +1,42 @@
+# VÍ DỤ: hồ sơ PLARS cho controller nhúng (U03). ĐÂY LÀ GIÁ TRỊ MINH HỌA, KHÔNG PHẢI SỐ ĐO.
+#
+# Cách dùng: sao chép thành "embedded-plars.toml" trong thư mục dữ liệu Node
+# (Windows mặc định: %LOCALAPPDATA%\Ratatoss\), sửa số theo đo hoặc cấu hình đã khóa
+# cho ca thử, rồi khởi động lại ứng dụng. Không có tệp thì dùng lịch cố định
+# (status "scheduler" = "fixed"). Tệp sai thì ứng dụng ghi cảnh báo và quay về lịch cố định.
+#
+# Nguồn: ADR 0002, ADR 0003; mã nạp ở ratatoss/controller/config.py load_embedded_plars.
+# Mọi khóa đều bắt buộc trừ khi ghi "tùy chọn". Khóa lạ bị từ chối.
+
+max_sessions = 4                 # trần lease đồng thời của controller (số nguyên dương)
+
+[plars]
+alpha = 0.25                     # hệ số EWMA (0, 1]; hiện chưa có mẫu runtime nên chưa có tác dụng
+tolerance_ms = 0                 # dung sai so ETA khi chọn tuyến (>= 0)
+starvation_ms = 1000             # đích chờ quá ngưỡng này được ưu tiên, tránh bỏ đói đích chậm
+cooldown_ms = 10000              # khoảng chờ tối thiểu trước khi đổi kế hoạch
+min_gain_ms = 2000               # lợi ích tối thiểu (ms) để đổi kế hoạch
+min_gain_permille = 100          # lợi ích tối thiểu tương đối (phần nghìn)
+decision_log = "plars.jsonl"     # tên tệp .jsonl hoặc "logs/<tên>.jsonl" trong thư mục dữ liệu; cấm tuyệt đối, "..", NUL, liên kết
+mode = "swarm"                   # direct | gateway | swarm ("auto" bị từ chối: chưa có nguồn mẫu)
+# min_samples = 3                # tùy chọn; khóa "samples" không được dùng ở chế độ nhúng
+
+[plars.bottlenecks]              # tài nguyên dùng chung, đơn vị bit/s (VÍ DỤ, không phải số đo)
+uplink = 8000000
+local-ap = 20000000
+
+# Phải khai báo đúng mọi link mà Node có (thường là "direct" và "relay" khi croc
+# direct-only khớp pin). Thiếu hoặc thừa link thì hồ sơ bị từ chối và quay về lịch cố định.
+[links.direct]
+max_sessions = 4
+origin_resources = ["uplink"]    # tài nguyên khi máy này (nguồn của job) gửi
+origin_wan = true
+peer_resources = ["local-ap"]    # tài nguyên khi peer có allow_forward chuyển tiếp batch đã xác minh
+peer_wan = false
+
+[links.relay]                    # relay chỉ được dùng sau khi chính đích xác nhận (ADR 0003)
+max_sessions = 1
+origin_resources = ["uplink"]
+origin_wan = true
+peer_resources = ["local-ap"]
+peer_wan = true

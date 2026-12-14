@@ -474,6 +474,15 @@ class PairedNode:
             await self._ensure_controller()
             return await self.source.cancel_job(job_id)
 
+    async def retry_delivery(self, job_id, file_name):
+        job = await asyncio.to_thread(self.store.local_job, job_id)
+        if job is None:
+            raise AgentError("NOT_FOUND", status=404)
+        if job["role"] != "TARGET":
+            raise AgentError("STATE_CONFLICT", "Lượt nhận hiện không thể lưu lại với tên khác.")
+        agent = self.target(job["source_device_id"], job_id)
+        return await agent.retry_delivery(job_id, file_name)
+
     async def _offer_agent(self, offer_id):
         job = next((item for item in await asyncio.to_thread(self.store.list_jobs, limit=200)
                     if item["offer_id"] == offer_id), None)
@@ -565,19 +574,21 @@ class PairedNode:
                 views.append(agent._job_view(job))
         local_offers = {job["offer_id"]: job for job in jobs if job["offer_id"]}
         offers = []
-        for peer, items in self.offers.items():
+        for peer, items in tuple(self.offers.items()):
             for offer in items:
                 local = local_offers.get(offer["offer_id"])
                 accepted = local is not None and local["consent"] == "ACCEPT" and not local["closed"]
                 if not accepted and offer["state"] != "PENDING":
                     continue
                 state = "ACCEPTED" if accepted else "PENDING" if peer in active else "REVOKED"
+                space = await self.source._offer_space(offer["size"]) if state == "PENDING" else None
                 offers.append({
                     "offer_id": offer["offer_id"], "source_device_id": peer,
                     "source_name": offer["source_display_name"], "file_name": offer["file_name"],
                     "size_bytes": offer["size"], "expires_at": offer["expires_at"], "state": state,
                     "save_location": local["delivery_path"] if local else None, "reason": None, "ui": "idle",
                     "allow_forward": bool(local and local["allow_forward"]), "can_act": state != "REVOKED",
+                    "space": space,
                 })
         return {"mode": self.mode, "device": {
                     "device_id": self.pairing.identity.device_id, "identity_code": self.pairing.identity.identity_code,
