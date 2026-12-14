@@ -14,12 +14,22 @@ def is_quarantine_name(name: str) -> bool:
             and all(char in "0123456789abcdef" for char in suffix))
 
 
-def removal_supported() -> bool:
+def _detect_removal_support() -> bool:
     return os.name == "nt" or (
         hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
         and {os.open, os.mkdir, os.stat, os.rename, os.unlink, os.link, os.rmdir} <= os.supports_dir_fd
         and {os.stat, os.link} <= os.supports_follow_symlinks
     )
+
+
+# Platform capability is fixed at import. Re-evaluating it per call compares the *current* os.* objects
+# with the support sets, so a wrapped or patched os function (instrumentation, fault injection) would
+# silently read as "unsupported" and turn removal into a no-op.
+_REMOVAL_SUPPORTED = _detect_removal_support()
+
+
+def removal_supported() -> bool:
+    return _REMOVAL_SUPPORTED
 
 
 def _same_private_file(current, expected) -> bool:
