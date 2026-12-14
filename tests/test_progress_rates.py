@@ -49,6 +49,16 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(t.observe(("j", "a"), 100, TOTAL, 1.0)["speed_bps"], 100.0)
         self.assertEqual(t.observe(("j", "b"), 10, TOTAL, 1.0)["speed_bps"], 10.0)
 
+    def test_explicit_completion_controls_eta_after_all_bytes_arrive(self):
+        tracker = RateTracker()
+        key = ("j", "d")
+        self.assertEqual(tracker.observe(key, TOTAL, TOTAL, 1.0, complete=False),
+                         {"speed_bps": None, "eta_seconds": None})
+        self.assertEqual(tracker.observe(key, TOTAL, TOTAL, 2.0, complete=True),
+                         {"speed_bps": None, "eta_seconds": 0.0})
+        self.assertEqual(tracker.observe(key, TOTAL, TOTAL, 3.0),
+                         {"speed_bps": None, "eta_seconds": 0.0})
+
 
 MIB = 1024 ** 2
 BATCH = 64 * MIB
@@ -223,6 +233,29 @@ class LiveViewTests(unittest.TestCase):
         view = self.source_view(100, TOTAL, receipt={"x": 1})
         b = next(t for t in view["targets"] if t["device_id"] == "B")["progress"]
         self.assertEqual((b["speed_bps"], b["eta_seconds"]), (None, 0.0))
+
+    def test_source_waits_for_receipt_after_all_batches_are_verified(self):
+        view = self.source_view(TOTAL, TOTAL, receipt={"x": 1})
+        by_id = {target["device_id"]: target["progress"] for target in view["targets"]}
+        self.assertEqual(by_id["A"]["receipt"], "pending")
+        self.assertEqual(by_id["B"]["eta_seconds"], 0.0)
+        self.assertIsNone(by_id["A"]["eta_seconds"])
+        self.assertIsNone(view["progress"]["eta_seconds"])
+
+    def test_receiver_waits_for_publication_after_all_batches_are_verified(self):
+        self.agent.job_errors["J"] = "NO_SPACE"
+        job = self.job("TARGET", inventory=(0,), verified_bytes=TOTAL)
+        view = self.agent._job_view(job)
+        self.assertTrue(view["can_retry_delivery"])
+        self.assertEqual(view["progress"]["receipt"], "pending")
+        self.assertFalse(view["progress"]["file_verified"])
+        self.assertIsNone(view["progress"]["eta_seconds"])
+
+        job["delivery_state"] = "PUBLISHED"
+        published = self.agent._job_view(job)["progress"]
+        self.assertTrue(published["file_verified"])
+        self.assertEqual(published["receipt"], "pending")
+        self.assertEqual(published["eta_seconds"], 0.0)
 
     def test_status_data_not_mutated(self):
         self.source_view(0, 0)

@@ -26,16 +26,19 @@ class RateTracker:
         self._points.pop(key, None)
 
     def observe(self, key: tuple, verified: int, total: int, now: float, *,
-                live: bool = True, complete: bool = False) -> dict:
+                live: bool = True, complete: bool | None = None) -> dict:
         """Return speed_bps and eta_seconds; ``None`` means unknown.
 
         ``live`` is False while offline, closed or otherwise unable to move:
         history is dropped so a reconnect never averages across the gap.
+        Pass ``complete`` when publication or a receipt determines completion.
+        Otherwise full verification of a nonempty file determines completion.
         """
-        if complete or (total > 0 and verified >= total):
+        all_bytes = total > 0 and verified >= total
+        if complete or (complete is None and all_bytes):
             self.forget(key)
             return {"speed_bps": None, "eta_seconds": 0.0}
-        if not live:
+        if not live or all_bytes:
             self.forget(key)
             return _unknown()
         points = self._points.get(key)
