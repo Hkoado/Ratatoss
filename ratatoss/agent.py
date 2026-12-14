@@ -168,6 +168,7 @@ class NodeAgent:
         self.statuses: dict[str, dict] = {}
         self.job_errors: dict[str, str] = {}
         self._delivery_retry_at: dict[str, float] = {}
+        self._marker_checked: set[str] = set()
         self.relay_confirmed: dict[str, set[str]] = {}
         self.open_pair_codes: dict[str, dict] = {}
         self._waiting_since: dict[str, float] = {}
@@ -595,7 +596,41 @@ class NodeAgent:
             await self._report_failure(worker.assignment_id, report)
         self.wake()
 
+    def _no_space_marker(self, job_id: str) -> Path | None:
+        try:
+            return Path(self.store.jobs) / job_id / "delivery-no-space"
+        except (TypeError, ValueError, AttributeError):
+            return None
+
+    def _restore_no_space(self, job_id: str) -> None:
+        """Recover a NO_SPACE delivery error recorded before a restart."""
+        if job_id in self._marker_checked or job_id in self.job_errors:
+            return
+        self._marker_checked.add(job_id)
+        marker = self._no_space_marker(job_id)
+        try:
+            found = marker is not None and marker.is_file()
+        except OSError:
+            found = False
+        if found:
+            self.job_errors[job_id] = "NO_SPACE"
+            self._delivery_retry_at[job_id] = self.clock() + DELIVERY_NO_SPACE_RETRY_S
+
+    def _set_no_space_marker(self, job_id: str, present: bool) -> None:
+        marker = self._no_space_marker(job_id)
+        if marker is None:
+            return
+        try:
+            if present:
+                if marker.parent.is_dir():
+                    marker.write_bytes(b"")
+            else:
+                marker.unlink(missing_ok=True)
+        except OSError:
+            pass  # Best effort: a full disk can refuse even this empty file.
+
     async def _maybe_publish(self, job_id: str, *, automatic: bool = False) -> None:
+        self._restore_no_space(job_id)
         job = await asyncio.to_thread(self.store.local_job, job_id)
         if (
             job is None or job["closed"] or job["role"] != "TARGET" or job["consent"] != "ACCEPT"
@@ -620,6 +655,8 @@ class NodeAgent:
             else:
                 code = "DELIVERY_NOT_AVAILABLE"
             self.job_errors[job_id] = code
+            self._marker_checked.add(job_id)
+            self._set_no_space_marker(job_id, code == "NO_SPACE")
             if code == "NO_SPACE":
                 self._delivery_retry_at[job_id] = self.clock() + DELIVERY_NO_SPACE_RETRY_S
                 raise AgentError(code, "Không đủ dung lượng để lưu tệp. Hãy giải phóng dung lượng và thử lại.", 507) from None
@@ -629,6 +666,7 @@ class NodeAgent:
         else:
             self.job_errors.pop(job_id, None)
             self._delivery_retry_at.pop(job_id, None)
+            self._set_no_space_marker(job_id, False)
             return saved
         finally:
             self.rechecking.discard(job_id)
@@ -647,6 +685,7 @@ class NodeAgent:
                     or safe_file_name(file_name) != file_name:
                 raise invalid_name
 
+        self._restore_no_space(job_id)
         job = await asyncio.to_thread(self.store.local_job, job_id)
         if job is None or not self.owns_job(job):
             raise AgentError("NOT_FOUND", status=404)
@@ -1203,6 +1242,8 @@ class NodeAgent:
         if results is not None and outcome == "partial":
             progress["recipient_results"] = results
         extra = {}
+        if job["role"] == "TARGET":
+            self._restore_no_space(job_id)
         error = self.job_errors.get(job_id)
         if job["role"] == "TARGET":
             proposal = (status.get("target") or {}).get("relay_proposal")

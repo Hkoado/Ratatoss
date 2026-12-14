@@ -634,8 +634,6 @@ class NodeStore:
                     self._recover_delivery(job_id, manifest, {
                         "intended_path": str(destination), "state": "PUBLISHING",
                     })
-                if isinstance(exc, BatchInputError):
-                    raise StoreError("BATCH_NOT_AVAILABLE") from exc
                 if isinstance(exc, OSError) and (
                     exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
                 ):

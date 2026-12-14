@@ -1,6 +1,7 @@
 """Read-I/O budget for NodeStore.publish_delivery (temporary files only)."""
 
 from contextlib import contextmanager
+import errno
 import os
 from pathlib import Path
 import shutil
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import patch
 from uuid import uuid4
 
+from ratatoss.batch_assembly import BatchInputError
 from ratatoss.manifest import build_manifest
 from ratatoss.store import NodeStore, StoreError
 
@@ -82,18 +84,97 @@ class AssemblyIoTests(unittest.TestCase):
         # one pass over batches (piece+batch+full hashing) + one readback of the output
         self.assertLessEqual(counter[0], 2 * SIZE)
 
+    def _leftovers(self, store, job_id):
+        stage = store._delivery_stage(job_id)
+        return [] if stage is None or not stage.exists() else sorted(
+            p.name for p in stage.iterdir() if p.name.startswith("ratatoss-assemble-"))
+
     def test_corrupt_batch_is_rejected_invalidated_and_not_published(self):
+        # Contract of tests.test_store (original): the BatchInputError (a ValueError)
+        # carrying the batch digest message propagates; batch is revoked, no receipt.
         store, job_id, manifest, output = make_job(self.root, self.data)
         with store:
             path = store._batch_path(job_id, 1)
             raw = bytearray(path.read_bytes())
             raw[PIECE + 5] ^= 1  # same size, wrong piece/batch hash
             path.write_bytes(bytes(raw))
-            with self.assertRaises(StoreError) as caught:
+            with self.assertRaisesRegex(ValueError, "Batch SHA-256 digest mismatch at index 1"):
                 store.publish_delivery(job_id)
-            self.assertEqual(str(caught.exception), "BATCH_NOT_AVAILABLE")
             self.assertFalse(output.exists())
             self.assertNotIn(1, store.inventory(job_id))
+            self.assertIn(0, store.inventory(job_id))
+            self.assertEqual(self._leftovers(store, job_id), [])
+            kinds = [e["event_kind"] for e in store.pending_events(job_id)]
+            self.assertNotIn("RECEIPT", kinds)
+
+    def test_missing_resized_and_locked_batches_are_invalidated_without_publish(self):
+        for name in ("missing", "resized", "locked"):
+            with self.subTest(name):
+                root = self.root / name
+                root.mkdir()
+                store, job_id, manifest, output = make_job(root, self.data)
+                with store:
+                    path = store._batch_path(job_id, 2)
+                    if name == "missing":
+                        path.unlink()
+                    elif name == "resized":
+                        path.write_bytes(path.read_bytes()[:-1])
+                    if name == "locked":
+                        real_open = Path.open
+
+                        def locked(p, mode="r", *a, **k):
+                            if p == path and mode == "rb":
+                                raise PermissionError(13, "sharing violation")
+                            return real_open(p, mode, *a, **k)
+
+                        with patch.object(Path, "open", locked):
+                            with self.assertRaises(BatchInputError):
+                                store.publish_delivery(job_id)
+                    else:
+                        with self.assertRaises(StoreError) as caught:
+                            store.publish_delivery(job_id)
+                        self.assertEqual(str(caught.exception), "BATCH_NOT_AVAILABLE")
+                    self.assertFalse(output.exists())
+                    self.assertNotIn(2, store.inventory(job_id))
+                    self.assertEqual(self._leftovers(store, job_id), [])
+
+    def test_enospc_mid_assembly_keeps_inventory_and_publishes_nothing(self):
+        store, job_id, manifest, output = make_job(self.root, self.data)
+        with store:
+            real_fsync = os.fsync
+            state = {"armed": True}
+
+            def full_disk(fd):
+                if state["armed"]:
+                    raise OSError(errno.ENOSPC, "No space left on device")
+                return real_fsync(fd)
+
+            import ratatoss.store as store_module
+            real_assemble = store_module.assemble_batches
+
+            def assemble_on_full_disk(*args, **kwargs):
+                with patch("os.fsync", full_disk):  # only the assembly's own fsync
+                    return real_assemble(*args, **kwargs)
+
+            with patch.object(store_module, "assemble_batches", assemble_on_full_disk):
+                with self.assertRaises(StoreError) as caught:
+                    store.publish_delivery(job_id)
+            self.assertEqual(str(caught.exception), "NO_SPACE")
+            self.assertEqual(caught.exception.__cause__.errno, errno.ENOSPC)
+            self.assertFalse(output.exists())
+            self.assertEqual(store.inventory(job_id), tuple(range(len(manifest.batches))))
+            self.assertEqual(self._leftovers(store, job_id), [])
+            state["armed"] = False
+            self.assertEqual(store.publish_delivery(job_id).read_bytes(), self.data)
+
+    def test_no_overwrite_of_existing_destination(self):
+        store, job_id, manifest, output = make_job(self.root, self.data)
+        with store:
+            output.write_bytes(b"user file")
+            with self.assertRaises(StoreError) as caught:
+                store.publish_delivery(job_id)
+            self.assertEqual(str(caught.exception), "PATH_CONFLICT")
+            self.assertEqual(output.read_bytes(), b"user file")
 
 
 if __name__ == "__main__":

@@ -4,6 +4,7 @@ import asyncio
 import json
 from uuid import uuid4
 
+from ratatoss.controller.config import load_embedded_plars
 from ratatoss.controller.runtime import wall_clock_ms
 from ratatoss.controller_client import ControllerClient, ControllerError
 from ratatoss.embedded_controller import EmbeddedRuntime, profiles_for
@@ -282,5 +283,7 @@ class EmbeddedPlarsTests(Fixture):
         ):
             with self.subTest(error=error):
                 self.write_profile(profile)
+                # EmbeddedRuntime falls back to the fixed schedule; see test_embedded_plars_review.
                 with self.assertRaisesRegex(ValueError, error):
-                    EmbeddedRuntime(self.a.data_dir, self.a, lambda: "Source", profiles)
+                    load_embedded_plars(self.a.data_dir / "embedded-plars.toml", profiles,
+                                        self.a.identity.device_id)

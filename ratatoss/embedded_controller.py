@@ -1,6 +1,7 @@
 """The sender's loopback controller and paired-mode authorization."""
 
 import json
+import logging
 import os
 import secrets
 import tempfile
@@ -30,6 +31,7 @@ from .transfer_flow import record_connections, record_event, transfer_flow
 
 CONTROL_PORT = 7101
 PLARS_PROFILE = "embedded-plars.toml"
+LOGGER = logging.getLogger(__name__)
 RECEIPT_REQUEST = ("POST", "/v1/jobs/{job_id}/receipt")
 PAIR_REQUESTS = {
     ("GET", "/v1/offers"),
@@ -99,7 +101,17 @@ class PairedSchedule(FixedSchedule):
 
 class EmbeddedRuntime(ControllerRuntime):
     def __init__(self, root, pairing, display_name, profiles):
-        configured = load_embedded_plars(root / PLARS_PROFILE, profiles, pairing.identity.device_id)
+        try:
+            configured = load_embedded_plars(root / PLARS_PROFILE, profiles, pairing.identity.device_id)
+        except ValueError as error:
+            # Our own and tomllib's messages name fields and positions, never values or paths.
+            LOGGER.warning("Embedded PLARS profile ignored (%s: %s); using the fixed schedule",
+                           type(error).__name__, error)
+            configured = None
+        except OSError as error:
+            LOGGER.warning("Embedded PLARS profile unreadable (%s); using the fixed schedule",
+                           type(error).__name__)
+            configured = None
         max_sessions, slots, plars = configured or (4, {name: 4 for name in profiles}, None)
         schedule = PairedSchedule(routes={}, link_slots=slots, max_sessions=max_sessions,
                                   relay_links=frozenset(slots) - {"direct"},

@@ -82,7 +82,12 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
     loopback_origins = {f"http://{host}" for host in authorities}
     sessions = LocalSessions()
     cache_store = getattr(agent, "store", None)
-    retention_days = cache_retention_days(os.environ.get("RATATOSS_CACHE_RETENTION_DAYS"))
+    try:
+        retention_days = cache_retention_days(os.environ.get("RATATOSS_CACHE_RETENTION_DAYS"))
+    except ValueError:
+        # A malformed value must not start deletion or block startup: automatic cleanup stays off.
+        LOGGER.warning("Ignoring invalid RATATOSS_CACHE_RETENTION_DAYS; automatic cache cleanup is off")
+        retention_days = None
 
     async def cache_scan(*, remove: bool = False):
         if cache_store is None:

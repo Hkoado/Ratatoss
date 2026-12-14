@@ -25,7 +25,10 @@ def progress(**extra):
 def fixture_state():
     return {
         "mode": "paired", "pairs": [],
-        "device": {"controller": "online", "display_name": "Máy thử", "device_id": "d-self"},
+        # Same device fields as PairedNode.snapshot (paired_node.py) so render() does not throw.
+        "device": {"controller": "online", "display_name": "Máy thử", "device_id": "d-self",
+                   "enrolled": True, "rx_slots": 1, "tx_slots": 1, "rx_active": 0, "tx_active": 0,
+                   "links": ["direct"]},
         "offers": [
             {"offer_id": "o-full", "state": "PENDING", "file_name": "lon.bin", "source_name": "Nguồn",
              "size_bytes": 100, "expires_at": None, "save_location": None, "allow_forward": False,
@@ -104,8 +107,13 @@ class UiExtrasChromeTests(unittest.TestCase):
         self.page = browser.new_page()
         self.page.goto(self.stub.url)
 
+    def open_view(self, name):
+        # Views other than the overview are hidden until the user picks them in the side nav.
+        self.page.get_by_role("navigation", name="Điều hướng chính").get_by_role("link", name=name, exact=True).click()
+
     def test_offer_space_blocks_only_known_insufficient(self):
         from playwright.sync_api import expect
+        self.open_view("Nhận")
         full = self.page.locator('[data-offer-id="o-full"]')
         expect(full).to_contain_text("D:\\Nhan")
         expect(full).to_contain_text("Không đủ dung lượng")
@@ -116,6 +124,7 @@ class UiExtrasChromeTests(unittest.TestCase):
 
     def test_no_space_retry_without_name(self):
         from playwright.sync_api import expect
+        self.open_view("Tiến độ")
         box = self.page.locator('[data-job-id="j-space"]')
         expect(box.locator("input")).to_have_count(0)
         box.get_by_role("button", name="Thử lưu lại").click()
@@ -128,6 +137,7 @@ class UiExtrasChromeTests(unittest.TestCase):
 
     def test_cache_panel_confirm_cancel_and_refresh(self):
         from playwright.sync_api import expect
+        self.open_view("Thiết bị")
         panel = self.page.locator("#bo-nho-dem")
         expect(panel).to_contain_text("4.096 byte")
         expect(panel).to_contain_text("1.024 byte")

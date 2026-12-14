@@ -242,8 +242,13 @@ class PlarsScheduler:
                 continue
             profile = self.config.lease_profiles[link]
             estimate = self.telemetry.route(source_id, target_id, kind, wan=wan, resources=resources)
+            setup_count, goodput_count = self.telemetry.sample_counts(source_id, target_id, kind)
+            # A configured link budget only stands in for a route with no learned samples.
             if link_estimate := self.policy.link_estimates.get(link):
-                estimate = replace(estimate, goodput_bps=link_estimate.goodput_bps, setup_ms=link_estimate.setup_ms)
+                if not setup_count:
+                    estimate = replace(estimate, setup_ms=link_estimate.setup_ms)
+                if not goodput_count:
+                    estimate = replace(estimate, goodput_bps=link_estimate.goodput_bps)
             route = replace(
                 estimate, link=link, verify_ms=profile.verify_commit_ms,
                 lease_budget_ms=min(profile.lease_ms, profile.adapter_timeout_ms),
@@ -259,7 +264,6 @@ class PlarsScheduler:
             if not eligible:
                 continue
             ready_routes.append(replace(route, eligible_batches=eligible))
-            setup_count, goodput_count = self.telemetry.sample_counts(source_id, target_id, kind)
             samples.append({"source_id": source_id, "target_id": target_id, "link": link, "path_kind": kind,
                             "setup_samples": setup_count, "goodput_samples": goodput_count})
         return tuple(ready_routes), rejected, samples

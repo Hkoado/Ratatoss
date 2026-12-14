@@ -3,6 +3,7 @@
 import errno
 import shutil
 import time
+import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -176,3 +177,39 @@ class SplitVolumeCapacityTests(CapacityFlow, test_pairing.Fixture):
             self.assertTrue(self.offer(recipient, offer_id)["space"]["sufficient"])
             recipient.post(f"/api/offers/{offer_id}/decision", {"decision": "ACCEPT", "allow_forward": False})
         self.assertEqual(store.local_job(job_id)["consent"], "ACCEPT")
+
+
+class ReceiveSpaceVolumeTests(unittest.TestCase):
+    """Unit-level volume arithmetic: one payload per volume the store and the destination share."""
+
+    def space(self, size, devices, free):
+        from ratatoss import receive_capacity
+
+        batches, destination = Path("batches"), Path("destination")
+
+        def check_path(path, directory=False):
+            return Mock(st_dev=devices[path])
+
+        with patch.object(receive_capacity, "check_path", check_path), \
+                patch.object(receive_capacity.shutil, "disk_usage", lambda path: Mock(free=free[path])):
+            return receive_capacity.receive_space(size, batches, destination)
+
+    def test_same_volume_needs_two_payloads(self):
+        b, d = Path("batches"), Path("destination")
+        for free, sufficient in ((199, False), (200, True)):
+            result = self.space(100, {b: 1, d: 1}, {b: free, d: free})
+            self.assertEqual(result["volumes"], [{"required_bytes": 200, "free_bytes": free}])
+            self.assertIs(result["sufficient"], sufficient)
+
+    def test_different_volumes_need_one_payload_each(self):
+        b, d = Path("batches"), Path("destination")
+        result = self.space(100, {b: 1, d: 2}, {b: 100, d: 99})
+        self.assertEqual(result["volumes"], [{"required_bytes": 100, "free_bytes": 100},
+                                             {"required_bytes": 100, "free_bytes": 99}])
+        self.assertFalse(result["sufficient"])
+        self.assertTrue(self.space(100, {b: 1, d: 2}, {b: 100, d: 100})["sufficient"])
+
+    def test_unreadable_capacity_is_unknown_not_sufficient(self):
+        b, d = Path("batches"), Path("destination")
+        self.assertIsNone(self.space(-1, {b: 1, d: 1}, {b: 10, d: 10}))
+        self.assertIsNone(self.space(True, {b: 1, d: 1}, {b: 10, d: 10}))

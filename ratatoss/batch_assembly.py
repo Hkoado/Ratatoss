@@ -137,6 +137,7 @@ def assemble_batches(
 
                 batch_hasher = sha256()
                 pieces = _PieceCheck(manifest, batch_meta)
+                piece_ok = True
                 batch_read = 0
 
                 try:
@@ -153,10 +154,8 @@ def assemble_batches(
                             )
                         destination.write(chunk)
                         batch_hasher.update(chunk)
-                        if not pieces.update(chunk):
-                            raise BatchInputError(
-                                batch_id, f"Piece SHA-256 digest mismatch in batch index {batch_id}",
-                            )
+                        if piece_ok and not pieces.update(chunk):
+                            piece_ok = False  # reported after the batch digest check
                         batch_read += len(chunk)
 
                     trailing = _read_batch(src, 1, batch_id)
@@ -165,14 +164,14 @@ def assemble_batches(
                             batch_id, f"Batch file at index {batch_id} has trailing bytes beyond {batch_meta.size}",
                         )
 
-                if not pieces.finish():
-                    raise BatchInputError(
-                        batch_id, f"Piece SHA-256 digest mismatch in batch index {batch_id}",
-                    )
                 if batch_hasher.hexdigest() != batch_meta.sha256:
                     raise BatchInputError(
                         batch_id, f"Batch SHA-256 digest mismatch at index {batch_id}: "
                         f"expected {batch_meta.sha256}, calculated {batch_hasher.hexdigest()}",
+                    )
+                if not (piece_ok and pieces.finish()):
+                    raise BatchInputError(
+                        batch_id, f"Piece SHA-256 digest mismatch in batch index {batch_id}",
                     )
 
             destination.flush()

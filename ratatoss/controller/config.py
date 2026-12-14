@@ -267,6 +267,10 @@ def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin
         return None
     _fields(config, {"max_sessions", "links", "plars"}, set(), "embedded PLARS")
     settings, limits = _plars_settings(config["plars"], path.parent, allow_samples=False)
+    if settings["mode"] == "auto":
+        # Nothing feeds route samples to the embedded controller, so auto would
+        # stay on its initial mode forever. Lock a configured mode instead.
+        raise ValueError("Embedded PLARS mode auto needs route samples; use direct, gateway or swarm")
     links = config["links"]
     _fields(links, {"direct"}, {"relay"}, "embedded PLARS links")
     if links.keys() - profiles.keys():

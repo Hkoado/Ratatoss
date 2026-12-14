@@ -18,13 +18,14 @@ import asyncio
 import errno
 import hashlib
 import shutil
+import threading
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from ratatoss import store as store_module
-from ratatoss.agent import NodeAgent
+from ratatoss.agent import AgentError, NodeAgent
 from ratatoss.controller_client import ControllerClient
 from ratatoss.manifest import build_manifest
 from ratatoss.store import NodeStore, StoreError
@@ -42,6 +43,70 @@ def partial_enospc(manifest, batches, stage, *_args, **_kwargs):
     with (Path(stage) / "ratatoss-assemble-partial.tmp").open("wb") as stream:
         stream.write(PAYLOAD[:4])
     raise OSError(errno.ENOSPC, "No space left on device")
+
+
+class RestartedDeliveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_no_space_survives_restart_and_only_one_retry_assembles(self):
+        root = Path(__file__).resolve().parent / f".tmp-delivery-restart-{uuid4().hex}"
+        root.mkdir()
+        self.addCleanup(shutil.rmtree, root)
+        source = root / "source.bin"
+        source.write_bytes(PAYLOAD)
+        job_id = str(uuid4())
+        jobs = root / "jobs"
+        (jobs / job_id).mkdir(parents=True)
+        output = root / "download.bin"
+        job = {
+            "job_id": job_id, "closed": False, "role": "TARGET", "consent": "ACCEPT",
+            "inventory": (0, 1), "manifest": build_manifest(source, piece_size=PIECE, batch_size=BATCH),
+            "delivery_state": "PLANNED", "delivery_path": str(output), "verified_bytes": len(PAYLOAD),
+            "offer_id": str(uuid4()), "allow_forward": False,
+        }
+
+        def agent(store):
+            return NodeAgent(store, None, adapters=lambda _: None, budgets={}, max_source_bytes=len(PAYLOAD),
+                             load_saved_credentials=False)
+
+        store = Mock(root=root, jobs=jobs)
+        store.local_job.side_effect = lambda _: job.copy()
+        store.publish_delivery.side_effect = enospc
+        first = agent(store)
+        await first._maybe_publish(job_id)
+        self.assertEqual(first._job_view(job)["error"], "NO_SPACE")
+
+        restarted_store = Mock(root=root, jobs=jobs)
+        restarted_store.local_job.side_effect = store.local_job.side_effect
+        restarted = agent(restarted_store)
+        view = restarted._job_view(job)
+        self.assertEqual(view["error"], "NO_SPACE")
+        self.assertTrue(view["can_retry_delivery"])
+        await restarted._maybe_publish(job_id, automatic=True)
+        restarted_store.publish_delivery.assert_not_called()
+
+        entered, release = threading.Event(), threading.Event()
+
+        def publish_once(_job_id, *, destination):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("Retry was not released")
+            job["delivery_state"] = "PUBLISHED"
+            return output
+
+        restarted_store.publish_delivery.side_effect = publish_once
+        request = asyncio.create_task(restarted.retry_delivery(job_id, ""))
+        try:
+            self.assertTrue(await asyncio.to_thread(entered.wait, 5))
+            with self.assertRaises(AgentError) as conflict:
+                await restarted.retry_delivery(job_id, "")
+            self.assertEqual((conflict.exception.status, conflict.exception.code), (409, "STATE_CONFLICT"))
+        finally:
+            release.set()
+            result = await request
+        self.assertEqual(result["location"], str(output))
+        restarted_store.publish_delivery.assert_called_once_with(job_id, destination=None)
+        complete = agent(restarted_store)._job_view(job)
+        self.assertIsNone(complete["error"])
+        self.assertFalse(complete["can_retry_delivery"])
 
 
 class DeliveryLab(unittest.TestCase):

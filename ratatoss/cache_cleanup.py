@@ -10,13 +10,17 @@ from ._store_files import check_path, sync_directory
 DAY_MS = 86_400_000
 
 
+MAX_RETENTION_DAYS = 36_500
+
+
 def cache_retention_days(value: str | None) -> int | None:
+    """Return the configured days, None when unset, or raise ValueError for a malformed value."""
     if value in (None, ""):
         return None
-    days = int(value)
-    if days < 0:
-        raise ValueError("RATATOSS_CACHE_RETENTION_DAYS must be a nonnegative integer")
-    return days
+    # ASCII digits only: int() would also accept signs, underscores, padding and non-ASCII digits.
+    if not (value.isascii() and value.isdigit()) or int(value) > MAX_RETENTION_DAYS:
+        raise ValueError(f"RATATOSS_CACHE_RETENTION_DAYS must be an integer from 0 to {MAX_RETENTION_DAYS}")
+    return int(value)
 
 
 def _canonical_uuid(value):

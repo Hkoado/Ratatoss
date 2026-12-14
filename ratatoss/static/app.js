@@ -500,11 +500,12 @@
     }
   }
 
-  function keyed(container, roots, id) {
+  function keyed(container, roots, id, key) {
     let root = roots.get(id);
     if (!root) {
       root = element("div", "rt-transfer-item");
       root.dataset.id = id;
+      if (key) root.dataset[key] = id;
       roots.set(id, root);
       container.querySelector(":scope > .rt-hint")?.remove();
     }
@@ -543,7 +544,7 @@
     const container = $("danh-sach-tien-do");
     const ordered = [];
     for (const job of jobs) {
-      const root = keyed(container, progressRoots, job.job_id);
+      const root = keyed(container, progressRoots, job.job_id, "jobId");
       ordered.push(root);
       if (!root.firstElementChild) {
         root.classList.add("rt-card");
