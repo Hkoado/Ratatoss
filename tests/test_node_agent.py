@@ -875,7 +875,10 @@ class RelayDialogTests(unittest.TestCase):
                 page.goto(f"http://127.0.0.1:{server.port}/")
                 expect(page.get_by_role("heading", name="Tổng quan", exact=True)).to_be_visible()
                 expect(page.locator("#luot-truyen-dang-mo")).to_have_text("2")
-                page.get_by_role("navigation").get_by_role("link", name="Tiến độ").click()
+                # Progress is the second tab of the "Luồng truyền" sidebar entry.
+                page.get_by_role("navigation", name="Điều hướng chính").get_by_role(
+                    "link", name="Luồng truyền", exact=True).click()
+                page.locator("#luong-truyen").get_by_role("link", name="Tiến độ", exact=True).click()
                 page.get_by_role("button", name="Chuyển đường truyền").click()
                 confirm = page.get_by_role("button", name="Xác nhận chuyển")
                 expect(confirm).to_be_focused()
