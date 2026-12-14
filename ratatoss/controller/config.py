@@ -1,5 +1,7 @@
 """Load controller topology and lease budgets from an operator-owned TOML file."""
 
+import os
+import stat
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -311,6 +313,19 @@ def _embedded_log(raw: str, parent: Path) -> Path:
     # decisions can never corrupt credentials, configuration or the store.
     if resolved.suffix.lower() != ".jsonl":
         raise ValueError("Embedded PLARS decision_log must name a .jsonl file")
+    # Nested logs live only under "logs/", so creating parent directories can never shadow a
+    # Node state file (a fresh node's database) or write into a directory the Node manages.
+    parts = resolved.relative_to(base).parts
+    if len(parts) > 1 and parts[0].lower() != "logs":
+        raise ValueError('Embedded PLARS decision_log must be a file name or a path under "logs/"')
+    # A hard link or reparse point would append decisions into another file.
+    try:
+        info = os.lstat(resolved)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError("Embedded PLARS decision_log must be a plain file, not a link")
     return resolved
 
 

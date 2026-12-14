@@ -641,6 +641,17 @@ class NodeAgent:
         except OSError:
             pass  # Best effort: a full disk can refuse even this empty file.
 
+    @staticmethod
+    async def _needs_assembly_space(job) -> bool:
+        """False only when PUBLISHING recovery will find the output already in place.
+
+        That recovery commits the receipt for the existing file and needs no room for a copy.
+        Without an output the store reassembles the whole file, so free space still matters.
+        """
+        if job["delivery_state"] != "PUBLISHING":
+            return True
+        return not await asyncio.to_thread(os.path.lexists, job["delivery_path"])
+
     async def _maybe_publish(self, job_id: str, *, automatic: bool = False) -> None:
         self._restore_no_space(job_id)
         job = await asyncio.to_thread(self.store.local_job, job_id)
@@ -652,8 +663,7 @@ class NodeAgent:
             or (automatic and self.clock() < self._delivery_retry_at.get(job_id, -math.inf))
         ):
             return
-        # PUBLISHING recovery finishes a file already moved into place; it needs no room for a copy.
-        if automatic and self.job_errors.get(job_id) == "NO_SPACE" and job["delivery_state"] != "PUBLISHING":
+        if automatic and self.job_errors.get(job_id) == "NO_SPACE" and await self._needs_assembly_space(job):
             # Never reassemble a whole file into a volume already known to be too small.
             free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
             if free is None or free < job["manifest"].size:
@@ -728,7 +738,7 @@ class NodeAgent:
               and self.job_errors.get(job_id) == "NO_SPACE"):
             destination = None
             free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
-            if job["delivery_state"] != "PUBLISHING" and free is not None and free < job["manifest"].size:
+            if free is not None and free < job["manifest"].size and await self._needs_assembly_space(job):
                 raise AgentError("NO_SPACE", "Không đủ dung lượng để lưu tệp. Hãy giải phóng dung lượng và thử lại.", 507)
         else:
             raise state_conflict

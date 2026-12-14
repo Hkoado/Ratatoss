@@ -199,6 +199,7 @@ class NoSpaceBackoffTests(unittest.IsolatedAsyncioTestCase):
         await self.agent._maybe_publish(self.job_id)
         self.assertEqual(self.agent._job_view(self.job)["error"], "NO_SPACE")
         self.job["delivery_state"] = "PUBLISHING"
+        self.output.write_bytes(PAYLOAD)  # Published before the receipt commit failed.
         self.free[0] = 1
         self.succeed()
         self.now[0] = 1000.0
@@ -210,6 +211,7 @@ class NoSpaceBackoffTests(unittest.IsolatedAsyncioTestCase):
         self.store.publish_delivery.side_effect = sqlite3.OperationalError("database or disk is full")
         await self.agent._maybe_publish(self.job_id)
         self.job["delivery_state"] = "PUBLISHING"
+        self.output.write_bytes(PAYLOAD)  # Published before the receipt commit failed.
         self.free[0] = 1
         self.succeed()
         result = await self.agent.retry_delivery(self.job_id, "")
@@ -380,6 +382,61 @@ class AssemblyNoSpaceMixin:
         self.assertEqual(self.delivered_files(), ["sample.bin"], "no automatic rename")
         self.assertEqual(self.job()["inventory"], (0, 1))
         self.assertNotEqual(self.job()["delivery_state"], "PUBLISHED")
+        self.assertEqual(self.receipts(), [])
+
+
+class PublishingRecoveryStoreTests(DeliveryLab):
+    """Review Astra on 96ac1ed: PUBLISHING recovery with the real store, with free space short."""
+
+    def automatic_retry(self):
+        self.agent._delivery_retry_at.clear()
+        asyncio.run(self.agent._maybe_publish(self.job_id, automatic=True))
+
+    def test_published_file_with_lost_receipt_commit_finishes_without_reassembly(self):
+        self.accept_and_receive_all()
+        real_commit = self.store._commit_delivery
+        failures = [sqlite3.OperationalError("database or disk is full")]
+
+        def commit(*args):
+            if failures:
+                raise failures.pop()
+            return real_commit(*args)
+
+        with patch.object(self.store, "_commit_delivery", commit):
+            self.publish()
+            self.assertEqual(self.agent.job_errors.get(self.job_id), "NO_SPACE")
+            self.assertEqual(self.job()["delivery_state"], "PUBLISHING")
+            self.assertTrue(self.output.exists())
+            assembled = Mock(side_effect=AssertionError("must not reassemble"))
+            with patch("ratatoss.agent.free_space", lambda _path: 1), \
+                    patch.object(store_module, "assemble_batches", assembled):
+                self.automatic_retry()
+        self.assertEqual(self.job()["delivery_state"], "PUBLISHED")
+        assembled.assert_not_called()
+        self.assertEqual(hashlib.sha256(self.output.read_bytes()).hexdigest(), self.manifest.sha256)
+        self.assertEqual(len(self.receipts()), 1)
+        self.assertNotIn(self.job_id, self.agent.job_errors)
+
+    def test_publishing_without_output_still_waits_for_free_space(self):
+        self.accept_and_receive_all()
+        real_set = self.store._set_delivery
+
+        def set_delivery(db, job_id, path, state):
+            if state == "PLANNED":
+                raise sqlite3.OperationalError("database or disk is full")
+            return real_set(db, job_id, path, state)
+
+        with patch.object(self.store, "_set_delivery", set_delivery), \
+                patch.object(store_module, "assemble_batches", enospc):
+            self.publish()
+        self.assertEqual(self.agent.job_errors.get(self.job_id), "NO_SPACE")
+        self.assertEqual(self.job()["delivery_state"], "PUBLISHING")
+        self.assertFalse(self.output.exists())
+        assembled = Mock(side_effect=enospc)
+        with patch("ratatoss.agent.free_space", lambda _path: 1), \
+                patch.object(store_module, "assemble_batches", assembled):
+            self.automatic_retry()
+        assembled.assert_not_called()
         self.assertEqual(self.receipts(), [])
 
 

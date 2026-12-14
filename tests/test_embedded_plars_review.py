@@ -1,6 +1,7 @@
 """Check the three review findings against embedded PLARS through loopback HTTP."""
 
 import logging
+import os
 from dataclasses import replace
 from pathlib import Path
 from uuid import uuid4
@@ -159,12 +160,23 @@ class EmbeddedPlarsRoundTwoTests(Fixture):
     def test_decision_log_cannot_target_node_state_files(self):
         # Review Astra: appending decisions to an internal JSON/TOML/DB file would corrupt it.
         profiles = profiles_for({"direct": BUDGET})
-        for path in ("pair-credentials.json", "embedded-plars.toml", "node.db", "logs/plars.json"):
+        for path in ("pair-credentials.json", "embedded-plars.toml", "node.db", "logs/plars.json",
+                     "embedded-controller.sqlite3/plars.jsonl", "jobs/plars.jsonl"):
             with self.subTest(path=path):
                 self.write_profile(PROFILE.replace('"plars.jsonl"', f'"{path}"'))
                 with self.assertRaisesRegex(ValueError, "decision_log"):
                     load_embedded_plars(self.a.data_dir / "embedded-plars.toml", profiles,
                                         self.a.identity.device_id)
+
+    def test_decision_log_cannot_be_a_link_to_another_file(self):
+        # Review Astra: a hard link named plars.jsonl would append into the linked Node file.
+        profiles = profiles_for({"direct": BUDGET})
+        victim = self.a.data_dir / "victim.json"
+        victim.write_text("{}", encoding="utf-8")
+        os.link(victim, self.a.data_dir / "plars.jsonl")
+        self.write_profile(PROFILE)
+        with self.assertRaisesRegex(ValueError, "decision_log"):
+            load_embedded_plars(self.a.data_dir / "embedded-plars.toml", profiles, self.a.identity.device_id)
 
     def test_unwritable_decision_log_warns_once_and_scheduling_continues(self):
         # F1: a log write failure must not stop the control app's tick loop.
