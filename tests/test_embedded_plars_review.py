@@ -156,6 +156,16 @@ class EmbeddedPlarsRoundTwoTests(Fixture):
                 with self.assertLogs("ratatoss.embedded_controller", logging.WARNING):
                     self.assertIsNone(self.runtime().config.plars)
 
+    def test_decision_log_cannot_target_node_state_files(self):
+        # Review Astra: appending decisions to an internal JSON/TOML/DB file would corrupt it.
+        profiles = profiles_for({"direct": BUDGET})
+        for path in ("pair-credentials.json", "embedded-plars.toml", "node.db", "logs/plars.json"):
+            with self.subTest(path=path):
+                self.write_profile(PROFILE.replace('"plars.jsonl"', f'"{path}"'))
+                with self.assertRaisesRegex(ValueError, "decision_log"):
+                    load_embedded_plars(self.a.data_dir / "embedded-plars.toml", profiles,
+                                        self.a.identity.device_id)
+
     def test_unwritable_decision_log_warns_once_and_scheduling_continues(self):
         # F1: a log write failure must not stop the control app's tick loop.
         self.write_profile(PROFILE)

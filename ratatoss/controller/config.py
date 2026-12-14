@@ -307,6 +307,10 @@ def _embedded_log(raw: str, parent: Path) -> Path:
     resolved = (base / raw).resolve()
     if resolved == base or not resolved.is_relative_to(base):
         raise ValueError("Embedded PLARS decision_log must be a relative path inside the data directory")
+    # Node state lives in .json/.toml/.db files: a log may only be a .jsonl file, so appended
+    # decisions can never corrupt credentials, configuration or the store.
+    if resolved.suffix.lower() != ".jsonl":
+        raise ValueError("Embedded PLARS decision_log must name a .jsonl file")
     return resolved
 
 

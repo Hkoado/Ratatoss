@@ -17,7 +17,7 @@ starvation_ms = 1000             # đích chờ quá ngưỡng này được ưu
 cooldown_ms = 10000              # khoảng chờ tối thiểu trước khi đổi kế hoạch
 min_gain_ms = 2000               # lợi ích tối thiểu (ms) để đổi kế hoạch
 min_gain_permille = 100          # lợi ích tối thiểu tương đối (phần nghìn)
-decision_log = "plars.jsonl"     # đường dẫn TƯƠNG ĐỐI trong thư mục dữ liệu; cấm tuyệt đối, "..", NUL
+decision_log = "plars.jsonl"     # đường dẫn TƯƠNG ĐỐI trong thư mục dữ liệu, đuôi .jsonl; cấm tuyệt đối, "..", NUL
 mode = "swarm"                   # direct | gateway | swarm ("auto" bị từ chối: chưa có nguồn mẫu)
 # min_samples = 3                # tùy chọn; khóa "samples" không được dùng ở chế độ nhúng
 

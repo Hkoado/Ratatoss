@@ -633,8 +633,9 @@ class NodeAgent:
             return
         try:
             if present:
-                if marker.parent.is_dir():
-                    marker.write_bytes(b"")
+                if marker.parent.is_dir() and not os.path.lexists(marker):
+                    # Exclusive create: never write through a file or link already at this path.
+                    os.close(os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600))
             else:
                 marker.unlink(missing_ok=True)
         except OSError:
@@ -651,7 +652,8 @@ class NodeAgent:
             or (automatic and self.clock() < self._delivery_retry_at.get(job_id, -math.inf))
         ):
             return
-        if automatic and self.job_errors.get(job_id) == "NO_SPACE":
+        # PUBLISHING recovery finishes a file already moved into place; it needs no room for a copy.
+        if automatic and self.job_errors.get(job_id) == "NO_SPACE" and job["delivery_state"] != "PUBLISHING":
             # Never reassemble a whole file into a volume already known to be too small.
             free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
             if free is None or free < job["manifest"].size:
@@ -726,7 +728,7 @@ class NodeAgent:
               and self.job_errors.get(job_id) == "NO_SPACE"):
             destination = None
             free = await asyncio.to_thread(free_space, Path(job["delivery_path"]).parent)
-            if free is not None and free < job["manifest"].size:
+            if job["delivery_state"] != "PUBLISHING" and free is not None and free < job["manifest"].size:
                 raise AgentError("NO_SPACE", "Không đủ dung lượng để lưu tệp. Hãy giải phóng dung lượng và thử lại.", 507)
         else:
             raise state_conflict

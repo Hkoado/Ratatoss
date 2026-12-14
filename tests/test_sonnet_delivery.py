@@ -17,6 +17,7 @@ Expected behaviour:
 import asyncio
 import errno
 import hashlib
+import os
 import shutil
 import sqlite3
 import threading
@@ -190,6 +191,38 @@ class NoSpaceBackoffTests(unittest.IsolatedAsyncioTestCase):
         result = await self.agent.retry_delivery(self.job_id, "")
         self.assertEqual(result["location"], str(self.output))
         self.assertEqual(self.store.publish_delivery.call_count, 2)
+
+    async def test_publishing_recovery_is_not_blocked_by_the_full_file_size(self):
+        # Review Astra: the file was published but SQLite ran out of space while committing the
+        # receipt. Recovery only finishes that commit, so it must not wait for room for a second copy.
+        self.store.publish_delivery.side_effect = sqlite3.OperationalError("database or disk is full")
+        await self.agent._maybe_publish(self.job_id)
+        self.assertEqual(self.agent._job_view(self.job)["error"], "NO_SPACE")
+        self.job["delivery_state"] = "PUBLISHING"
+        self.free[0] = 1
+        self.succeed()
+        self.now[0] = 1000.0
+        await self.agent._maybe_publish(self.job_id, automatic=True)
+        self.assertEqual(self.store.publish_delivery.call_count, 2)
+        self.assertIsNone(self.agent._job_view(self.job)["error"])
+
+    async def test_manual_publishing_recovery_is_not_blocked_by_the_full_file_size(self):
+        self.store.publish_delivery.side_effect = sqlite3.OperationalError("database or disk is full")
+        await self.agent._maybe_publish(self.job_id)
+        self.job["delivery_state"] = "PUBLISHING"
+        self.free[0] = 1
+        self.succeed()
+        result = await self.agent.retry_delivery(self.job_id, "")
+        self.assertEqual(result["location"], str(self.output))
+        self.assertEqual(self.store.publish_delivery.call_count, 2)
+
+    async def test_no_space_marker_never_truncates_a_linked_file(self):
+        # Review Astra: recording NO_SPACE must not write through an existing link at the marker path.
+        victim = self.root / "user-file.txt"
+        victim.write_bytes(b"keep me")
+        os.link(victim, self.jobs / self.job_id / "delivery-no-space")
+        await self.fail_once()
+        self.assertEqual(victim.read_bytes(), b"keep me")
 
     async def test_sqlite_disk_full_while_publishing_is_no_space(self):
         self.store.publish_delivery.side_effect = sqlite3.OperationalError("database or disk is full")
