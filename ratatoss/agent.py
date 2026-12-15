@@ -39,7 +39,7 @@ from .node_config import Credentials, LinkBudget, load_credentials, save_credent
 from .node_offer_manifest import OfferManifestError, verify_offer_manifest
 from .receive_capacity import free_space, receive_space
 from .progress_rates import RateTracker
-from .store import NodeStore, StoreError
+from .store import NodeStore, StagedUpload, StoreError
 from .transport import Batch, CrocError
 
 LOGGER = logging.getLogger(__name__)
@@ -864,7 +864,7 @@ class NodeAgent:
         self.wake()
         return result
 
-    async def create_job(self, source: Path, target_device_ids: list[str]) -> dict:
+    async def create_job(self, source: Path | StagedUpload, target_device_ids: list[str]) -> dict:
         if self.credentials is None:
             raise AgentError("NOT_ENROLLED", "Ghi danh thiết bị trước.")
         job_id = str(uuid4())
@@ -875,9 +875,20 @@ class NodeAgent:
                 self.store.import_source, job_id, self.credentials.device_id, source,
                 max_bytes=self.max_source_bytes, piece_size=self.piece_size, batch_size=self.batch_size,
             )
-        except (StoreError, ValueError, OSError) as exc:
+        except (StoreError, ValueError, OSError, sqlite3.OperationalError) as exc:
+            if isinstance(exc, sqlite3.OperationalError):
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_FULL:
+                    raise
+                code = "NO_SPACE"
+            elif isinstance(exc, OSError) and (
+                exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+            ):
+                code = "NO_SPACE"
+            else:
+                code = exc.args[0] if isinstance(exc, StoreError) else "SOURCE_NOT_AVAILABLE"
             self.discard_publication(job_id)
-            code = exc.args[0] if isinstance(exc, StoreError) else "SOURCE_NOT_AVAILABLE"
+            if code == "NO_SPACE":
+                raise AgentError(code, "Không đủ chỗ để nhập tệp.", 507) from None
             raise AgentError(code, "Không đọc được tệp nguồn.", 400) from None
         self.unpublished[job_id] = {
             "job_id": job_id, "manifest": json.loads(manifest.to_json()),
