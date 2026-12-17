@@ -10,9 +10,8 @@ import os
 import secrets
 import shutil
 import sqlite3
-import tempfile
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -23,7 +22,7 @@ from starlette.requests import ClientDisconnect
 
 from .cache_cleanup import cache_retention_days, close_grace_ms, scan_cache
 from .settings import DEFAULT_NODE_PORT, LOOPBACK
-from .store import BROWSER_UPLOAD_PREFIX, StoreError
+from .store import StoreError
 
 LOGGER = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
@@ -306,14 +305,11 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
             if size > agent.max_source_bytes:
                 return _error(413, "SOURCE_TOO_LARGE", "Tệp vượt quá giới hạn dung lượng của Node.")
 
-            root = agent.store.root
-            # The upload and its immutable source snapshot overlap during import.
-            if shutil.disk_usage(root).free < 2 * size:
+            if shutil.disk_usage(agent.store.jobs).free < size:
                 return _error(507, "NO_SPACE", "Không đủ chỗ để nhập tệp.")
-            with tempfile.TemporaryDirectory(prefix=BROWSER_UPLOAD_PREFIX, dir=root) as directory:
-                path = Path(directory) / safe_file_name(name)
+            with agent.store.stage_upload(safe_file_name(name), size) as upload:
                 received = 0
-                with path.open("xb") as stream:
+                with upload.path.open("xb") as stream:
                     async for chunk in request.stream():
                         received += len(chunk)
                         if received > size:
@@ -321,7 +317,17 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
                         stream.write(chunk)
                 if received != size:
                     raise _BadRequest()
-                return JSONResponse(await agent.create_job(path, targets))
+                creating = asyncio.create_task(agent.create_job(upload, targets))
+                try:
+                    return JSONResponse(await asyncio.shield(creating))
+                except asyncio.CancelledError:
+                    # Keep the temporary file available until the import thread closes it.
+                    while not creating.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.wait({creating})
+                    if not creating.cancelled():
+                        creating.exception()
+                    raise
         except (_BadRequest, ClientDisconnect):
             return _error(400, "INVALID_REQUEST")
         except AgentError as exc:

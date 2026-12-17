@@ -1,7 +1,7 @@
 """Durable Node storage for manifests, verified batches, and delivery."""
 
 from contextlib import closing, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 import errno
 import json
 import logging
@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, RLock
 from time import time_ns
 from uuid import UUID, uuid4
@@ -30,6 +31,14 @@ BROWSER_UPLOAD_PREFIX = ".upload-"
 
 class StoreError(RuntimeError):
     """A storage failure with a code usable by the Node agent."""
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class StagedUpload:
+    """A temporary file created by this store for the local upload endpoint."""
+
+    path: Path
+    size: int
 
 
 def _now() -> int:
@@ -79,6 +88,7 @@ class NodeStore:
         self._locks_guard = Lock()
         self._active_tx: dict[tuple[str, int], dict[Path, Event]] = {}
         self._receive_holds: dict[str, tuple[str, int, Path]] = {}
+        self._staged_uploads: set[StagedUpload] = set()
         self._deferred_deliveries: set[str] = set()
         lock_path = self.root / "store.lock"
         if os.path.lexists(lock_path):
@@ -195,12 +205,28 @@ class NodeStore:
                 self._set_delivery(db, job_id, destination, "PLANNED")
         return manifest
 
-    def import_source(self, job_id: str, source_device_id: str, source: Path, *,
+    @contextmanager
+    def stage_upload(self, name: str, size: int):
+        if name in ("", ".", "..") or any(char in name for char in "/\\:\x00"):
+            raise ValueError("Expected an upload filename")
+        check_path(self.jobs, directory=True)
+        with TemporaryDirectory(prefix=BROWSER_UPLOAD_PREFIX, dir=self.jobs) as directory:
+            upload = StagedUpload(Path(directory) / name, size)
+            self._staged_uploads.add(upload)
+            try:
+                yield upload
+            finally:
+                self._staged_uploads.remove(upload)
+
+    def import_source(self, job_id: str, source_device_id: str, source: Path | StagedUpload, *,
                       max_bytes: int, piece_size: int = DEFAULT_PIECE_SIZE,
                       batch_size: int = DEFAULT_BATCH_SIZE) -> Manifest:
-        """Copy a selected file into an immutable source snapshot before registering it."""
+        """Publish an immutable source snapshot before registering it."""
         job_id, source_device_id = map(_uuid, (job_id, source_device_id))
-        source = Path(source)
+        upload = source if isinstance(source, StagedUpload) else None
+        if upload is not None and upload not in self._staged_uploads:
+            raise StoreError("SOURCE_NOT_AVAILABLE")
+        source = upload.path if upload is not None else Path(source)
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("Invalid source size limit")
         with self._job_lock(job_id):
@@ -215,22 +241,23 @@ class NodeStore:
             before = check_path(source)
             if before.st_size > max_bytes:
                 raise StoreError("SOURCE_TOO_LARGE")
-            if shutil.disk_usage(directory).free < before.st_size:
-                raise StoreError("NO_SPACE")
             snapshot = directory / "source.bin"
             temporary = directory / "source.part"
-            temporary.unlink(missing_ok=True)
+            if upload is None:
+                if shutil.disk_usage(directory).free < before.st_size:
+                    raise StoreError("NO_SPACE")
+                temporary.unlink(missing_ok=True)
+            else:
+                if before.st_size != upload.size or before.st_nlink != 1:
+                    raise StoreError("SOURCE_CHANGED")
+                temporary = source
             try:
-                with source.open("rb") as incoming, temporary.open("xb") as outgoing:
-                    if not os.path.samestat(before, os.fstat(incoming.fileno())):
-                        raise StoreError("SOURCE_CHANGED")
-                    for block in self._read_blocks(incoming, before.st_size):
-                        outgoing.write(block)
-                    after = os.fstat(incoming.fileno())
-                    if incoming.read(1) or after.st_mtime_ns != before.st_mtime_ns:
-                        raise StoreError("SOURCE_CHANGED")
-                    outgoing.flush()
-                    os.fsync(outgoing.fileno())
+                if upload is None:
+                    self._copy_source(source, temporary, before)
+                else:
+                    with temporary.open("r+b") as stream:
+                        self._check_upload(before, os.fstat(stream.fileno()))
+                        os.fsync(stream.fileno())
                 manifest = replace(build_manifest(temporary, piece_size=piece_size, batch_size=batch_size),
                                    name=source.name)
                 canonical = manifest.canonical_bytes()
@@ -241,8 +268,12 @@ class NodeStore:
                 if state == "UNREADABLE":
                     raise StoreError("SOURCE_NOT_AVAILABLE")
                 if state != "AVAILABLE":
+                    if upload is not None:
+                        self._check_upload(before, check_path(temporary))
                     snapshot.unlink(missing_ok=True)
                     publish(temporary, snapshot)
+                    if upload is not None:
+                        sync_directory(temporary.parent)
                 sync_directory(directory)
                 with self._db(write=True) as db:
                     if existing is None:
@@ -257,7 +288,26 @@ class NodeStore:
                         self._set_batch(db, job_id, segment.index, snapshot, "AVAILABLE")
                 return manifest
             finally:
-                temporary.unlink(missing_ok=True)
+                if upload is None:
+                    temporary.unlink(missing_ok=True)
+
+    def _copy_source(self, source, temporary, before):
+        with source.open("rb") as incoming, temporary.open("xb") as outgoing:
+            if not os.path.samestat(before, os.fstat(incoming.fileno())):
+                raise StoreError("SOURCE_CHANGED")
+            for block in self._read_blocks(incoming, before.st_size):
+                outgoing.write(block)
+            after = os.fstat(incoming.fileno())
+            if incoming.read(1) or after.st_mtime_ns != before.st_mtime_ns:
+                raise StoreError("SOURCE_CHANGED")
+            outgoing.flush()
+            os.fsync(outgoing.fileno())
+
+    @staticmethod
+    def _check_upload(before, after):
+        if (after.st_nlink != 1 or not os.path.samestat(before, after)
+                or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+            raise StoreError("SOURCE_CHANGED")
 
     @staticmethod
     def _read_blocks(incoming, size):
@@ -1033,16 +1083,17 @@ class NodeStore:
             sync_directory(directory)
 
     def _recover(self):
-        # This prefix is reserved for uploads in the private store. The
-        # exclusive store lock excludes uploads in any other Node process.
-        for directory in self.root.glob(f"{BROWSER_UPLOAD_PREFIX}*"):
-            try:
-                check_path(directory, directory=True)
-                discard_staging(directory)
-            except (FileNotFoundError, ValueError):
-                continue
-            except OSError:
-                LOGGER.warning("Could not remove interrupted browser upload during startup")
+        # Startup owns the store lock, so no upload can still be writing here.
+        # Older Nodes stage under root, while staged snapshots live under jobs.
+        for parent in (self.root, self.jobs):
+            for directory in parent.glob(f"{BROWSER_UPLOAD_PREFIX}*"):
+                try:
+                    check_path(directory, directory=True)
+                    discard_staging(directory)
+                except (FileNotFoundError, ValueError):
+                    continue
+                except OSError:
+                    LOGGER.warning("Could not remove interrupted browser upload during startup")
         with self._db() as db:
             jobs = db.execute("SELECT * FROM local_jobs").fetchall()
         self._discard_unregistered_sources({job["job_id"] for job in jobs})
