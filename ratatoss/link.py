@@ -23,7 +23,7 @@ from .identity import DeviceIdentity, pin_derp_home_region
 
 LINK_VERSION = "1.0.0-ratatoss.1"
 # Reproducible build of packaging/croc-direct (cmd/ratatoss-link), first pinned for #98 PR 2.
-LINK_WINDOWS_X64_SHA256 = "52467015b9da8ca49fd6939af95afa517cde438c5705148bfd1a4b018540cb58"
+LINK_WINDOWS_X64_SHA256 = "3da1b27523e1c1df4f5b999b9298637a5f1ae478d4a683e4b04e48f03a94ad66"
 LINK_EXECUTABLE = "ratatoss-link.exe" if os.name == "nt" else "ratatoss-link"
 DERP_MAP_CACHE_NAME = "link-derpmap.json"
 READY_TIMEOUT_S = 45.0

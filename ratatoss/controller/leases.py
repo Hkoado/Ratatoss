@@ -8,7 +8,7 @@ from string import ascii_letters, digits
 from threading import Lock
 
 from ..lease_profile import evaluate_lease_budget
-from .registry import HEARTBEAT_TIMEOUT_MS, Registry, RegistryError, online, utc
+from .registry import HEARTBEAT_TIMEOUT_MS, SQLITE_MAX_INTEGER, Registry, RegistryError, online, utc
 
 LIVE_STATES = ("OFFERED", "RUNNING")
 
@@ -195,7 +195,26 @@ def _audit(registry: Registry, row, result: str) -> None:
     )
 
 
-def ack(registry: Registry, device_id: str, assignment_id: str, batch_sha256: str) -> dict:
+@dataclass(frozen=True)
+class RouteMeasurement:
+    kind: str
+    elapsed_ns: int
+    measured_at_ms: int
+
+    def record(self, registry: Registry, assignment: sqlite3.Row):
+        goodput = min(SQLITE_MAX_INTEGER, max(1, assignment["size_bytes"] * 8_000_000_000 // self.elapsed_ns))
+        registry.db.execute(
+            "INSERT INTO route_measurements VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(source_device_id, target_device_id, kind) DO UPDATE SET "
+            "measured_at_ms = excluded.measured_at_ms, goodput_bps = excluded.goodput_bps "
+            "WHERE excluded.measured_at_ms >= route_measurements.measured_at_ms",
+            (assignment["source_device_id"], assignment["target_device_id"], self.kind,
+             self.measured_at_ms, goodput),
+        )
+
+
+def ack(registry: Registry, device_id: str, assignment_id: str, batch_sha256: str, *,
+        measurement: RouteMeasurement | None = None, relay_links: frozenset[str] = frozenset()) -> dict:
     maintain_leases(registry)
     row = _assignment(registry, device_id, assignment_id, rx_only=True)
     if batch_sha256 != row["batch_sha256"].hex() or row["consent"] not in {"ACCEPTED", "VERIFIED"}:
@@ -219,6 +238,9 @@ def ack(registry: Registry, device_id: str, assignment_id: str, batch_sha256: st
     )
     if recorded.rowcount:
         _audit(registry, row, outcome)
+    if (measurement is not None and row["size_bytes"] > 0
+            and (measurement.kind == "relay") == (row["relay_profile"] in relay_links)):
+        measurement.record(registry, row)
     registry.db.execute(
         "UPDATE assignments SET ack_processed_at_ms = max(created_at_ms, ?), "
         "state = CASE WHEN state = 'RUNNING' THEN 'ACKED' ELSE state END, "
