@@ -25,5 +25,6 @@
 | [Tích hợp giao diện](ui-integration.md) | UI Kit v1.2, điểm mở demo và thứ tự ưu tiên khi nối giao diện với Node |
 | [Anchor điều phối dự phòng](governance/adr/0005-anchor-continuity.md) | Đề xuất cho #98: một anchor mỗi job, dự phòng theo hạng, epoch fencing, lease thay thế và thời hạn chờ máy vắng |
 | [Thiết kế anchor và bàn giao](operations/anchor-continuity-design.md) | Máy trạng thái, thứ hạng dự phòng, lease thay thế, thời hạn chờ, dựng lại trạng thái job, ma trận lỗi và hợp đồng đề xuất |
+| [Dự phòng máy chủ trung gian](governance/adr/0006-mediation-outage-fallback.md) | Đề xuất cho #156 về điểm hẹn Croc, chế độ local trên LAN và DERP |
 
 Các mục trong `spec/` ghi rõ nguồn và phân biệt yêu cầu gốc, quyết định đã duyệt, đề xuất triển khai và kết quả đã kiểm chứng. Trước khi sử dụng hoặc sửa đặc tả, áp dụng [quy tắc quản trị](governance/README.md).
