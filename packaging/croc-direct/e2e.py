@@ -186,7 +186,8 @@ def run_case(name: str, case: dict, croc: Path, fixture: Path, work: Path) -> di
         common.extend(["--throttleUpload", "512K"])
     tx_argv = [*common, *(["--direct-only"] if case["tx"] else []),
                "send", "--no-local", "--transport", "derp", payload]
-    rx_argv = [*common, *(["--direct-only"] if case["rx"] else []), "--yes", "--out", str(receive_dir)]
+    rx_argv = [*common, *(["--direct-only"] if case["rx"] else []),
+               *(["--ratatoss-measure"] if grouped else []), "--yes", "--out", str(receive_dir)]
     started = time.monotonic()
     tx = Peer(tx_argv, send_dir, {**base_env, "CROC_CONFIG_DIR": str(area / "tx-config")})
     time.sleep(2)
