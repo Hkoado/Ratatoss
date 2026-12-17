@@ -88,7 +88,8 @@ class _PayloadProgress:
     )
 
     def __init__(self, *, observe_progress: bool = True, observe_tailcat: bool = False,
-                 observe_measurement: bool = False, observe_batches: bool = False):
+                 observe_measurement: bool = False, observe_batches: bool = False,
+                 rendezvous: str | None = None):
         self.observe_progress = observe_progress
         self.observe_tailcat = observe_tailcat
         self.observe_measurement = observe_measurement
@@ -100,8 +101,17 @@ class _PayloadProgress:
         self.tailcat = None
         self.reason = None
         self.relay_payload_detected = False
+        self.rendezvous_marker = (f"could not connect to {rendezvous}:".encode("ascii")
+                                  if rendezvous is not None else None)
+        self.rendezvous_unreachable = False
 
     def feed(self, frame: bytes, observed: float, *, complete: bool = True):
+        if complete and self.rendezvous_marker and self.rendezvous_marker in frame:
+            # Croc can also report authentication/protocol errors in the same
+            # wrapper. Only a network dial failure supports this diagnosis.
+            detail = frame.split(self.rendezvous_marker, 1)[1]
+            if b"dial tcp " in detail or b"lookup " in detail:
+                self.rendezvous_unreachable = True
         if self.completed is not None and complete and (record := self._batch_done.fullmatch(frame)):
             kind, elapsed_ns = record[2].decode("ascii"), int(record[3])
             sample = RouteSample(kind, elapsed_ns) if kind != "unknown" and 0 < elapsed_ns < 2**63 else None
@@ -696,7 +706,7 @@ class CrocAdapter:
             raise CrocError("CORRUPT")
 
     @staticmethod
-    def _check_receive_directory(stage, batch, *, running=False):
+    def _check_receive_directory(stage, batch, *, running=False, failed=False):
         grouped = isinstance(batch, tuple)
         batches = batch if grouped else (batch,)
         if grouped:
@@ -709,7 +719,7 @@ class CrocAdapter:
                 else:
                     raise CrocError("CORRUPT")
             stage = stage / "batches"
-            if not stage.exists() and running:
+            if not stage.exists() and (running or failed):
                 return
             _check_path(stage, directory=True)
         by_name = {item.filename: item for item in batches}
@@ -739,7 +749,8 @@ class CrocAdapter:
         observe_tailcat = self.relay.transport != "relay"
         observe_measurement = role == "rx" and self.measure_route
         output = _PayloadProgress(observe_progress=observe_progress, observe_tailcat=observe_tailcat,
-                                  observe_measurement=observe_measurement, observe_batches=on_complete is not None)
+                                  observe_measurement=observe_measurement, observe_batches=on_complete is not None,
+                                  rendezvous=self.relay.endpoint)
 
         last_checkpoint = started
 
@@ -761,21 +772,15 @@ class CrocAdapter:
         reader = None
         try:
             argv = self.argv(role, batch)
-            if not (observe_progress or observe_tailcat or observe_measurement or on_complete is not None):
-                child = start_croc_child(argv, cwd=stage, env=env)
-            else:
-                read_fd, write_fd = os.pipe()
-                try:
-                    with os.fdopen(write_fd, "wb", buffering=0) as pipe:
-                        handles = {"stderr": pipe}
-                        if observe_tailcat:
-                            handles["stdout"] = pipe
-                        child = start_croc_child(argv, cwd=stage, env=env, **handles)
-                except BaseException:
-                    os.close(read_fd)
-                    raise
-                reader = threading.Thread(target=output.drain, args=(read_fd,), daemon=True)
-                reader.start()
+            read_fd, write_fd = os.pipe()
+            try:
+                with os.fdopen(write_fd, "wb", buffering=0) as pipe:
+                    child = start_croc_child(argv, cwd=stage, env=env, stdout=pipe, stderr=pipe)
+            except BaseException:
+                os.close(read_fd)
+                raise
+            reader = threading.Thread(target=output.drain, args=(read_fd,), daemon=True)
+            reader.start()
         except OSError:
             raise CrocError("CROC_SPAWN_FAILED") from None
         exit_code = None
@@ -784,7 +789,8 @@ class CrocAdapter:
             while time.monotonic() < deadline:
                 exit_code = child.poll()
                 if role == "rx":
-                    self._check_receive_directory(stage, batch, running=exit_code is None)
+                    self._check_receive_directory(stage, batch, running=exit_code is None,
+                                                  failed=exit_code not in (None, 0))
                 if exit_code is not None:
                     break
                 await drain_batches()
@@ -817,6 +823,9 @@ class CrocAdapter:
         )
         if self.relay.direct_only:
             error = self._direct_only_outcome(error, output)
+        if (error is not None and error.code in ("CROC_EXIT_NONZERO", "TRANSPORT_TIMEOUT")
+                and output.rendezvous_unreachable):
+            error = CrocError("CROC_RENDEZVOUS_UNREACHABLE")
         if error:
             error.process = result
             raise error

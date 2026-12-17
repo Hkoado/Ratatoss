@@ -45,6 +45,18 @@ def parse_retry_after(value: str | None) -> int | None:
 class ControllerUnavailable(RuntimeError):
     """The controller could not be reached or returned an unreadable response."""
 
+    code = "CONTROLLER_UNAVAILABLE"
+
+
+class ControllerConnectionUnavailable(ControllerUnavailable):
+    """The HTTP connection failed before a complete response arrived."""
+
+
+class DerpUnavailable(ControllerUnavailable):
+    """The pinned DERP region could not be reached during a control failure."""
+
+    code = "DERP_UNREACHABLE"
+
 
 class ControllerError(RuntimeError):
     """The controller answered with an HTTP error."""
@@ -141,7 +153,7 @@ class ControllerClient:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             retry_after = response.getheader("Retry-After")
         except (OSError, http.client.HTTPException) as exc:
-            raise ControllerUnavailable(type(exc).__name__) from None
+            raise ControllerConnectionUnavailable(type(exc).__name__) from None
         finally:
             connection.close()
         if len(raw) > MAX_RESPONSE_BYTES:

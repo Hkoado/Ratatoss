@@ -32,7 +32,9 @@ from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
 from ._store_files import check_path, sync_directory
-from .controller_client import MAX_RETRY_AFTER_S, ControllerClient, ControllerError, ControllerUnavailable
+from .controller_client import (
+    MAX_RETRY_AFTER_S, ControllerClient, ControllerError, ControllerUnavailable, DerpUnavailable,
+)
 from .embedded_controller import write_private_json
 from .lease_profile import MAX_SESSION_BATCHES, session_budget_ms
 from .manifest import DEFAULT_BATCH_SIZE, DEFAULT_PIECE_SIZE
@@ -247,9 +249,9 @@ class NodeAgent:
             raise AgentError("NOT_ENROLLED", "Ghi danh thiết bị trước.", 409)
         try:
             response = await asyncio.to_thread(self.client.request, method, path, body=body, key=key)
-        except ControllerUnavailable:
+        except ControllerUnavailable as exc:
             self.online = False
-            self.last_error = "CONTROLLER_UNAVAILABLE"
+            self.last_error = exc.code
             raise
         except ControllerError as exc:
             if exc.status == 401:
@@ -640,7 +642,7 @@ class NodeAgent:
                 items, worker.croc_code, timeout=timeout, lease_deadline=worker.lease_deadline,
             )
             await self._send_with_cancel(worker, send)
-            if self.job_errors.get(worker.job_id) == "NO_SPACE":
+            if self.job_errors.get(worker.job_id) in {"NO_SPACE", "CROC_RENDEZVOUS_UNREACHABLE"}:
                 self.job_errors.pop(worker.job_id)
         except asyncio.CancelledError:
             if not worker.cancel_event.is_set():
@@ -648,6 +650,8 @@ class NodeAgent:
             report = "CORRUPT"
         except (_LocalFailure, CrocError, StoreError) as exc:
             report = failure_code(exc)
+            if isinstance(exc, CrocError) and exc.code == "CROC_RENDEZVOUS_UNREACHABLE":
+                self.job_errors[worker.job_id] = exc.code
         except OSError as exc:
             no_space = exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
             report = "NO_SPACE" if no_space else "TRANSPORT_TIMEOUT"
@@ -753,7 +757,7 @@ class NodeAgent:
                     batch=Batch(UUID(worker.assignment_id), segment.size, segment.sha256),
                     timeout=timeout, lease_deadline=worker.lease_deadline,
                 ))
-                if self.job_errors.get(worker.job_id) == "NO_SPACE":
+                if self.job_errors.get(worker.job_id) in {"NO_SPACE", "CROC_RENDEZVOUS_UNREACHABLE"}:
                     self.job_errors.pop(worker.job_id)
             except asyncio.CancelledError:
                 if worker.cancel_event.is_set():
@@ -762,6 +766,8 @@ class NodeAgent:
                     raise
         except (_LocalFailure, CrocError, StoreError) as exc:
             report = failure_code(exc)
+            if isinstance(exc, CrocError) and exc.code == "CROC_RENDEZVOUS_UNREACHABLE":
+                self.job_errors[worker.job_id] = exc.code
         except OSError:
             report = "TRANSPORT_TIMEOUT"
         finally:
@@ -1003,8 +1009,8 @@ class NodeAgent:
     async def _action(self, method: str, path: str, *, body: object = None, key: str | None = None):
         try:
             return await self._call(method, path, body=body, key=key)
-        except ControllerUnavailable:
-            raise AgentError("CONTROLLER_UNAVAILABLE", "Không gọi được controller.", 503) from None
+        except ControllerUnavailable as exc:
+            raise AgentError(exc.code, "Không gọi được controller.", 503) from None
         except ControllerError as exc:
             raise AgentError(exc.code, exc.message, exc.status if exc.status < 500 else 503) from None
 
@@ -1191,8 +1197,8 @@ class NodeAgent:
             raise AgentError("INVALID_REQUEST", status=400)
         try:
             response = await self._call("GET", f"/v1/offers/{offer_id}", raw=True)
-        except ControllerUnavailable:
-            raise AgentError("CONTROLLER_UNAVAILABLE", "Không gọi được controller.", 503) from None
+        except ControllerUnavailable as exc:
+            raise AgentError(exc.code, "Không gọi được controller.", 503) from None
         except ControllerError as exc:
             raise AgentError(exc.code, exc.message, exc.status if exc.status < 500 else 503) from None
         try:
@@ -1474,6 +1480,10 @@ class NodeAgent:
         if job["role"] == "TARGET":
             self._restore_no_space(job_id)
         error = self.job_errors.get(job_id)
+        if state == "OPEN" and connection == "controller_offline" and self.last_error == DerpUnavailable.code:
+            error = DerpUnavailable.code
+        elif state != "OPEN" and error == "CROC_RENDEZVOUS_UNREACHABLE":
+            error = None
         if job["role"] == "TARGET":
             proposal = (status.get("target") or {}).get("relay_proposal")
             extra["relay_proposal"] = proposal if job["consent"] == "ACCEPT" and state == "OPEN" else None
