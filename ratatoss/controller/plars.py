@@ -355,10 +355,16 @@ class PlarsScheduler:
         reached = {device.device_id: downstream(device.device_id) for device in devices if device.is_target}
         rank = {peer: (-len(targets), peer) for peer, targets in reached.items()}
         deferred = defaultdict(set)
+        local_work = set()
         for target, candidates in local.items():
+            receiver = devices_by_id[target]
             for route in candidates:
                 verified = devices_by_id[route.source_id].verified_batches
-                deferred[target].update((verified | incoming[route.source_id]) & route.eligible_batches)
+                shareable = (verified | incoming[route.source_id]) & route.eligible_batches
+                deferred[target].update(shareable)
+                if (0 in receiver.rx_slot_free_in_ms
+                        and shareable - receiver.verified_batches - incoming[target]):
+                    local_work.add(route.source_id)
 
         # Seed an eligible receiver that can serve more of the measured
         # network before sending duplicate batches over the external link.
@@ -371,10 +377,19 @@ class PlarsScheduler:
             for target in targets:
                 if rank[seed] < rank[target]:
                     deferred[target].update(seedable)
-        return tuple(
-            replace(route, eligible_batches=route.eligible_batches - deferred[route.target_id])
-            if route.wan else route for route in routes
-        )
+        preferred = []
+        for route in routes:
+            if route.wan:
+                eligible = route.eligible_batches - deferred[route.target_id]
+                origin_route = external.get(route.target_id)
+                # Keep a forwarder's slot for verified work on a faster path
+                # when the origin can serve the same WAN work at the same rate.
+                if (route.source_id in local_work and origin_route is not None
+                        and origin_route.goodput_bps >= route.goodput_bps):
+                    eligible -= origin_route.eligible_batches & origin.verified_batches
+                route = replace(route, eligible_batches=eligible)
+            preferred.append(route)
+        return tuple(preferred)
 
     def session_batches(self, snapshot, selection, reserved):
         """Extend a grant to contiguous missing batches without taking another slot."""

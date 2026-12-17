@@ -8,6 +8,7 @@ Raw Croc output carries the session code, so only parsed fields are reported.
 
 Cases:
 - direct: both peers direct-only. The file arrives and no WireGuard byte goes to DERP.
+- direct-group: two batches arrive in one direct-only session and report individual measurements.
 - no-direct-path: the receiver cannot use direct UDP. The transfer fails, the
   receiver has no file, both peers report their relay counters with zero
   WireGuard bytes on DERP, and packets were withheld from the relay.
@@ -46,7 +47,9 @@ MARKERS = {
     "direct_path_lost": "Tailcat transport: direct path lost",
     "tailcat_failed": re.compile(r"Tailcat [a-z ]+ failed"),
 }
+BATCH_MARKER = re.compile(r"^Ratatoss RX batch: name=(batch-[0-9a-f]{32}\.bin) kind=(lan|wan) elapsed_ns=([0-9]{1,19})$")
 CASES = {
+    "direct-group": {"tx": True, "rx": True, "rx_env": {}},
     "direct": {"tx": True, "rx": True, "rx_env": {}},
     "mid-transfer-loss": {"tx": True, "rx": True, "rx_env": {}},
     "no-direct-path": {"tx": True, "rx": True, "rx_env": {"TS_DEBUG_NEVER_DIRECT_UDP": "true"}},
@@ -68,6 +71,7 @@ class Peer:
         self.counters = None
         self.max_derp_bytes = 0
         self.markers = set()
+        self.measured_batches = set()
         self.process = subprocess.Popen(argv, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.reader = threading.Thread(target=self._read, daemon=True)
@@ -87,6 +91,8 @@ class Peer:
                     self.max_derp_bytes = max(self.max_derp_bytes, int(derp))
                     self.counters = {"derp_data_bytes": int(derp), "relay_blocked_packets": int(blocked),
                                      "direct_only": enabled == "true"}
+                if (batch := BATCH_MARKER.fullmatch(line)) and int(batch[3]) > 0:
+                    self.measured_batches.add(batch[1])
                 for name, marker in MARKERS.items():
                     if (marker.search(line) if isinstance(marker, re.Pattern) else marker in line):
                         self.markers.add(name)
@@ -160,14 +166,26 @@ def run_case(name: str, case: dict, croc: Path, fixture: Path, work: Path) -> di
     send_dir, receive_dir = area / "send", area / "receive"
     send_dir.mkdir(parents=True)
     receive_dir.mkdir()
-    shutil_copy(fixture, send_dir / fixture.name)
+    grouped = name == "direct-group"
+    payload = fixture.name
+    batch_names = ()
+    if grouped:
+        payload = "batches"
+        (send_dir / payload).mkdir()
+        batch_names = tuple(f"batch-{index:032x}.bin" for index in range(2))
+        for batch_name in batch_names:
+            shutil_copy(fixture, send_dir / payload / batch_name)
+    else:
+        shutil_copy(fixture, send_dir / payload)
     code = session_code()
     common = [str(croc), "--debug", "--no-update-check", "--disable-clipboard", "--relay", RENDEZVOUS]
     base_env = {"PATH": os.environ.get("PATH", ""), "HOME": str(area), "CROC_SECRET": code}
+    if grouped:
+        common.append("--ratatoss-multi")
     if name == "mid-transfer-loss":
         common.extend(["--throttleUpload", "512K"])
     tx_argv = [*common, *(["--direct-only"] if case["tx"] else []),
-               "send", "--no-local", "--transport", "derp", fixture.name]
+               "send", "--no-local", "--transport", "derp", payload]
     rx_argv = [*common, *(["--direct-only"] if case["rx"] else []), "--yes", "--out", str(receive_dir)]
     started = time.monotonic()
     tx = Peer(tx_argv, send_dir, {**base_env, "CROC_CONFIG_DIR": str(area / "tx-config")})
@@ -190,7 +208,14 @@ def run_case(name: str, case: dict, croc: Path, fixture: Path, work: Path) -> di
     }
     if name == "mid-transfer-loss":
         result["udp_cut_after_payload"] = interrupted
-    result["checks"] = expectations(name, result, sha256(fixture))
+    digest = sha256(fixture)
+    if grouped:
+        result["batch_sha256"] = []
+        for batch_name in batch_names:
+            batch = receive_dir / payload / batch_name
+            result["batch_sha256"].append(sha256(batch) if batch.is_file() else None)
+        result["batches_measured"] = len(rx.measured_batches & set(batch_names))
+    result["checks"] = expectations(name, result, digest)
     result["status"] = "pass" if all(result["checks"].values()) else "fail"
     return result
 
@@ -198,15 +223,19 @@ def run_case(name: str, case: dict, croc: Path, fixture: Path, work: Path) -> di
 def expectations(name: str, result: dict, digest: str) -> dict[str, bool]:
     tx, rx = result["tx"], result["rx"]
     no_relay_bytes = all(side["summary"] is None or side["summary"]["derp_data_bytes"] == 0 for side in (tx, rx))
-    if name == "direct":
-        return {
+    if name in ("direct", "direct-group"):
+        checks = {
             "both_exit_zero": tx["exit_code"] == 0 and rx["exit_code"] == 0,
-            "sha256_matches": result["received_sha256"] == digest,
+            "sha256_matches": (result["batch_sha256"] == [digest, digest] if name == "direct-group"
+                               else result["received_sha256"] == digest),
             "summaries_present": tx["summary"] is not None and rx["summary"] is not None,
             "path_direct": all(side["summary"] and side["summary"]["path"] == "direct" for side in (tx, rx)),
             "zero_relay_bytes": no_relay_bytes,
             "direct_only_enabled": all(side["summary"] and side["summary"]["direct_only"] for side in (tx, rx)),
         }
+        if name == "direct-group":
+            checks["both_batches_measured"] = result["batches_measured"] == 2
+        return checks
     if name == "mid-transfer-loss":
         return {
             "udp_cut_after_payload": result["udp_cut_after_payload"],
