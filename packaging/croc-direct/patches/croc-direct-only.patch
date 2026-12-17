@@ -1,24 +1,27 @@
 diff --git a/src/cli/cli.go b/src/cli/cli.go
-index ab249b0..011fe5a 100644
+index ab249b0..e30604a 100644
 --- a/src/cli/cli.go
 +++ b/src/cli/cli.go
-@@ -209,6 +209,7 @@ func newApp() *cli.App {
+@@ -209,6 +209,9 @@ func newApp() *cli.App {
  		&cli.BoolFlag{Name: "disable-clipboard", Usage: "disable copy to clipboard"},
  		&cli.BoolFlag{Name: "extended-clipboard", Usage: "copy full command with secret as env variable to clipboard"},
  		&cli.BoolFlag{Name: "no-update-check", Usage: "skip the update check on send and receive", EnvVars: []string{"CROC_NO_UPDATE_CHECK"}},
++		&cli.BoolFlag{Name: "ratatoss-multi", Usage: "Ratatoss: checkpoint each file in a multi-batch session"},
++		&cli.BoolFlag{Name: "ratatoss-measure", Usage: "emit sanitized Ratatoss RX route and timing"},
 +		&cli.BoolFlag{Name: "direct-only", Usage: "Ratatoss: carry file data only over a verified direct Tailcat path (sender needs --transport derp)"},
  		&cli.StringFlag{Name: "revoke", Usage: "revoke a stored transfer using its local sender receipt"},
  		&cli.StringFlag{Name: "multicast", Value: "239.255.255.250", Usage: "multicast address to use for local discovery"},
  		&cli.StringFlag{Name: "curve", Value: "p256", Usage: "choose an encryption curve (" + strings.Join(pake.AvailableCurves(), ", ") + ")"},
-@@ -681,6 +682,7 @@ func send(c *cli.Context) (err error) {
+@@ -681,6 +684,8 @@ func send(c *cli.Context) (err error) {
  		ExtendedClipboard: c.Bool("extended-clipboard"),
  		NoUpdateCheck:     c.Bool("no-update-check"),
  		Transport:         transport,
 +		DirectOnly:        c.Bool("direct-only"),
++		RatatossMulti:     c.Bool("ratatoss-multi"),
  	}
  	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
  		crocOptions.RelayAddress6 = ""
-@@ -704,6 +706,9 @@ func send(c *cli.Context) (err error) {
+@@ -704,6 +709,9 @@ func send(c *cli.Context) (err error) {
  	if crocOptions.OnlyLocal && crocOptions.Transport != croc.TransportAuto {
  		return errors.New("--transport must be auto for local-only transfers")
  	}
@@ -28,29 +31,47 @@ index ab249b0..011fe5a 100644
  	if crocOptions.ShowQrCode && crocOptions.Transport == croc.TransportDERP {
  		return errors.New("--transport derp cannot be combined with --qrcode")
  	}
-@@ -1005,6 +1010,7 @@ func receive(c *cli.Context) (err error) {
+@@ -1005,6 +1013,10 @@ func receive(c *cli.Context) (err error) {
  		ExtendedClipboard: c.Bool("extended-clipboard"),
  		NoUpdateCheck:     c.Bool("no-update-check"),
  		Transport:         croc.TransportAuto,
++		DisableLocal:      c.Bool("ratatoss-measure") || c.Bool("ratatoss-multi"),
++		MeasureRoute:      c.Bool("ratatoss-measure"),
 +		DirectOnly:        c.Bool("direct-only"),
++		RatatossMulti:     c.Bool("ratatoss-multi"),
  	}
  	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
  		crocOptions.RelayAddress6 = ""
+diff --git a/src/croc/bundle.go b/src/croc/bundle.go
+index 84ee47c..bc365bf 100644
+--- a/src/croc/bundle.go
++++ b/src/croc/bundle.go
+@@ -277,7 +277,7 @@ func (c *Client) acceptBundleManifest(info SenderInfo) error {
+ }
+ 
+ func (c *Client) bundleTransferEligible() bool {
+-	return !c.Options.Stdout && !c.Options.SendingText && !c.Options.Ask && !c.Options.ZipFolder && c.Options.HashAlgorithm == defaultHashAlgorithm
++	return !c.Options.RatatossMulti && !c.Options.Stdout && !c.Options.SendingText && !c.Options.Ask && !c.Options.ZipFolder && c.Options.HashAlgorithm == defaultHashAlgorithm
+ }
+ 
+ func (c *Client) bundleSessionEligible() bool {
 diff --git a/src/croc/croc.go b/src/croc/croc.go
-index 86724c0..44f0e5c 100644
+index 86724c0..0eea243 100644
 --- a/src/croc/croc.go
 +++ b/src/croc/croc.go
-@@ -132,6 +132,9 @@ type Options struct {
+@@ -132,6 +132,11 @@ type Options struct {
  	ExtendedClipboard bool
  	NoUpdateCheck     bool
  	Transport         TransportMode `json:",omitempty"`
 +	// DirectOnly is the Ratatoss policy: file data only over a verified direct
 +	// Tailcat UDP path, never over DERP, a peer relay or the croc relay.
-+	DirectOnly bool `json:",omitempty"`
++	DirectOnly    bool
++	MeasureRoute  bool
++	RatatossMulti bool `json:",omitempty"`
  }
  
  // TransportMode controls how a sender selects the file-data connection after
-@@ -252,6 +255,7 @@ type Client struct {
+@@ -252,10 +257,12 @@ type Client struct {
  	peerChunkedFileInfo        bool
  	peerStagedTransport        bool
  	peerImplicitTailcatReady   bool
@@ -58,7 +79,12 @@ index 86724c0..44f0e5c 100644
  	incomingFileManifest       *incomingFileManifest
  	tailcat                    tailcatClientState
  	transportSelectionReceived bool
-@@ -408,6 +412,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
+ 	selectedDataTransport      atomic.Int32
++	ratatossRX                 ratatossReceiveMeasurement
+ 	senderRouteReady           chan struct{}
+ 	filesReady                 chan struct{}
+ 	filesReadyErr              error
+@@ -408,6 +415,9 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
  	defer func() { err = redact.Error(err, ops.SharedSecret) }()
  	c = new(Client)
  	c.startup.start()
@@ -68,7 +94,7 @@ index 86724c0..44f0e5c 100644
  	c.exactHashPending = -1
  	c.exactHashResults = make(map[int]bool)
  	if transport == nil {
-@@ -729,7 +736,7 @@ func (c *Client) waitForExternalIP() {
+@@ -729,7 +739,7 @@ func (c *Client) waitForExternalIP() {
  }
  
  func (c *Client) canRetryTransfer(err error, attempt int) bool {
@@ -77,7 +103,15 @@ index 86724c0..44f0e5c 100644
  		return false
  	}
  	if attempt >= maxReconnectAttempts {
-@@ -853,6 +860,9 @@ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) e
+@@ -773,6 +783,7 @@ func (c *Client) closeAttempt() {
+ }
+ 
+ func (c *Client) resetForReconnectAttempt(attempt int) error {
++	c.ratatossRX.resumed = true
+ 	log.Debugf("resetting transfer state for reconnect attempt %d", attempt)
+ 	if c.nextReconnectRoom == "" {
+ 		return transferDisconnectError{err: fmt.Errorf("missing reconnect room")}
+@@ -853,6 +864,9 @@ func (c *Client) transferWithReconnect(connectAttempt func(attempt int) error) e
  		} else {
  			lastErr = c.transfer()
  		}
@@ -87,7 +121,22 @@ index 86724c0..44f0e5c 100644
  		if lastErr == nil {
  			return nil
  		}
-@@ -2791,6 +2801,10 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
+@@ -2034,6 +2048,14 @@ func (c *Client) discoverReceivePeers() (discoveries []peerdiscovery.Discovered)
+ 
+ // Receive will receive a file
+ func (c *Client) Receive() (err error) {
++	if c.Options.MeasureRoute && c.Options.DirectOnly {
++		tailcattransport.MeasureDirectReceive()
++	}
++	defer func() {
++		if err == nil && c.Options.MeasureRoute {
++			c.printRatatossMeasurement()
++		}
++	}()
+ 	defer func() { err = c.redactError(err) }()
+ 	go c.stop.done()
+ 	defer c.stop.Cancel()
+@@ -2791,6 +2813,10 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
  	c.peerChunkedFileInfo = supportsFeature(m.Features, chunkedFileInfoFeature)
  	c.peerStagedTransport = supportsFeature(m.Features, stagedTransportFeature)
  	c.peerImplicitTailcatReady = supportsFeature(m.Features, implicitTailcatReadyFeature)
@@ -98,7 +147,7 @@ index 86724c0..44f0e5c 100644
  	c.bundles.peerHandshake = supportsFeature(m.Features, bundle.Feature)
  	c.bundles.peerNative = c.bundles.peerHandshake && supportsFeature(m.Features, bundle.NativeFeature)
  	if c.pakeConfirmationPending || c.Key != nil {
-@@ -2885,6 +2899,7 @@ func (c *Client) derivePakeKeys(salt []byte) error {
+@@ -2885,6 +2911,7 @@ func (c *Client) derivePakeKeys(salt []byte) error {
  		Initiator: c.pakeInitiator,
  		Responder: c.pakeResponder,
  		Salt:      salt,
@@ -106,6 +155,38 @@ index 86724c0..44f0e5c 100644
  	})
  	if err != nil {
  		return err
+@@ -3402,6 +3429,11 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
+ 
+ 	log.Debugf("sending recipient ready with %d chunks", c.CurrentFileChunkCount)
+ 	c.markStartup("recipient-ready")
++	if c.Options.RatatossMulti || c.Options.MeasureRoute && len(c.FilesToTransfer) == 1 {
++		c.receiveMutex.Lock()
++		c.ratatossRX.started = time.Now()
++		c.receiveMutex.Unlock()
++	}
+ 	err = message.Send(c.connection(0), c.Key, message.Message{
+ 		Type:  message.TypeRecipientReady,
+ 		Bytes: bRequest,
+@@ -3794,6 +3826,9 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+ 			c.TotalSent == c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
+ 		if finished {
+ 			c.CurrentFileIsClosed = true
++			if !c.ratatossRX.started.IsZero() {
++				c.ratatossRX.elapsed = time.Since(c.ratatossRX.started)
++			}
+ 		}
+ 		c.receiveMutex.Unlock()
+ 
+@@ -3804,6 +3839,9 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
+ 				log.Debugf("error closing %s: %v", receiveFile.Name(), err)
+ 			} else {
+ 				log.Debugf("Successful closing %s", receiveFile.Name())
++				if c.Options.RatatossMulti {
++					c.printRatatossBatch(receiveFile.Name())
++				}
+ 			}
+ 			if c.Options.Stdout || c.Options.SendingText {
+ 				pathToFile := path.Join(
 diff --git a/src/croc/ratatoss_direct.go b/src/croc/ratatoss_direct.go
 new file mode 100644
 index 0000000..3602b39
@@ -153,6 +234,83 @@ index 0000000..3602b39
 +func (c *Client) ratatossPolicy() string {
 +	if c.Options.DirectOnly {
 +		return ratatossDirectOnlyPolicy
++	}
++	return ""
++}
+diff --git a/src/croc/ratatoss_measure.go b/src/croc/ratatoss_measure.go
+new file mode 100644
+index 0000000..2290551
+--- /dev/null
++++ b/src/croc/ratatoss_measure.go
+@@ -0,0 +1,71 @@
++package croc
++
++import (
++	"fmt"
++	"os"
++	"path/filepath"
++	"regexp"
++	"time"
++
++	"github.com/schollz/croc/v11/src/tailcattransport"
++)
++
++type ratatossReceiveMeasurement struct {
++	started time.Time     // Protected by receiveMutex, from the RX file request.
++	elapsed time.Duration // Protected by receiveMutex, through the last chunk write.
++	resumed bool          // Written and read by the main receive goroutine.
++}
++
++func (c *Client) printRatatossMeasurement() {
++	m := &c.ratatossRX
++	if c.Options.RatatossMulti || m.resumed || c.numberOfTransferredFiles != 1 {
++		return
++	}
++	c.receiveMutex.Lock()
++	elapsed := m.elapsed
++	c.receiveMutex.Unlock()
++	if elapsed <= 0 {
++		return
++	}
++	if kind := c.ratatossReceiveKind(); kind != "" {
++		fmt.Fprintf(os.Stderr, "Ratatoss RX measurement: kind=%s elapsed_ns=%d\n", kind, elapsed.Nanoseconds())
++	}
++}
++
++var ratatossBatchName = regexp.MustCompile(`^batch-[0-9a-f]{32}\.bin$`)
++
++// Emit only synthetic batch names after the receive handle is closed. The
++// Python adapter independently checks the expected file, length and SHA-256.
++func (c *Client) printRatatossBatch(filename string) {
++	name := filepath.Base(filename)
++	if !ratatossBatchName.MatchString(name) {
++		return
++	}
++	c.receiveMutex.Lock()
++	elapsed := c.ratatossRX.elapsed
++	c.receiveMutex.Unlock()
++	kind := c.ratatossReceiveKind()
++	if kind == "" {
++		kind = "unknown"
++	}
++	counters := tailcattransport.DirectOnlyCounters()
++	direct := c.Options.DirectOnly && c.selectedDataTransport.Load() == selectedTransportTailcat && counters.Enabled
++	fmt.Fprintf(os.Stderr, "Ratatoss RX batch: name=%s kind=%s elapsed_ns=%d direct_only=%t derp_data_bytes=%d\n",
++		name, kind, elapsed.Nanoseconds(), direct, counters.DERPDataBytes)
++}
++
++func (c *Client) ratatossReceiveKind() string {
++	switch c.selectedDataTransport.Load() {
++	case selectedTransportTailcat:
++		if c.Options.DirectOnly {
++			return tailcattransport.DirectReceiveKind()
++		}
++	case selectedTransportRelay:
++		// The measuring receiver and Ratatoss sender disable local relay
++		// discovery. This is Croc's selected data transport, not its PAKE path.
++		if !c.Options.DirectOnly {
++			return "relay"
++		}
 +	}
 +	return ""
 +}
@@ -390,10 +548,10 @@ index 0000000..425c31c
 +}
 diff --git a/src/tailcattransport/ratatoss_direct_supported.go b/src/tailcattransport/ratatoss_direct_supported.go
 new file mode 100644
-index 0000000..4d64aa8
+index 0000000..8e5b4b2
 --- /dev/null
 +++ b/src/tailcattransport/ratatoss_direct_supported.go
-@@ -0,0 +1,25 @@
+@@ -0,0 +1,31 @@
 +//go:build !croc_no_tailcat && (linux || windows || darwin || freebsd || openbsd)
 +
 +package tailcattransport
@@ -419,6 +577,12 @@ index 0000000..4d64aa8
 +		BlockedPackets: counters.BlockedPackets,
 +	}
 +}
++
++// MeasureDirectReceive enables route observation for the dedicated Croc RX process.
++func MeasureDirectReceive() { magicsock.StartRatatossRX() }
++
++// DirectReceiveKind reports the observed direct payload route, if unambiguous.
++func DirectReceiveKind() string { return magicsock.RatatossRXKind() }
 diff --git a/src/tailcattransport/ratatoss_direct_test.go b/src/tailcattransport/ratatoss_direct_test.go
 new file mode 100644
 index 0000000..3982e29
@@ -450,10 +614,10 @@ index 0000000..3982e29
 +}
 diff --git a/src/tailcattransport/ratatoss_direct_unsupported.go b/src/tailcattransport/ratatoss_direct_unsupported.go
 new file mode 100644
-index 0000000..91ea8ce
+index 0000000..0350347
 --- /dev/null
 +++ b/src/tailcattransport/ratatoss_direct_unsupported.go
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,18 @@
 +//go:build croc_no_tailcat || (!linux && !windows && !darwin && !freebsd && !openbsd)
 +
 +package tailcattransport
@@ -469,8 +633,11 @@ index 0000000..91ea8ce
 +func DirectOnlyCounters() DirectOnlyStats {
 +	return DirectOnlyStats{Enabled: directOnlyGrace.Load() > 0}
 +}
++
++func MeasureDirectReceive()     {}
++func DirectReceiveKind() string { return "" }
 diff --git a/src/version/version.go b/src/version/version.go
-index a239728..abcedb6 100644
+index a239728..1140035 100644
 --- a/src/version/version.go
 +++ b/src/version/version.go
 @@ -2,4 +2,4 @@
@@ -478,4 +645,4 @@ index a239728..abcedb6 100644
  
  // Value is the current croc release version.
 -const Value = "11.6.5"
-+const Value = "11.6.5-ratatoss.direct.1"
++const Value = "11.6.5-ratatoss.direct.4"

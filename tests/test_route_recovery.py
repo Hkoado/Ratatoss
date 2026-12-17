@@ -2,6 +2,7 @@
 
 from ratatoss.controller import connections, leases, schedule
 from ratatoss.controller.registry import HEARTBEAT_TIMEOUT_MS
+from ratatoss.manifest import build_manifest
 from test_control_state import ControllerFixture, new_id
 
 
@@ -55,6 +56,26 @@ class RouteRecoveryTests(ControllerFixture):
                 self.connect(registry, self.target)
             self.assertIsNone(schedule.relay_proposal(*args, job["job_id"], self.target))
             self.assertEqual(len(schedule.issue_assignments(*args)), 1)
+
+    def test_grouped_direct_failure_counts_as_one_attempt(self):
+        fixture = self.path.with_name("two-batches.bin")
+        fixture.write_bytes(b"ab")
+        self.manifest = build_manifest(fixture, piece_size=1, batch_size=1)
+        with self.transaction() as registry:
+            job, args = self.prepare_direct_route(registry)
+            self.reconcile(registry, self.source, job, [0, 1])
+            epochs = [
+                registry.row("SELECT connection_epoch FROM devices WHERE device_id=?", (device_id,))[0]
+                for device_id in (self.source, self.target)
+            ]
+            leader = schedule.reserve_session(registry, job["job_id"], (0, 1),
+                                              self.source, self.target, "direct", *epochs)
+            leases.ready(registry, self.target, leader, self.codes, args[2])
+            leases.fail(registry, self.target, leader, "DIRECT_PATH_UNAVAILABLE")
+            registry.now_ms += 4_999
+            self.assertEqual(schedule.issue_assignments(*args), [])
+            registry.now_ms += 1
+            self.assertTrue(schedule.issue_assignments(*args))
 
     def test_restarted_peer_can_retry_only_after_reconciling(self):
         with self.transaction() as registry:

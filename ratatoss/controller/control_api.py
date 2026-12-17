@@ -6,6 +6,7 @@ import re
 import sqlite3
 from collections.abc import Callable
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, FastAPI, Request
 from starlette.concurrency import run_in_threadpool
@@ -26,6 +27,7 @@ IdentifyRequest = Callable[
 ActivePairId = Callable[[sqlite3.Connection, str, str], str | None]
 Operation = Callable[[Registry, str, dict | None, bool], dict]
 DIGEST = re.compile(r"[0-9a-f]{64}")
+UTC_TIMESTAMP = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|\+00:00)")
 LOGGER = logging.getLogger(__name__)
 
 async def _payload(request: Request, *, expected: bool, limit: int) -> dict | None:
@@ -74,6 +76,23 @@ def _digest(value: object) -> str:
     if not isinstance(value, str) or not DIGEST.fullmatch(value):
         raise RegistryError(400)
     return value
+
+
+def _route_measurement(value: object) -> leases.RouteMeasurement:
+    if not isinstance(value, dict):
+        raise RegistryError(400)
+    _keys(value, "kind", "elapsed_ns", "measured_at")
+    kind, elapsed_ns, stamp = value["kind"], _count(value["elapsed_ns"]), value["measured_at"]
+    if (kind not in ("lan", "wan", "relay") or not elapsed_ns
+            or not isinstance(stamp, str) or not UTC_TIMESTAMP.fullmatch(stamp)):
+        raise RegistryError(400)
+    try:
+        elapsed = datetime.fromisoformat(stamp) - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise RegistryError(400) from exc
+    if elapsed.days < 0:
+        raise RegistryError(400)
+    return leases.RouteMeasurement(kind, elapsed_ns, elapsed // timedelta(milliseconds=1))
 
 
 def create_control_app(runtime: ControllerRuntime, *, identify: Identify | None = None,
@@ -244,6 +263,7 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify | No
             return connections.heartbeat(
                 registry, device_id, _uuid(body["boot_id"]), _count(body["free_rx_slots"]),
                 _count(body["free_tx_slots"]), _unique_list(body["active_assignment_ids"], is_uuid4),
+                batch_sessions=request.headers.get("x-ratatoss-batch-sessions") == "1",
             )
         return await run(request, apply, json_body=True)
 
@@ -280,8 +300,10 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify | No
             )
             if assignment is not None and not runtime.relay_authorized(registry, assignment):
                 raise RegistryError(409, "The target has not confirmed this relay.")
-            return leases.ready(registry, device_id, assignment_id, runtime.codes,
-                                runtime.config.lease_profiles, replay=replay)
+            result = leases.ready(registry, device_id, assignment_id, runtime.codes,
+                                  runtime.config.lease_profiles, replay=replay)
+            result["accepts_measurement"] = True
+            return result
 
         return await run(
             request, apply,
@@ -291,8 +313,11 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify | No
     @router.post("/assignments/{assignment_id}/ack")
     async def ack(assignment_id: str, request: Request):
         def apply(registry, device_id, body, _replay):
-            _keys(body, "batch_sha256")
-            return leases.ack(registry, device_id, assignment_id, _digest(body["batch_sha256"]))
+            if body.keys() not in ({"batch_sha256"}, {"batch_sha256", "measurement"}):
+                raise RegistryError(400)
+            measurement = _route_measurement(body["measurement"]) if "measurement" in body else None
+            return leases.ack(registry, device_id, assignment_id, _digest(body["batch_sha256"]),
+                              measurement=measurement, relay_links=runtime.config.schedule.relay_links)
         return await run(request, apply, resource_id=assignment_id, json_body=True, durable=True,
                          recheck_on_replay=True, resource="assignment")
 

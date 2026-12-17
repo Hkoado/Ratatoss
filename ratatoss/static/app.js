@@ -907,8 +907,10 @@
       } else {
         render(state);
         if ($("trang-thai").dataset.sticky !== "1") {
-          say(demo ? "Dữ liệu mô phỏng" : ["online", "local"].includes(state.device.controller)
-            ? "Node đang chạy." : "Mất kết nối điều phối. Node sẽ thử lại.");
+          const derpBlocked = state.device.error === "DERP_UNREACHABLE";
+          say(demo ? "Dữ liệu mô phỏng" : derpBlocked ? friendlyError(state.device.error)
+            : ["online", "local"].includes(state.device.controller)
+              ? "Node đang chạy." : "Mất kết nối điều phối. Node sẽ thử lại.");
         }
       }
     } catch {
@@ -1120,6 +1122,8 @@
 
   const errorMessages = {
     CONTROLLER_UNAVAILABLE: "Mất kết nối điều phối. Hãy thử lại khi kết nối được khôi phục.",
+    CROC_RENDEZVOUS_UNREACHABLE: "Không tới được máy chủ trung gian của Croc. Node sẽ thử lại.",
+    DERP_UNREACHABLE: "Không tới được máy chủ trung gian DERP. Node sẽ thử lại.",
     TRANSPORT_UNAVAILABLE: "Máy này chưa có bộ truyền tệp Croc.",
     SOURCE_TOO_LARGE: "Tệp vượt quá giới hạn dung lượng của Node.",
     SOURCE_NOT_AVAILABLE: "Không đọc được tệp nguồn. Hãy chọn lại tệp.",

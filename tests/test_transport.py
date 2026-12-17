@@ -102,12 +102,16 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
             stdout.write(
                 b"connect to [2001:db8::1]:9009 for test-session-code\r\n"
                 b"Tailcat transport summary: path=direct streams=8 setup=5ms sent=0 received=1234\n"
+                b"Ratatoss RX measurement: kind=lan elapsed_ns=2000000000\n"
             )
             return FakeChild(0)
 
         with patch("ratatoss.transport.start_croc_child", side_effect=receive_with_output):
-            result = await self.receive(self.adapter())
+            adapter = self.adapter()
+            adapter.measure_route = True
+            result = await self.receive(adapter)
         summary = result.tailcat_summary
+        self.assertEqual((result.route_sample.kind, result.route_sample.elapsed_ns), ("lan", 2_000_000_000))
         self.assertEqual((summary.path, summary.streams, summary.sent, summary.received), ("direct", 8, 0, 1234))
         self.assertNotIn("test-session-code", repr(result))
         self.assertNotIn("2001:db8", repr(result))
@@ -118,6 +122,23 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(profile.transport, "relay")
         with self.assertRaises(ValueError):
             replace(profile, endpoint="https://1.getcroc.com:9009")
+
+    async def test_rendezvous_diagnosis_requires_network_failure_at_the_configured_endpoint(self):
+        for endpoint, detail, expected in (
+            ("127.0.0.1:9009", "dial tcp 127.0.0.1:9009: connection refused",
+             "CROC_RENDEZVOUS_UNREACHABLE"),
+            ("127.0.0.1:9009", "relay authentication failed", "CROC_EXIT_NONZERO"),
+            ("127.0.0.1:9008", "dial tcp 127.0.0.1:9008: connection refused", "CROC_EXIT_NONZERO"),
+        ):
+            with self.subTest(endpoint=endpoint, detail=detail):
+                def rejected(argv, *, cwd, env, stdout, stderr):
+                    stderr.write(f"could not connect to {endpoint}: {detail}\n".encode("ascii"))
+                    return FakeChild(1)
+
+                self.profile = replace(self.profile, endpoint="127.0.0.1:9009")
+                with patch("ratatoss.transport.start_croc_child", side_effect=rejected):
+                    with self.assertRaisesRegex(CrocError, f"^{expected}$"):
+                        await self.receive(self.adapter(), self.new_batch())
 
     def direct_profile(self):
         return replace(self.profile, endpoint="1.getcroc.com:9009", password=None, transport="derp",
@@ -145,7 +166,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                 adapter._expected_binary()
         with patch("ratatoss.transport.DIRECT_ONLY_WINDOWS_X64_SHA256", "a" * 64):
             self.assertEqual(adapter._expected_binary(),
-                             ("a" * 64, "11.6.5-ratatoss.direct.1", ("--direct-only",)))
+                             ("a" * 64, "11.6.5-ratatoss.direct.4", ("--direct-only",)))
         self.profile = replace(self.profile, direct_only=False)
         self.assertEqual(self.adapter()._expected_binary(), (WINDOWS_X64_SHA256, "11.6.5", ()))
 
@@ -154,7 +175,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_macos_pins_both_croc_builds(self, _machine):
         self.profile = self.direct_profile()
         self.assertEqual(self.adapter()._expected_binary(),
-                         (DIRECT_ONLY_DARWIN_ARM64_SHA256, "11.6.5-ratatoss.direct.1", ("--direct-only",)))
+                         (DIRECT_ONLY_DARWIN_ARM64_SHA256, "11.6.5-ratatoss.direct.4", ("--direct-only",)))
         self.profile = replace(self.profile, direct_only=False)
         self.assertEqual(self.adapter()._expected_binary(), (DARWIN_ARM64_SHA256, "11.6.5", ()))
 
@@ -204,6 +225,47 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(caught.exception.code, ("RELAY_PAYLOAD_DETECTED", "DIRECT_PATH_UNAVAILABLE"))
                 self.assertFalse(self.destination.exists())
                 self.batch = self.new_batch()
+
+    async def test_group_direct_checkpoint_requires_policy_proof_before_terminal_failure(self):
+        self.profile = self.direct_profile()
+        first, last = self.batch, self.new_batch()
+        unfinished = self.root / "unfinished.bin"
+        items = ((first, self.destination), (last, unfinished))
+        process = FakeChild(None)
+        completed = []
+        terminal = None
+
+        def child(argv, *, cwd, env, stdout, stderr):
+            nonlocal terminal
+            batches = cwd / "batches"
+            batches.mkdir()
+            for batch, verified in ((first, "true"), (last, "false")):
+                (batches / batch.filename).write_bytes(self.payload)
+                stdout.write(
+                    (f"Ratatoss RX batch: name={batch.filename} kind=lan elapsed_ns=100 "
+                     f"direct_only={verified} derp_data_bytes=0\n").encode("ascii")
+                )
+            terminal = os.fdopen(os.dup(stdout.fileno()), "wb", buffering=0)
+            self.addCleanup(terminal.close)
+            return process
+
+        async def received(batch, sample, _stopped_at, *, policy_verified):
+            self.assertTrue(policy_verified)
+            self.assertEqual(sample.kind, "lan")
+            completed.append(batch)
+            terminal.write(b"Tailcat relay counters: derp_data_bytes=80 relay_blocked_packets=0 direct_only=true\n")
+            terminal.close()
+            process.exit_code = 1
+
+        with patch("ratatoss.transport.start_croc_child", side_effect=child):
+            with self.assertRaisesRegex(CrocError, "^RELAY_PAYLOAD_DETECTED$"):
+                await self.adapter().receive_batches(
+                    items, "test-session-code", timeout=2, lease_deadline=time.monotonic() + 2,
+                    on_received=received,
+                )
+        self.assertEqual(completed, [first])
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assertFalse(unfinished.exists())
 
     async def test_final_path_sample_does_not_discard_a_verified_direct_only_batch(self):
         result = await self.run_direct(
@@ -313,7 +375,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         adapter = self.adapter()
         timed_out = FakeChild(None)
 
-        def write_partial(argv, *, cwd, env):
+        def write_partial(argv, *, cwd, env, stdout, stderr):
             self.assertEqual(list(cwd.iterdir()), [])
             self.assertEqual(argv[-3:], ["--relay", self.profile.endpoint, "--yes"])
             self.assertNotIn("test-session-code", " ".join(argv))
@@ -339,7 +401,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         retry = self.new_batch()
         successful = FakeChild(0)
 
-        def write_verified(argv, *, cwd, env):
+        def write_verified(argv, *, cwd, env, stdout, stderr):
             (cwd / retry.filename).write_bytes(self.payload)
             return successful
 
@@ -358,7 +420,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result.sha256_done_monotonic)
 
     async def test_wrong_hash_after_exit_never_delivers(self):
-        def corrupt(argv, *, cwd, env):
+        def corrupt(argv, *, cwd, env, stdout, stderr):
             (cwd / self.batch.filename).write_bytes(b"x" * self.batch.size)
             return FakeChild(0)
 
@@ -371,7 +433,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_transient_croc_probe_must_disappear_before_delivery(self):
         child = FakeChild(None)
 
-        def create_probe(argv, *, cwd, env):
+        def create_probe(argv, *, cwd, env, stdout, stderr):
             (cwd / self.batch.filename).write_bytes(self.payload)
             (cwd / (".croc-bundle-probe-" + "0" * 24)).mkdir()
             child.poll = unittest.mock.Mock(side_effect=[None, 0])
@@ -385,7 +447,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.destination.exists())
 
     async def test_cleanup_failure_after_verified_delivery_keeps_success(self):
-        def write_verified(argv, *, cwd, env):
+        def write_verified(argv, *, cwd, env, stdout, stderr):
             (cwd / self.batch.filename).write_bytes(self.payload)
             return FakeChild(0)
 
@@ -401,7 +463,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         spawned = asyncio.Event()
         child = FakeChild(None)
 
-        def write_partial(argv, *, cwd, env):
+        def write_partial(argv, *, cwd, env, stdout, stderr):
             (cwd / self.batch.filename).write_bytes(self.payload[:3])
             spawned.set()
             return child
@@ -423,7 +485,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         child = FakeChild(0)
         attempt = self.attempts / self.batch.attempt_id.hex / "rx"
 
-        def write_verified(argv, *, cwd, env):
+        def write_verified(argv, *, cwd, env, stdout, stderr):
             (cwd / self.batch.filename).write_bytes(self.payload)
             return child
 

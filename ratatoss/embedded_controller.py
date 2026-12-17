@@ -17,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from ._store_files import check_path, sync_directory
 from .controller.api import respond
 from .controller.common import HEARTBEAT_TIMEOUT_MS, Reply, error
-from .controller.config import ControllerConfig, PlarsConfig, load_embedded_plars
+from .controller.config import ControllerConfig, PlarsConfig, default_embedded_plars, load_embedded_plars
 from .controller.control_api import create_control_app
 from .controller.leases import LeaseProfile
 from .controller.registry import Registry, RegistryError, is_uuid4
@@ -104,6 +104,8 @@ class EmbeddedRuntime(ControllerRuntime):
         note = None
         try:
             configured = load_embedded_plars(root / PLARS_PROFILE, profiles, pairing.identity.device_id)
+            if configured is None:
+                configured = default_embedded_plars(root, profiles)
             if configured is not None:
                 # The loader keeps the log inside the data directory; create its folder once.
                 configured[2].decision_log.parent.mkdir(parents=True, exist_ok=True)

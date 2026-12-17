@@ -8,7 +8,7 @@ Bản dựng Croc v11.6.5 có thêm chính sách chỉ truyền trực tiếp th
 
 | Tệp | Áp vào | Thay đổi |
 | --- | --- | --- |
-| [croc-direct-only.patch](patches/croc-direct-only.patch) | Nguồn Croc tại tag `v11.6.5` (commit `b97d50e`) | Cờ `--direct-only` cho cả hai đầu. Bên gửi bắt buộc dùng `--transport derp`. Feature `ratatoss-direct-only-v1` đi trong gói PAKE để báo `direct-only unsupported by peer` khi peer thiếu khả năng. Chính sách được ràng buộc vào transcript xác nhận khóa PAKE, nên peer không bật cùng chính sách sẽ thất bại trước khi mở kênh dữ liệu. Tắt mọi fallback sang croc relay. Bundle Tailcat dừng phiên khi thiếu đường trực tiếp quá 10 giây và ghi `Tailcat transport: direct path lost`. Dòng tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`. Phiên bản báo `11.6.5-ratatoss.direct.1`. |
+| [croc-direct-only.patch](patches/croc-direct-only.patch) | Nguồn Croc tại tag `v11.6.5` (commit `b97d50e`) | Cờ `--direct-only` cho cả hai đầu. Bên gửi bắt buộc dùng `--transport derp`. Feature `ratatoss-direct-only-v1` đi trong gói PAKE để báo `direct-only unsupported by peer` khi peer thiếu khả năng. Chính sách được ràng buộc vào transcript xác nhận khóa PAKE, nên peer không bật cùng chính sách sẽ thất bại trước khi mở kênh dữ liệu. Tắt mọi fallback sang croc relay. Bundle Tailcat dừng phiên khi thiếu đường trực tiếp quá 10 giây và ghi `Tailcat transport: direct path lost`. Dòng tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`. Phiên bản báo `11.6.5-ratatoss.direct.4`. |
 | [magicsock-direct-only.patch](patches/magicsock-direct-only.patch) | `vendor/tailscale.com` sau `go mod vendor` | Khi bật chính sách, `endpoint.send()` chỉ gửi gói WireGuard tới địa chỉ UDP trực tiếp. Nhánh DERP và peer relay bị bỏ như mất gói, đồng thời đếm số gói bị chặn. Disco vẫn dùng DERP để dò đường. Bộ đếm `derp_data_bytes` ghi số byte WireGuard thực sự giao cho DERP, không gồm disco. |
 
 Mỗi đầu tự thực thi chính sách trong tiến trình của mình. TX không gửi gói tệp qua relay, RX không gửi gói phản hồi qua relay. Kênh điều khiển và PAKE của Croc vẫn đi qua điểm ghép phiên TCP 9009, như ADR 0003 cho phép.
@@ -20,19 +20,19 @@ Workflow [Croc direct-only](../../.github/workflows/croc-direct.yml) chạy khi 
 1. [build.py](build.py) clone Croc tại commit đã ghim, kiểm Go `go1.27.3`, áp bản vá Croc, chạy `go mod vendor`, rồi áp bản vá magicsock vào `vendor/tailscale.com`.
 2. Chạy `go vet` cho các gói đã sửa cùng test của chúng, và test Go mới cho ràng buộc chính sách PAKE và ngưỡng mất đường trực tiếp.
 3. Dựng `windows-amd64/croc.exe`, `linux-amd64/croc` và `darwin-arm64/croc` với `CGO_ENABLED=0 -trimpath -buildvcs=false -ldflags="-s -w -buildid="`. Ghi `manifest.json` gồm commit, toolchain, SHA-256 của bản vá và từng binary. Job `pins` chạy `build.py --check-manifest` để so manifest với bản vá trong checkout và `PINNED_SHA256`, báo lỗi khi lệch hoặc chưa ghim.
-4. Sau khi dựng xong Croc, chép `ratatoss-link/*.go` vào `cmd/ratatoss-link` và `ratatoss-link/tailcat/ratatoss_link.go` vào `internal/tailcat` của cùng cây nguồn, chạy `go vet` và `go test`, rồi dựng `ratatoss-link` cho `windows-amd64`, `linux-amd64` và `darwin-arm64` với cùng cờ dựng. Croc dựng trước khi chép nên digest Croc không đổi. Manifest ghi thêm khóa `ratatoss_link` gồm phiên bản, SHA-256 từng tệp nguồn và từng binary. `--check-manifest` so cả ba với `LINK_VERSION`, nguồn trong checkout và `PINNED_LINK_SHA256`.
-5. [e2e.py](e2e.py) chạy năm ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, peer thiếu khả năng bị từ chối ở bước PAKE, và mất UDP sau khi RX đã ghi dữ liệu. Ca mất đường dùng sudo không tương tác cho iptables/ip6tables trên runner Linux, chỉ chặn cổng UDP của RX và gỡ luật khi kết thúc. Báo cáo kiểm cả hai tiến trình tự kết thúc, không reconnect và hai bộ đếm DERP bằng 0. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
+4. Sau khi dựng xong Croc, chép `ratatoss-link/*.go` vào `cmd/ratatoss-link` và `ratatoss-link/tailcat/ratatoss_link.go` vào `internal/tailcat` của cùng cây nguồn, chạy `go vet` và `go test`, rồi dựng `ratatoss-link` cho `windows-amd64`, `linux-amd64` và `darwin-arm64` với cùng cờ dựng. Tệp nguồn sidecar được chép sau khi dựng Croc. Manifest ghi thêm khóa `ratatoss_link` gồm phiên bản, SHA-256 từng tệp nguồn và từng binary. `--check-manifest` so cả ba với `LINK_VERSION`, nguồn trong checkout và `PINNED_LINK_SHA256`.
+5. [e2e.py](e2e.py) chạy sáu ca trên một máy Linux qua điểm ghép `1.getcroc.com:9009`: truyền trực tiếp một hoặc hai batch với 0 byte WireGuard qua DERP, RX bị chặn UDP trực tiếp nên lượt thất bại mà vẫn 0 byte qua DERP, ca đối chứng không bật chính sách để chứng minh bộ đếm thấy byte relay, peer thiếu khả năng bị từ chối ở bước PAKE, và mất UDP sau khi RX đã ghi dữ liệu. Ca mất đường dùng sudo không tương tác cho iptables/ip6tables trên runner Linux, chỉ chặn cổng UDP của RX và gỡ luật khi kết thúc. Báo cáo kiểm cả hai tiến trình tự kết thúc, không reconnect và hai bộ đếm DERP bằng 0. Job này dùng dịch vụ công cộng nên không chặn PR. Báo cáo được lưu thành artifact.
 
 Digest đã ghim của bản dựng hiện tại:
 
 | Binary | SHA-256 | Byte |
 | --- | --- | --- |
-| `windows-amd64/croc.exe` | `cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944` | 24.074.752 |
-| `linux-amd64/croc` | `be440f6d2fbd25003b1f0260ebc00a010fd6387e3bb80f36ea9b7681d1977060` | 23.990.396 |
-| `darwin-arm64/croc` | `a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747` | 22.224.498 |
-| `ratatoss-link/windows-amd64/ratatoss-link.exe` | `52467015b9da8ca49fd6939af95afa517cde438c5705148bfd1a4b018540cb58` | 20.643.328 |
-| `ratatoss-link/linux-amd64/ratatoss-link` | `4d918b15a46aa5c6e114216e38ba5a21fc68c04de3d8187ecb4d1359042d904f` | 20.607.100 |
-| `ratatoss-link/darwin-arm64/ratatoss-link` | `21346a3034665a2305cc60228e2cee76ad08e463f7ae166d6f56996e7a8a3174` | 18.986.658 |
+| `windows-amd64/croc.exe` | `96f2b923e502a5a78b661c02f9e4e9345a3a7a5618c08b1d9afc9432982a99fb` | 24.088.576 |
+| `linux-amd64/croc` | `f0c5265e660fabe4e2f229cd03c2280e9c6fe50bc29fb13c4f7c56c83ad67e1f` | 24.006.780 |
+| `darwin-arm64/croc` | `ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5` | 22.224.866 |
+| `ratatoss-link/windows-amd64/ratatoss-link.exe` | `3da1b27523e1c1df4f5b999b9298637a5f1ae478d4a683e4b04e48f03a94ad66` | 20.650.496 |
+| `ratatoss-link/linux-amd64/ratatoss-link` | `97e386da1b5b1cdac3336f63172ae5d565cf9528efac85329f758528f9f367a1` | 20.611.196 |
+| `ratatoss-link/darwin-arm64/ratatoss-link` | `fd72dd1fd98ac0f969b9692a09c58e669b59432dd067f1cfede3c7a1982b4622` | 18.986.834 |
 
 Khi đổi bản vá hoặc toolchain, cập nhật `PINNED_SHA256` trong `build.py` cùng digest tương ứng trong `transport.py`.
 
@@ -50,6 +50,12 @@ python packaging/croc-direct/pairing_e2e.py --croc <croc 11.6.5> --link /tmp/cro
 ## Dùng trong adapter
 
 `RelayProfile(..., transport="derp", direct_only=True)` yêu cầu binary khớp digest của nền tảng trong [transport.py](../../ratatoss/transport.py), báo đúng phiên bản trên và có cờ `--direct-only` trong help. Adapter thêm cờ cho cả TX và RX. Một lượt chỉ được công bố khi tóm tắt báo `direct_only=true` và `derp_data_bytes=0`, tiến trình thành công và batch qua kiểm SHA-256. Mẫu `path` khi đóng chỉ dùng để chẩn đoán. Lỗi được phân loại thành `DIRECT_ONLY_UNSUPPORTED`, `DIRECT_PATH_UNAVAILABLE`, `DIRECT_PATH_LOST` hoặc `RELAY_PAYLOAD_DETECTED` để #9 hiển thị lý do cho đúng đích. Xem [runbook adapter](../../spec/operations/croc-adapter-runbook.md#profile-chỉ-truyền-trực-tiếp).
+
+### Đo đường dữ liệu trên bản cài · #153
+
+Bản Full dùng cùng Croc đã vá cho truyền trực tiếp và truyền qua relay Croc sau khi đích đồng ý. Chỉ tiến trình nhận bật `--ratatoss-measure`. Croc gửi cho adapter loại đường và thời gian từ lúc RX yêu cầu các chunk của batch đến khi ghi xong chunk cuối, không kèm địa chỉ, token hay mã Croc. Controller tính số bit payload đã xác minh chia cho thời gian này và ghi mẫu mới nhất theo cặp có hướng và theo loại đường.
+
+Với đường trực tiếp, Magicsock chỉ xét nguồn UDP của gói dữ liệu đã qua xác thực WireGuard. Nguồn nằm trong mạng kết nối trực tiếp với máy nhận được ghi `lan`, nguồn ngoài các mạng đó được ghi `wan`. Croc bỏ mẫu khi thấy nhiều loại đường trong phiên hoặc khi phải nối lại. Với đường relay, Croc dựa vào kênh dữ liệu đã chọn và bản cài tắt dò relay cục bộ cho phiên đo. Sidecar tiếp tục phục vụ kênh điều khiển.
 
 ## Sidecar kênh điều khiển `ratatoss-link` · #98
 
@@ -77,3 +83,7 @@ Node chạy sidecar khi người dùng mở hoặc nhập mã ghép trực tiế
 - Các ca nghiệm thu LAN, WAN chỉ IPv4, WAN chỉ IPv6, hai họ cùng thông, cả hai không thông và mất đường giữa phiên trên máy thật. Hồ sơ #60 và #78 giữ nguyên làm mốc đối chứng.
 - Tái sử dụng kết nối theo cặp (phần 2 của #89). Issue yêu cầu làm sau khi đã chứng minh đường trực tiếp trên lab. Croc CLI hiện mở một phiên cho mỗi tệp.
 - `ratatoss-link` trên hai máy, hai mạng khác nhau hay sau CGNAT. Hiện mới chạy nhiều sidecar trên cùng một máy macOS arm64.
+
+### Phiên Croc nhiều batch
+
+Bản vá `.4` có cờ `--ratatoss-multi` ở cả hai đầu. Ratatoss gửi thư mục staging chứa các tên batch tổng hợp. Khi đóng tệp, Croc báo tên batch, loại đường đo được, trạng thái direct-only và số byte dữ liệu mà WireGuard đã gửi qua DERP. Adapter kiểm kích thước, SHA-256 và bằng chứng đường truyền trước khi cho phép ACK sớm. Node giữ batch cuối đến khi Croc kiểm tra xong chính sách cả phiên.

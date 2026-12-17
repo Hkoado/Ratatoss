@@ -4,6 +4,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 import errno
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
@@ -22,6 +23,10 @@ from .manifest import (
     build_manifest, verify_batch, verify_file,
 )
 from .settings import local_absolute_path
+
+
+LOGGER = logging.getLogger(__name__)
+BROWSER_UPLOAD_PREFIX = ".upload-"
 
 
 class StoreError(RuntimeError):
@@ -205,7 +210,7 @@ class NodeStore:
         if name in ("", ".", "..") or any(char in name for char in "/\\:\x00"):
             raise ValueError("Expected an upload filename")
         check_path(self.jobs, directory=True)
-        with TemporaryDirectory(prefix=".upload-", dir=self.jobs) as directory:
+        with TemporaryDirectory(prefix=BROWSER_UPLOAD_PREFIX, dir=self.jobs) as directory:
             upload = StagedUpload(Path(directory) / name, size)
             self._staged_uploads.add(upload)
             try:
@@ -364,11 +369,11 @@ class NodeStore:
             if not active:
                 del self._active_tx[(job_id, batch_id)]
 
-    def commit_receive(self, assignment_id: str) -> Path:
+    def commit_receive(self, assignment_id: str, *, measurement: dict | None = None) -> Path:
         """Verify after the RX worker stops, publish, then commit availability and ACK."""
         assignment_id = _uuid(assignment_id)
         try:
-            return self._commit_receive(assignment_id)
+            return self._commit_receive(assignment_id, measurement)
         finally:
             self._release_attempt(assignment_id)
 
@@ -378,7 +383,7 @@ class NodeStore:
         if held is not None:
             self._release_receive(*held)
 
-    def _commit_receive(self, assignment_id: str) -> Path:
+    def _commit_receive(self, assignment_id: str, measurement: dict | None) -> Path:
         with self._db() as db:
             attempt = db.execute("SELECT * FROM local_attempts WHERE assignment_id = ?", (assignment_id,)).fetchone()
         if attempt is None or attempt["role"] != "RX" or attempt["boot_id"] != self.boot_id:
@@ -436,8 +441,10 @@ class NodeStore:
             with self._db(write=True) as db:
                 self._set_batch(db, job_id, batch_id, path, "AVAILABLE")
                 self._finish_attempt(db, assignment_id, "FINISHED")
-                self._enqueue(db, job_id, "ACK", {"batch_sha256": manifest.batches[batch_id].sha256},
-                              batch_id=batch_id, assignment_id=assignment_id)
+                ack = {"batch_sha256": manifest.batches[batch_id].sha256}
+                if measurement is not None:
+                    ack["measurement"] = measurement
+                self._enqueue(db, job_id, "ACK", ack, batch_id=batch_id, assignment_id=assignment_id)
             staging.unlink(missing_ok=True)
             return path
 
@@ -1045,6 +1052,17 @@ class NodeStore:
             sync_directory(directory)
 
     def _recover(self):
+        # Startup owns the store lock, so no upload can still be writing here.
+        # Older Nodes stage under root, while staged snapshots live under jobs.
+        for parent in (self.root, self.jobs):
+            for directory in parent.glob(f"{BROWSER_UPLOAD_PREFIX}*"):
+                try:
+                    check_path(directory, directory=True)
+                    discard_staging(directory)
+                except (FileNotFoundError, ValueError):
+                    continue
+                except OSError:
+                    LOGGER.warning("Could not remove interrupted browser upload during startup")
         with self._db() as db:
             jobs = db.execute("SELECT * FROM local_jobs").fetchall()
         self._discard_unregistered_sources({job["job_id"] for job in jobs})

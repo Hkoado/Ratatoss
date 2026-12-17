@@ -15,6 +15,14 @@ class LeaseBudget:
         return self.required_ms <= self.available_ms
 
 
+# 64 GiB, the packaged Node's source limit, at its 8 MiB batch size.
+MAX_SESSION_BATCHES = 8192
+
+
+def session_budget_ms(per_batch_ms: int, batch_count: int) -> int:
+    return per_batch_ms * batch_count
+
+
 def evaluate_lease_budget(
     *,
     batch_bytes: int,

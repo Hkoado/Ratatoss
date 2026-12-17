@@ -25,15 +25,18 @@ import sqlite3
 import threading
 import time
 from collections.abc import Callable, Mapping
-from contextlib import suppress
+from contextlib import ExitStack, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from uuid import UUID, uuid4
 from weakref import WeakValueDictionary
 
 from ._store_files import check_path, sync_directory
-from .controller_client import MAX_RETRY_AFTER_S, ControllerClient, ControllerError, ControllerUnavailable
+from .controller_client import (
+    MAX_RETRY_AFTER_S, ControllerClient, ControllerError, ControllerUnavailable, DerpUnavailable,
+)
 from .embedded_controller import write_private_json
+from .lease_profile import MAX_SESSION_BATCHES, session_budget_ms
 from .manifest import DEFAULT_BATCH_SIZE, DEFAULT_PIECE_SIZE
 from .node_config import Credentials, LinkBudget, load_credentials, save_credentials
 from .node_offer_manifest import OfferManifestError, verify_offer_manifest
@@ -81,6 +84,7 @@ class Worker:
     lease_deadline: float | None = None
     ready_key: str = field(default_factory=lambda: str(uuid4()))
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    batches: tuple[tuple[str, int], ...] = ()
 
 
 def is_uuid4(value: object) -> bool:
@@ -245,9 +249,9 @@ class NodeAgent:
             raise AgentError("NOT_ENROLLED", "Ghi danh thiết bị trước.", 409)
         try:
             response = await asyncio.to_thread(self.client.request, method, path, body=body, key=key)
-        except ControllerUnavailable:
+        except ControllerUnavailable as exc:
             self.online = False
-            self.last_error = "CONTROLLER_UNAVAILABLE"
+            self.last_error = exc.code
             raise
         except ControllerError as exc:
             if exc.status == 401:
@@ -442,12 +446,23 @@ class NodeAgent:
         job = await asyncio.to_thread(self.store.local_job, job_id)
         if job is not None and self._active(job) and job_id not in self.reconciled:
             return  # Wait until this job's reconcile snapshot reached the controller.
+        members = assignment.get("batch_assignments")
+        batches = ()
+        if members is not None:
+            if (not isinstance(members, list) or not 2 <= len(members) <= MAX_SESSION_BATCHES
+                    or any(not isinstance(member, dict) or not is_uuid4(member.get("assignment_id"))
+                           or type(member.get("batch_id")) is not int for member in members)):
+                return
+            batches = tuple((member["assignment_id"], member["batch_id"]) for member in members)
+            if (batches[0] != (assignment_id, batch_id) or len({key for key, _ in batches}) != len(batches)
+                    or tuple(index for _, index in batches) != tuple(range(batch_id, batch_id + len(batches)))):
+                return
         reason = None
         if job is None or not self.owns_job(job) or not self._active(job):
             reason = "NO_SLOT"
         elif job["manifest"].manifest_sha256() != assignment.get("manifest_sha256"):
             reason = "NO_SLOT"
-        elif not 0 <= batch_id < len(job["manifest"].batches):
+        elif not 0 <= batch_id <= batch_id + max(0, len(batches) - 1) < len(job["manifest"].batches):
             reason = "NO_SLOT"
         elif role == "RX" and job["role"] != "TARGET":
             reason = "NO_SLOT"
@@ -457,6 +472,8 @@ class NodeAgent:
             reason = "NO_SLOT"
         elif link not in self.budgets or self.adapters(link) is None:
             reason = "NO_SLOT"
+        elif batches and not callable(getattr(self.adapters(link), "receive_batches" if role == "RX" else "send_batches", None)):
+            reason = "NO_SLOT"
         elif self._free(role) <= 0:
             reason = "NO_SLOT"
         elif role == "TX" and job["role"] == "TARGET" and not job["allow_forward"]:
@@ -464,10 +481,11 @@ class NodeAgent:
         if reason is not None:
             await self._report_failure(assignment_id, reason)
             return
-        worker = Worker(assignment_id, role, job_id, batch_id, link)
+        worker = Worker(assignment_id, role, job_id, batch_id, link, batches=batches)
         self.workers[assignment_id] = worker
         if role == "RX":
-            worker.task = asyncio.create_task(self._receive(worker, job))
+            receive = self._receive_batches if batches else self._receive
+            worker.task = asyncio.create_task(receive(worker, job))
         else:
             self._update_worker(worker, assignment, sent_at)
 
@@ -480,7 +498,8 @@ class NodeAgent:
             return
         worker.croc_code = code
         worker.lease_deadline = sent_at + remaining / 1000
-        worker.task = asyncio.create_task(self._send(worker))
+        send = self._send_batches if worker.batches else self._send
+        worker.task = asyncio.create_task(send(worker))
 
     async def _report_failure(self, assignment_id: str, code: str) -> None:
         with suppress(ControllerUnavailable, ControllerError):
@@ -498,25 +517,177 @@ class NodeAgent:
             raise _LocalFailure("TRANSPORT_TIMEOUT")
         return budget.adapter_timeout_ms / 1000
 
+    @staticmethod
+    async def _store_work(operation, *args, **kwargs):
+        # Keep ownership of staging paths until a canceled worker's thread
+        # has left the store operation.
+        task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            while not task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait({task})
+            if not task.cancelled():
+                task.exception()
+            raise
+
+    def _batch(self, job, assignment_id, index):
+        segment = job["manifest"].batches[index]
+        return Batch(UUID(assignment_id), segment.size, segment.sha256)
+
+    async def _receive_batches(self, worker: Worker, job: dict) -> None:
+        report = None
+        items = []
+        checkpoints = {}
+        committed = set()
+        accept_measurement = False
+        finished = False
+
+        async def commit(batch, sample, stopped_at):
+            assignment_id = str(batch.attempt_id)
+            options = {}
+            if accept_measurement and sample is not None:
+                options["measurement"] = {"kind": sample.kind, "elapsed_ns": sample.elapsed_ns,
+                                          "measured_at": stopped_at}
+            await self._store_work(self.store.commit_receive, assignment_id, **options)
+            committed.add(assignment_id)
+
+        async def received(batch, sample, stopped_at, *, policy_verified=False):
+            checkpoint = (batch, sample, stopped_at)
+            checkpoints[str(batch.attempt_id)] = checkpoint
+            # Only a policy-verified prefix can be forwarded during the
+            # session. The final batch waits for Croc's terminal policy check.
+            if policy_verified and len(checkpoints) < len(items):
+                await commit(*checkpoint)
+                await self._flush_job(worker.job_id)
+                self.wake()
+
+        try:
+            worker.phase = "preparing"
+            for assignment_id, index in worker.batches:
+                staging = await self._store_work(self.store.begin_receive, worker.job_id, index, assignment_id)
+                items.append((self._batch(job, assignment_id, index), staging))
+            sent_at = self.clock()
+            try:
+                ready = await self._call("POST", f"/v1/assignments/{worker.assignment_id}/ready",
+                                         key=worker.ready_key)
+            except ControllerError:
+                return
+            code, remaining = ready.get("croc_code"), ready.get("lease_remaining_ms")
+            expected = [{"assignment_id": key, "batch_id": index} for key, index in worker.batches]
+            if (not isinstance(code, str) or type(remaining) is not int
+                    or ready.get("batch_assignments") != expected):
+                report = "NO_SLOT"
+                return
+            accept_measurement = ready.get("accepts_measurement") is True
+            worker.lease_deadline = sent_at + remaining / 1000
+            timeout = session_budget_ms(self.budgets[worker.link].adapter_timeout_ms, len(items)) / 1000
+            worker.phase = "downloading"
+            await self.adapters(worker.link).receive_batches(
+                items, code, timeout=timeout, lease_deadline=worker.lease_deadline, on_received=received,
+            )
+            worker.phase = "verifying"
+            for assignment_id, _ in worker.batches:
+                if assignment_id not in committed:
+                    if assignment_id not in checkpoints:
+                        raise CrocError("CORRUPT")
+                    await commit(*checkpoints[assignment_id])
+            finished = True
+        except ControllerUnavailable:
+            pass
+        except (_LocalFailure, CrocError, StoreError) as exc:
+            report = failure_code(exc)
+            self.job_errors[worker.job_id] = str(getattr(exc, "code", exc))
+        except OSError:
+            report = "NO_SPACE"
+        finally:
+            for assignment_id, _ in worker.batches:
+                if assignment_id not in committed:
+                    with suppress(StoreError, OSError):
+                        await self._store_work(self.store.abort_receive, assignment_id)
+            self.workers.pop(worker.assignment_id, None)
+            if report is not None:
+                await self._report_failure(worker.assignment_id, report)
+        if committed:
+            if finished:
+                self.job_errors.pop(worker.job_id, None)
+                await self._maybe_publish(worker.job_id)
+                await self._flush_job(worker.job_id)
+            self.wake()
+
+    async def _send_batches(self, worker: Worker) -> None:
+        report = None
+        held = ExitStack()
+        try:
+            job = await asyncio.to_thread(self.store.local_job, worker.job_id)
+            if job is None:
+                raise _LocalFailure("NO_SLOT")
+
+            def pin_all():
+                if job["role"] == "SOURCE":
+                    needed = sum(job["manifest"].batches[index].size for _, index in worker.batches)
+                    available = free_space(self.store.root)
+                    if available is not None and available < needed:
+                        raise _LocalFailure("NO_SPACE")
+                return [
+                    (self._batch(job, assignment_id, index),
+                     held.enter_context(self.store.tx_batch(worker.job_id, index, cancel_event=worker.cancel_event)))
+                    for assignment_id, index in worker.batches
+                ]
+            worker.phase = "sending"
+            items = await self._store_work(pin_all)
+            timeout = session_budget_ms(self.budgets[worker.link].adapter_timeout_ms, len(items)) / 1000
+            send = self.adapters(worker.link).send_batches(
+                items, worker.croc_code, timeout=timeout, lease_deadline=worker.lease_deadline,
+            )
+            await self._send_with_cancel(worker, send)
+            if self.job_errors.get(worker.job_id) in {"NO_SPACE", "CROC_RENDEZVOUS_UNREACHABLE"}:
+                self.job_errors.pop(worker.job_id)
+        except asyncio.CancelledError:
+            if not worker.cancel_event.is_set():
+                raise
+            report = "CORRUPT"
+        except (_LocalFailure, CrocError, StoreError) as exc:
+            report = failure_code(exc)
+            if isinstance(exc, CrocError) and exc.code == "CROC_RENDEZVOUS_UNREACHABLE":
+                self.job_errors[worker.job_id] = exc.code
+        except OSError as exc:
+            no_space = exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+            report = "NO_SPACE" if no_space else "TRANSPORT_TIMEOUT"
+        finally:
+            worker.phase = "awaiting_ack"
+            worker.croc_code = None
+            await self._store_work(held.close)
+        if report is not None:
+            if report == "NO_SPACE":
+                self.job_errors[worker.job_id] = report
+            await self._report_failure(worker.assignment_id, report)
+        self.wake()
+
+    @staticmethod
+    async def _send_with_cancel(worker: Worker, operation):
+        send = asyncio.create_task(operation)
+        try:
+            while not send.done():
+                await asyncio.wait({send}, timeout=0.2)
+                if worker.cancel_event.is_set() and not send.done():
+                    send.cancel()
+            await send
+        except asyncio.CancelledError:
+            if not send.done():
+                send.cancel()
+                with suppress(BaseException):
+                    await send
+            raise
+
     async def _receive(self, worker: Worker, job: dict) -> None:
         segment = job["manifest"].batches[worker.batch_id]
         committed = False
         report = None
         try:
             worker.phase = "preparing"
-            begin = asyncio.ensure_future(asyncio.to_thread(
-                self.store.begin_receive, worker.job_id, worker.batch_id, worker.assignment_id))
-            try:
-                staging = await asyncio.shield(begin)
-            except asyncio.CancelledError:
-                # The thread keeps running after a cancel. Wait for it so the abort below sees the
-                # attempt and releases its hold.
-                while not begin.done():
-                    with suppress(asyncio.CancelledError):
-                        await asyncio.wait({begin})
-                with suppress(Exception):
-                    begin.result()
-                raise
+            staging = await self._store_work(self.store.begin_receive, worker.job_id, worker.batch_id, worker.assignment_id)
             sent_at = self.clock()
             try:
                 ready = await self._call("POST", f"/v1/assignments/{worker.assignment_id}/ready",
@@ -530,12 +701,17 @@ class NodeAgent:
             timeout = self._check_budget(worker, segment.size)
             adapter = self.adapters(worker.link)
             worker.phase = "downloading"
-            await adapter.receive(
+            process = await adapter.receive(
                 staging, code, batch=Batch(UUID(worker.assignment_id), segment.size, segment.sha256),
                 timeout=timeout, lease_deadline=worker.lease_deadline,
             )
             worker.phase = "verifying"
-            await asyncio.to_thread(self.store.commit_receive, worker.assignment_id)
+            sample = getattr(process, "route_sample", None)
+            if ready.get("accepts_measurement") is True and sample is not None:
+                measurement = {"kind": sample.kind, "elapsed_ns": sample.elapsed_ns, "measured_at": process.stopped_at}
+                await asyncio.to_thread(self.store.commit_receive, worker.assignment_id, measurement=measurement)
+            else:
+                await asyncio.to_thread(self.store.commit_receive, worker.assignment_id)
             committed = True
         except asyncio.CancelledError:
             await asyncio.to_thread(self.store.abort_receive, worker.assignment_id, state="CANCELED")
@@ -575,28 +751,23 @@ class NodeAgent:
             adapter = self.adapters(worker.link)
             # Recheck after the store pinned the batch: preparing a source batch reads disk.
             timeout = self._check_budget(worker, segment.size)
-            send = asyncio.create_task(adapter.send(
-                path, worker.croc_code,
-                batch=Batch(UUID(worker.assignment_id), segment.size, segment.sha256),
-                timeout=timeout, lease_deadline=worker.lease_deadline,
-            ))
             try:
-                while not send.done():
-                    await asyncio.wait({send}, timeout=0.2)
-                    if worker.cancel_event.is_set() and not send.done():
-                        send.cancel()
-                await send
+                await self._send_with_cancel(worker, adapter.send(
+                    path, worker.croc_code,
+                    batch=Batch(UUID(worker.assignment_id), segment.size, segment.sha256),
+                    timeout=timeout, lease_deadline=worker.lease_deadline,
+                ))
+                if self.job_errors.get(worker.job_id) in {"NO_SPACE", "CROC_RENDEZVOUS_UNREACHABLE"}:
+                    self.job_errors.pop(worker.job_id)
             except asyncio.CancelledError:
-                if not send.done():
-                    send.cancel()
-                    with suppress(BaseException):
-                        await send
                 if worker.cancel_event.is_set():
                     report = "CORRUPT"
                 else:
                     raise
         except (_LocalFailure, CrocError, StoreError) as exc:
             report = failure_code(exc)
+            if isinstance(exc, CrocError) and exc.code == "CROC_RENDEZVOUS_UNREACHABLE":
+                self.job_errors[worker.job_id] = exc.code
         except OSError:
             report = "TRANSPORT_TIMEOUT"
         finally:
@@ -838,8 +1009,8 @@ class NodeAgent:
     async def _action(self, method: str, path: str, *, body: object = None, key: str | None = None):
         try:
             return await self._call(method, path, body=body, key=key)
-        except ControllerUnavailable:
-            raise AgentError("CONTROLLER_UNAVAILABLE", "Không gọi được controller.", 503) from None
+        except ControllerUnavailable as exc:
+            raise AgentError(exc.code, "Không gọi được controller.", 503) from None
         except ControllerError as exc:
             raise AgentError(exc.code, exc.message, exc.status if exc.status < 500 else 503) from None
 
@@ -1037,8 +1208,8 @@ class NodeAgent:
             raise AgentError("INVALID_REQUEST", status=400)
         try:
             response = await self._call("GET", f"/v1/offers/{offer_id}", raw=True)
-        except ControllerUnavailable:
-            raise AgentError("CONTROLLER_UNAVAILABLE", "Không gọi được controller.", 503) from None
+        except ControllerUnavailable as exc:
+            raise AgentError(exc.code, "Không gọi được controller.", 503) from None
         except ControllerError as exc:
             raise AgentError(exc.code, exc.message, exc.status if exc.status < 500 else 503) from None
         try:
@@ -1320,6 +1491,10 @@ class NodeAgent:
         if job["role"] == "TARGET":
             self._restore_no_space(job_id)
         error = self.job_errors.get(job_id)
+        if state == "OPEN" and connection == "controller_offline" and self.last_error == DerpUnavailable.code:
+            error = DerpUnavailable.code
+        elif state != "OPEN" and error == "CROC_RENDEZVOUS_UNREACHABLE":
+            error = None
         if job["role"] == "TARGET":
             proposal = (status.get("target") or {}).get("relay_proposal")
             extra["relay_proposal"] = proposal if job["consent"] == "ACCEPT" and state == "OPEN" else None

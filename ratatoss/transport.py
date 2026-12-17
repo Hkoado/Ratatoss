@@ -18,19 +18,20 @@ import time
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import Empty, SimpleQueue
 from typing import Literal, Protocol
 from uuid import UUID
 
 from ._croc_process import JobCleanup, start_croc_child
-from .lease_profile import evaluate_lease_budget
+from .lease_profile import MAX_SESSION_BATCHES, evaluate_lease_budget
 
 CROC_VERSION = "11.6.5"
 WINDOWS_X64_SHA256 = "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
 DARWIN_ARM64_SHA256 = "56d4c1845f2638217c6e8fe2464e3db19db518a0772b570aafbe61af0125a54b"
 # Croc built by packaging/croc-direct with the direct-only patches (#89).
-DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.1"
-DIRECT_ONLY_WINDOWS_X64_SHA256 = "cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944"
-DIRECT_ONLY_DARWIN_ARM64_SHA256 = "a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747"
+DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.4"
+DIRECT_ONLY_WINDOWS_X64_SHA256 = "96f2b923e502a5a78b661c02f9e4e9345a3a7a5618c08b1d9afc9432982a99fb"
+DIRECT_ONLY_DARWIN_ARM64_SHA256 = "ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5"
 # Reasons the direct-only profile reports for the target's UI (#9, ADR 0003).
 DIRECT_ONLY_REASONS = ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_UNAVAILABLE", "DIRECT_PATH_LOST",
                        "RELAY_PAYLOAD_DETECTED")
@@ -53,6 +54,12 @@ class TailcatSummary:
     direct_only: bool | None = None
 
 
+@dataclass(frozen=True)
+class RouteSample:
+    kind: Literal["lan", "wan", "relay"]
+    elapsed_ns: int
+
+
 class _PayloadProgress:
     """Extract only progress timestamps and a bounded Tailcat summary."""
 
@@ -62,6 +69,11 @@ class _PayloadProgress:
         rb"streams=([0-9]{1,3}) setup=[0-9.hmsu\xc2\xb5]{1,32} sent=([0-9]{1,20}) "
         rb"received=([0-9]{1,20})(?: derp_data_bytes=([0-9]{1,20}) "
         rb"relay_blocked_packets=([0-9]{1,20}) direct_only=(true|false))?(?=\s|$)"
+    )
+    _measurement = re.compile(rb"^Ratatoss RX measurement: kind=(lan|wan|relay) elapsed_ns=([0-9]{1,19})$")
+    _batch_done = re.compile(
+        rb"^Ratatoss RX batch: name=(batch-[0-9a-f]{32}\.bin) kind=(lan|wan|relay|unknown) "
+        rb"elapsed_ns=([0-9]{1,19}) direct_only=(true|false) derp_data_bytes=([0-9]{1,20})$"
     )
     _counters = re.compile(
         rb"\bTailcat relay counters: derp_data_bytes=([0-9]{1,20}) "
@@ -75,17 +87,42 @@ class _PayloadProgress:
         (re.compile(rb"\bTailcat [a-z ]{1,40} failed:"), "DIRECT_PATH_UNAVAILABLE"),
     )
 
-    def __init__(self, *, observe_progress: bool = True, observe_tailcat: bool = False):
+    def __init__(self, *, observe_progress: bool = True, observe_tailcat: bool = False,
+                 observe_measurement: bool = False, observe_batches: bool = False,
+                 rendezvous: str | None = None):
         self.observe_progress = observe_progress
         self.observe_tailcat = observe_tailcat
+        self.observe_measurement = observe_measurement
+        self.route_sample = None
+        self.completed = SimpleQueue() if observe_batches else None
         self.first = None
         self.last = None
         self.first_percent = None
         self.tailcat = None
         self.reason = None
         self.relay_payload_detected = False
+        self.rendezvous_marker = (f"could not connect to {rendezvous}:".encode("ascii")
+                                  if rendezvous is not None else None)
+        self.rendezvous_unreachable = False
 
     def feed(self, frame: bytes, observed: float, *, complete: bool = True):
+        if complete and self.rendezvous_marker and self.rendezvous_marker in frame:
+            # Croc can also report authentication/protocol errors in the same
+            # wrapper. Only a network dial failure supports this diagnosis.
+            detail = frame.split(self.rendezvous_marker, 1)[1]
+            if b"dial tcp " in detail or b"lookup " in detail:
+                self.rendezvous_unreachable = True
+        if self.completed is not None and complete and (record := self._batch_done.fullmatch(frame)):
+            kind, elapsed_ns = record[2].decode("ascii"), int(record[3])
+            sample = RouteSample(kind, elapsed_ns) if kind != "unknown" and 0 < elapsed_ns < 2**63 else None
+            derp_bytes = int(record[5])
+            self.relay_payload_detected |= derp_bytes > 0
+            policy_verified = record[4] == b"true" and derp_bytes == 0 and kind != "relay"
+            self.completed.put((record[1].decode("ascii"), sample, _utc_now(), policy_verified))
+        if self.observe_measurement and complete and (sample := self._measurement.fullmatch(frame)):
+            elapsed_ns = int(sample[2])
+            if 0 < elapsed_ns < 2**63:
+                self.route_sample = RouteSample(sample[1].decode("ascii"), elapsed_ns)
         if self.observe_tailcat and complete and (summary := self._summary.search(frame)):
             extended = summary[5] is not None
             self.tailcat = TailcatSummary(
@@ -222,6 +259,7 @@ class ProcessRun:
     sha256_done_monotonic: float | None = None
     first_progress_percent: int | None = None
     tailcat_summary: TailcatSummary | None = None
+    route_sample: RouteSample | None = None
 
 
 class CrocError(RuntimeError):
@@ -309,11 +347,12 @@ class CrocAdapter:
     RX delivers a verified file into caller staging for a separate store commit.
     """
 
-    def __init__(self, executable: Path, root: Path, relay: RelayProfile, *, observe_payload=False):
+    def __init__(self, executable: Path, root: Path, relay: RelayProfile, *, observe_payload=False, measure_route=False):
         self.executable = executable
         self.root = root
         self.relay = relay
         self.observe_payload = observe_payload
+        self.measure_route = measure_route
         try:
             _check_path(root, directory=True)
         except OSError as exc:
@@ -322,10 +361,11 @@ class CrocAdapter:
 
     def _expected_binary(self) -> tuple[str, str, tuple[str, ...]]:
         """Return the pinned digest, version and extra flags for this profile."""
-        if self.relay.direct_only:
+        if self.relay.direct_only or self.measure_route:
             if not (digest := direct_only_sha256()):
                 raise CrocError("CROC_DIRECT_ONLY_NOT_PINNED")
-            return digest, DIRECT_ONLY_VERSION, ("--direct-only",)
+            flags = ("--direct-only", "--ratatoss-measure", "--ratatoss-multi") if self.measure_route else ("--direct-only",)
+            return digest, DIRECT_ONLY_VERSION, flags
         return DARWIN_ARM64_SHA256 if _macos_arm64() else WINDOWS_X64_SHA256, CROC_VERSION, ()
 
     def _verify_binary(self) -> None:
@@ -360,7 +400,8 @@ class CrocAdapter:
         except (OSError, subprocess.TimeoutExpired):
             raise CrocError("CROC_PROBE_FAILED") from None
 
-    def argv(self, role: str, batch: Batch) -> list[str]:
+    def argv(self, role: str, batch: Batch | tuple[Batch, ...]) -> list[str]:
+        grouped = isinstance(batch, tuple)
         common = [str(self.executable), *COMMON_FLAGS]
         if self.relay.no_compress:
             common.append("--no-compress")
@@ -368,9 +409,14 @@ class CrocAdapter:
             common.append("--debug")
         if self.relay.direct_only:
             common.append("--direct-only")
+        if grouped:
+            common.append("--ratatoss-multi")
+        if role == "rx" and self.measure_route:
+            common.append("--ratatoss-measure")
         common.extend(("--relay", self.relay.endpoint))
         if role == "tx":
-            return [*common, "send", "--no-local", "--transport", self.relay.transport, batch.filename]
+            return [*common, "send", "--no-local", "--transport", self.relay.transport,
+                    "batches" if grouped else batch.filename]
         return [*common, "--yes"]
 
     async def send(
@@ -388,6 +434,123 @@ class CrocAdapter:
         return await self._transfer(
             "rx", destination, session_code, batch, timeout, lease_deadline, remaining_setup_ms,
         )
+
+    async def send_batches(self, items, session_code, *, timeout, lease_deadline):
+        return await self._transfer_batches("tx", items, session_code, timeout, lease_deadline)
+
+    async def receive_batches(self, items, session_code, *, timeout, lease_deadline, on_received):
+        return await self._transfer_batches("rx", items, session_code, timeout, lease_deadline, on_received)
+
+    async def _transfer_batches(self, role, items, session_code, timeout, lease_deadline, on_received=None):
+        batches = tuple(batch for batch, _ in items)
+        paths = {batch.filename: (batch, path) for batch, path in items}
+        if not 2 <= len(batches) <= MAX_SESSION_BATCHES or len(paths) != len(batches):
+            raise ValueError("Expected a bounded group of distinct batch assignments")
+        if not session_code or "\0" in session_code:
+            raise ValueError("Expected the authorization's Croc session code")
+        if not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(lease_deadline):
+            raise ValueError("Expected finite transfer deadlines and a positive timeout")
+        adapter_deadline = time.monotonic() + timeout
+        deadline = min(adapter_deadline, lease_deadline)
+        self._check_group_budget(batches, adapter_deadline, lease_deadline)
+        try:
+            work = self._reserve(role, batches[0])
+        except OSError as exc:
+            raise self._io_error(exc) from None
+        stage = work / "data"
+        payloads = stage / "batches"
+        completed = set()
+        failure = None
+
+        async def checkpoint(name, sample, stopped_at):
+            if name in completed:
+                return
+            try:
+                batch, destination = paths[name]
+            except KeyError:
+                raise CrocError("CORRUPT") from None
+            # Croc owns the live receive directory and may reopen a file on
+            # restart. Verify a separate inode before handing it to the store.
+            snapshot = work / name
+            await self._file_work(self._checkpoint_file, payloads / name, snapshot, destination, batch)
+            await on_received(batch, sample, stopped_at, policy_verified=True)
+            completed.add(name)
+
+        try:
+            stage.mkdir(mode=0o700)
+            if role == "tx":
+                payloads.mkdir(mode=0o700)
+            env = child_environment(work) | {"CROC_SECRET": session_code}
+            if self.relay.password is not None:
+                env["CROC_PASS"] = self.relay.password
+            await self._file_work(self._stage_batch_files, role, items, stage, payloads)
+            self._check_group_budget(batches, adapter_deadline, lease_deadline)
+            process = await self._run(role, batches, stage, env, deadline,
+                                      on_complete=checkpoint if role == "rx" else None,
+                                      idle_timeout=timeout / len(batches))
+            if role == "rx":
+                for batch in batches:
+                    await checkpoint(batch.filename, None, process.stopped_at)
+            return process
+        except OSError as exc:
+            failure = self._io_error(exc)
+            raise failure from None
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if not isinstance(failure, CrocError) or failure.code != "PROCESS_CLEANUP_FAILED":
+                try:
+                    await self._file_work(self._cleanup_staging, work, quarantine=False)
+                except OSError:
+                    if isinstance(failure, CrocError):
+                        failure.staging_cleanup_pending = True
+                    elif failure is None:
+                        raise CrocError("STAGING_CLEANUP_FAILED") from None
+
+    def _stage_batch_files(self, role, items, stage, payloads):
+        filesystem = stage.stat().st_dev
+        for batch, path in items:
+            if role == "tx":
+                if _check_path(path, directory=False).st_size != batch.size:
+                    raise CrocError("CORRUPT")
+                payload = payloads / batch.filename
+                pinned = True
+                try:
+                    os.link(path, payload)
+                except OSError as exc:
+                    if exc.errno != errno.EXDEV:
+                        raise
+                    shutil.copyfile(path, payload)
+                    pinned = False
+                self._check_payload(payload, batch, pinned=pinned)
+            elif _check_path(path.parent, directory=True).st_dev != filesystem:
+                raise CrocError("STAGING_FILESYSTEM_MISMATCH")
+            elif os.path.lexists(path):
+                raise CrocError("DESTINATION_EXISTS")
+
+    def _checkpoint_file(self, source, snapshot, destination, batch):
+        size = _check_path(source, directory=False).st_size
+        if size != batch.size:
+            raise CrocError("CORRUPT")
+        shutil.copyfile(source, snapshot)
+        self._check_payload(snapshot, batch)
+        os.link(snapshot, destination)
+        snapshot.unlink()
+
+    def _check_group_budget(self, batches, adapter_deadline, lease_deadline):
+        now = time.monotonic()
+        budget = evaluate_lease_budget(
+            batch_bytes=sum(batch.size for batch in batches),
+            min_goodput_bps=self.relay.min_goodput_bps,
+            remaining_lease_ms=_remaining_ms(lease_deadline, now),
+            remaining_adapter_ms=_remaining_ms(adapter_deadline, now),
+            remaining_setup_ms=self.relay.setup_ms,
+            verify_commit_ms=self.relay.verify_commit_ms * len(batches),
+            margin_ms=self.relay.margin_ms,
+        )
+        if not budget.fits:
+            raise CrocError("INSUFFICIENT_LEASE_BUDGET")
 
     async def _transfer(self, role, path, session_code, batch, timeout, lease_deadline, remaining_setup_ms):
         if not math.isfinite(timeout) or timeout <= 0 or not math.isfinite(lease_deadline):
@@ -471,19 +634,22 @@ class CrocAdapter:
             with payload.open("r+b") as stream:
                 os.fsync(stream.fileno())
 
-        verification = asyncio.create_task(asyncio.to_thread(verify_and_flush))
+        await self._file_work(verify_and_flush)
+
+    @staticmethod
+    async def _file_work(operation, *args, **kwargs):
+        task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
         try:
-            return await asyncio.shield(verification)
+            return await asyncio.shield(task)
         except asyncio.CancelledError:
-            # Even repeated cancellation must leave staging owned until the file
-            # has been closed by the worker.
-            while not verification.done():
+            # Hold staging until the file operation closes all handles.
+            while not task.done():
                 try:
-                    await asyncio.wait((verification,))
+                    await asyncio.wait({task})
                 except asyncio.CancelledError:
                     continue
-            if not verification.cancelled():
-                verification.exception()
+            if not task.cancelled():
+                task.exception()
             raise
 
     @staticmethod
@@ -531,16 +697,32 @@ class CrocAdapter:
             raise CrocError("INSUFFICIENT_LEASE_BUDGET")
 
     @staticmethod
-    def _check_payload(path, batch):
+    def _check_payload(path, batch, *, pinned=False):
         try:
             info = _check_path(path, directory=False)
         except (FileNotFoundError, CrocError):
             raise CrocError("CORRUPT") from None
-        if info.st_nlink != 1 or info.st_size != batch.size or sha256_file(path) != batch.sha256:
+        if (not pinned and info.st_nlink != 1) or info.st_size != batch.size or sha256_file(path) != batch.sha256:
             raise CrocError("CORRUPT")
 
     @staticmethod
-    def _check_receive_directory(stage, batch, *, running=False):
+    def _check_receive_directory(stage, batch, *, running=False, failed=False):
+        grouped = isinstance(batch, tuple)
+        batches = batch if grouped else (batch,)
+        if grouped:
+            for entry in stage.iterdir():
+                if entry.name == "batches" or running and re.fullmatch(r"\.croc-bundle-probe-[0-9a-f]{24}", entry.name):
+                    try:
+                        _check_path(entry, directory=True)
+                    except FileNotFoundError:
+                        continue
+                else:
+                    raise CrocError("CORRUPT")
+            stage = stage / "batches"
+            if not stage.exists() and (running or failed):
+                return
+            _check_path(stage, directory=True)
+        by_name = {item.filename: item for item in batches}
         for path in stage.iterdir():
             # v11.6.5 briefly probes hardlinks in these directories on receive.
             if running and re.fullmatch(r"\.croc-bundle-probe-[0-9a-f]{24}", path.name):
@@ -549,40 +731,56 @@ class CrocAdapter:
                 except FileNotFoundError:
                     pass
                 continue
-            if path.name != batch.filename:
+            expected = by_name.get(path.name)
+            if expected is None:
                 raise CrocError("CORRUPT")
             try:
                 info = _check_path(path, directory=False)
             except FileNotFoundError:
                 continue
             # Windows may omit the link count while Croc holds the write handle.
-            if info.st_nlink > 1 or info.st_size > batch.size:
+            if info.st_nlink > 1 or info.st_size > expected.size:
                 raise CrocError("CORRUPT")
 
-    async def _run(self, role, batch, stage, env, deadline):
+    async def _run(self, role, batch, stage, env, deadline, *, on_complete=None, idle_timeout=None):
         started = time.monotonic()
         started_at = _utc_now()
         observe_progress = role == "rx" and self.observe_payload
         observe_tailcat = self.relay.transport != "relay"
-        output = _PayloadProgress(observe_progress=observe_progress, observe_tailcat=observe_tailcat)
+        observe_measurement = role == "rx" and self.measure_route
+        output = _PayloadProgress(observe_progress=observe_progress, observe_tailcat=observe_tailcat,
+                                  observe_measurement=observe_measurement, observe_batches=on_complete is not None,
+                                  rendezvous=self.relay.endpoint)
+
+        last_checkpoint = started
+
+        async def drain_batches():
+            nonlocal last_checkpoint
+            if on_complete is None:
+                return
+            if self.relay.direct_only and output.relay_payload_detected:
+                raise CrocError("RELAY_PAYLOAD_DETECTED")
+            while True:
+                try:
+                    name, sample, observed_at, policy_verified = output.completed.get_nowait()
+                except Empty:
+                    return
+                if not self.relay.direct_only or policy_verified:
+                    await on_complete(name, sample, observed_at)
+                last_checkpoint = time.monotonic()
+
         reader = None
         try:
             argv = self.argv(role, batch)
-            if not (observe_progress or observe_tailcat):
-                child = start_croc_child(argv, cwd=stage, env=env)
-            else:
-                read_fd, write_fd = os.pipe()
-                try:
-                    with os.fdopen(write_fd, "wb", buffering=0) as pipe:
-                        handles = {"stderr": pipe}
-                        if observe_tailcat:
-                            handles["stdout"] = pipe
-                        child = start_croc_child(argv, cwd=stage, env=env, **handles)
-                except BaseException:
-                    os.close(read_fd)
-                    raise
-                reader = threading.Thread(target=output.drain, args=(read_fd,), daemon=True)
-                reader.start()
+            read_fd, write_fd = os.pipe()
+            try:
+                with os.fdopen(write_fd, "wb", buffering=0) as pipe:
+                    child = start_croc_child(argv, cwd=stage, env=env, stdout=pipe, stderr=pipe)
+            except BaseException:
+                os.close(read_fd)
+                raise
+            reader = threading.Thread(target=output.drain, args=(read_fd,), daemon=True)
+            reader.start()
         except OSError:
             raise CrocError("CROC_SPAWN_FAILED") from None
         exit_code = None
@@ -591,9 +789,13 @@ class CrocAdapter:
             while time.monotonic() < deadline:
                 exit_code = child.poll()
                 if role == "rx":
-                    self._check_receive_directory(stage, batch, running=exit_code is None)
+                    self._check_receive_directory(stage, batch, running=exit_code is None,
+                                                  failed=exit_code not in (None, 0))
                 if exit_code is not None:
                     break
+                await drain_batches()
+                if on_complete is not None and idle_timeout is not None and time.monotonic() >= last_checkpoint + idle_timeout:
+                    raise CrocError("TRANSPORT_TIMEOUT")
                 await asyncio.sleep(min(0.025, max(0, deadline - time.monotonic())))
             if exit_code is None:
                 error = CrocError("TRANSPORT_TIMEOUT")
@@ -609,15 +811,21 @@ class CrocAdapter:
             finally:
                 if reader is not None:
                     reader.join(timeout=1)
+        if not self.relay.direct_only or not output.relay_payload_detected:
+            await drain_batches()
         result = ProcessRun(
             child.pid, started_at, _utc_now(), started, time.monotonic(), deadline, cleanup.exit_code, cleanup,
             first_byte_monotonic=output.first,
             last_byte_monotonic=output.last,
             first_progress_percent=output.first_percent,
             tailcat_summary=output.tailcat,
+            route_sample=output.route_sample,
         )
         if self.relay.direct_only:
             error = self._direct_only_outcome(error, output)
+        if (error is not None and error.code in ("CROC_EXIT_NONZERO", "TRANSPORT_TIMEOUT")
+                and output.rendezvous_unreachable):
+            error = CrocError("CROC_RENDEZVOUS_UNREACHABLE")
         if error:
             error.process = result
             raise error

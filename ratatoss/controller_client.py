@@ -45,6 +45,18 @@ def parse_retry_after(value: str | None) -> int | None:
 class ControllerUnavailable(RuntimeError):
     """The controller could not be reached or returned an unreadable response."""
 
+    code = "CONTROLLER_UNAVAILABLE"
+
+
+class ControllerConnectionUnavailable(ControllerUnavailable):
+    """The HTTP connection failed before a complete response arrived."""
+
+
+class DerpUnavailable(ControllerUnavailable):
+    """The pinned DERP region could not be reached during a control failure."""
+
+    code = "DERP_UNREACHABLE"
+
 
 class ControllerError(RuntimeError):
     """The controller answered with an HTTP error."""
@@ -116,6 +128,8 @@ class ControllerClient:
     def request(self, method: str, path: str, *, body: object = None, key: str | None = None,
                 auth: bool = True, job_scope: str | None = None) -> Response:
         headers = {"Accept": "application/json"}
+        if path == "/v1/devices/me/heartbeat":
+            headers["X-Ratatoss-Batch-Sessions"] = "1"
         if job_scope is not None:
             headers["X-Ratatoss-Job"] = job_scope
         if auth:
@@ -139,7 +153,7 @@ class ControllerClient:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             retry_after = response.getheader("Retry-After")
         except (OSError, http.client.HTTPException) as exc:
-            raise ControllerUnavailable(type(exc).__name__) from None
+            raise ControllerConnectionUnavailable(type(exc).__name__) from None
         finally:
             connection.close()
         if len(raw) > MAX_RESPONSE_BYTES:

@@ -11,7 +11,7 @@ from .settings import local_absolute_path
 
 Role = Literal["node", "controller"]
 NODE_DATABASE_NAME = "node.sqlite3"
-SCHEMA_VERSIONS = {"node": 4, "controller": 2}
+SCHEMA_VERSIONS = {"node": 4, "controller": 4}
 BUSY_TIMEOUT_MS = 5000
 # Controller schema 2 adds the table below. Keep it identical to spec/db/controller.sql.
 RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
@@ -19,6 +19,16 @@ RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
     relay_profile TEXT NOT NULL CHECK (length(relay_profile) > 0),
     confirmed_at_ms INTEGER NOT NULL,
     PRIMARY KEY (offer_id, relay_profile)
+) STRICT"""
+# Controller schema 3 adds route measurements. Keep it identical to spec/db/controller.sql.
+ROUTE_MEASUREMENTS_DDL = """CREATE TABLE route_measurements (
+    source_device_id TEXT NOT NULL REFERENCES devices(device_id),
+    target_device_id TEXT NOT NULL REFERENCES devices(device_id),
+    kind TEXT NOT NULL CHECK (kind IN ('lan','wan','relay')),
+    measured_at_ms INTEGER NOT NULL CHECK (measured_at_ms >= 0),
+    goodput_bps INTEGER NOT NULL CHECK (goodput_bps > 0),
+    PRIMARY KEY (source_device_id, target_device_id, kind),
+    CHECK (source_device_id <> target_device_id)
 ) STRICT"""
 # Node schema 3 adds the local pair store (ADR 0004). Keep it identical to spec/db/node.sql.
 NODE_PAIRS_DDL = """CREATE TABLE pairs (
@@ -136,8 +146,14 @@ def open_database(path: Path, role: Role) -> sqlite3.Connection:
                 for statement in _schema_statements(role):
                     connection.execute(statement)
                 connection.execute(f"PRAGMA application_id = {application_id}")
-            elif role == "controller" and version == 1:
-                connection.execute(RELAY_CONSENTS_DDL)
+            elif role == "controller" and version < target_version:
+                if version < 2:
+                    connection.execute(RELAY_CONSENTS_DDL)
+                if version < 3:
+                    connection.execute(ROUTE_MEASUREMENTS_DDL)
+                if version < 4:
+                    connection.execute("ALTER TABLE assignments ADD COLUMN session_id TEXT REFERENCES assignments(assignment_id)")
+                    connection.execute("CREATE INDEX assignments_session ON assignments(session_id) WHERE session_id IS NOT NULL")
             elif role == "node" and version < target_version:
                 if version < 2:
                     connection.execute(

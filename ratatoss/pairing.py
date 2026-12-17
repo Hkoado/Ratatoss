@@ -75,6 +75,7 @@ MESSAGES = {
     "PAIRING_BUSY": "Đang có một phiên ghép khác. Hãy hoàn tất hoặc hủy phiên đó trước.",
     "PAIRING_NOT_FOUND": "Không có phiên ghép nào đang chờ xác nhận.",
     "PAIRING_UNAVAILABLE": "Chưa ghép được lúc này: không mở được kênh điều khiển hoặc Croc. Kiểm tra mạng rồi thử lại.",
+    "DERP_UNREACHABLE": "Không tới được máy chủ trung gian DERP. Kiểm tra kết nối rồi thử lại.",
     "SELF_PAIR": "Không thể ghép thiết bị với chính nó.",
     "ALREADY_PAIRED": "Hai thiết bị này đã được ghép.",
     "KEY_CONFLICT": "Khóa của thiết bị kia đã gắn với một thiết bị khác.",
@@ -315,6 +316,7 @@ class LinkHost:
         self.expected_sha256 = expected_sha256
         self._sidecar = None
         self._lock = threading.Lock()
+        self._derp_retry_at = 0.0
 
     def get(self):
         from .link import LinkSidecar, ensure_derp_home_region
@@ -323,13 +325,24 @@ class LinkHost:
             if self._sidecar is not None and self._sidecar.process is not None \
                     and self._sidecar.process.poll() is None:
                 return self._sidecar
+            if time.monotonic() < self._derp_retry_at:
+                raise PairingError("DERP_UNREACHABLE", 503)
+            sidecar = None
             try:
                 self.identity = ensure_derp_home_region(self.data_dir, self.identity, self.executable,
                                                         expected_sha256=self.expected_sha256)
                 sidecar = LinkSidecar(self.executable, self.identity, self.data_dir,
                                       expected_sha256=self.expected_sha256)
                 sidecar.start()
-            except (LinkError, OSError, TimeoutError):
+            except LinkError as exc:
+                if str(exc) == "LINK_REGION_UNAVAILABLE" or (
+                    sidecar is not None and str(exc) in ("LINK_START_FAILED", "LINK_START_TIMEOUT")
+                    and sidecar.derp_unreachable(self.identity.derp_home_region)
+                ):
+                    self._derp_retry_at = time.monotonic() + 5
+                    raise PairingError("DERP_UNREACHABLE", 503) from None
+                raise PairingError("PAIRING_UNAVAILABLE", 503) from None
+            except (OSError, TimeoutError):
                 raise PairingError("PAIRING_UNAVAILABLE", 503) from None
             self._sidecar = sidecar
             return sidecar

@@ -93,6 +93,23 @@ class StagedUploadTests(unittest.TestCase):
     def import_upload(self, upload):
         return self.store.import_source(self.job_id, self.device_id, upload, max_bytes=1024)
 
+    def test_restart_removes_current_and_legacy_upload_staging(self):
+        # A crashed process closes its store lock without cleaning its upload.
+        pending = [
+            self.store.root / ".upload-legacy",
+            self.store.jobs / ".upload-current",
+        ]
+        for directory in pending:
+            directory.mkdir()
+            (directory / "fixture.bin").write_bytes(b"interrupted upload")
+        keep = self.store.jobs / "unrelated"
+        keep.mkdir()
+        self.store.close()
+
+        with NodeStore(self.root / "store"):
+            self.assertTrue(all(not directory.exists() for directory in pending))
+            self.assertTrue(keep.is_dir())
+
     def test_only_active_store_uploads_can_be_adopted(self):
         external = self.root / "user.bin"
         external.write_bytes(b"user data")

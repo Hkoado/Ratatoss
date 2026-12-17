@@ -79,11 +79,13 @@ export function transferFlowView(job, { fresh = false } = {}) {
       .map(({ link, assignments }) => {
         const offline = [link.from, link.to].some((id) => byId.get(id)?.connection === "offline");
         const live = assignments.some(active);
+        const measuredLan = link.kind === "lan" && link.measured_at != null;
+        const kind = { lan: "LAN", wan: "WAN", relay: "Relay" }[link.kind] ?? null;
         return {
           from: positions.get(link.from), to: positions.get(link.to), fromName: nodeNames.get(link.from),
-          toName: nodeNames.get(link.to), kind: { lan: "LAN", wan: "WAN", relay: "Relay" }[link.kind] ?? null,
-          link: { lan: "LAN", wan: "WAN", relay: "Relay" }[link.kind] ?? "Loại đường chưa đo",
-          status: offline ? "error" : live ? "active" : link.kind === "lan" && link.measured_at != null ? "lan" : "candidate",
+          toName: nodeNames.get(link.to), kind,
+          link: measuredLan ? edgeStatus.lan : kind ?? "Loại đường chưa đo",
+          status: offline ? "error" : live ? "active" : measuredLan ? "lan" : "candidate",
           batches: assignments.map((entry) => entry.batch_index + 1), animate: live,
           goodput: link.goodput_bps == null ? "Goodput chưa đo" : "Goodput " + format.format(link.goodput_bps) + " bit/s",
         };
@@ -534,7 +536,7 @@ export function mountTransferFlow({ sample = null } = {}) {
     const routeList = element("ul", "flow-routes");
     routeList.setAttribute("aria-label", "Các tuyến của lượt truyền");
     for (const route of job.routes) {
-      const linkLabel = route.status === "lan" ? edgeStatus.lan : route.link + " · " + edgeStatus[route.status];
+      const linkLabel = route.status === "lan" ? route.link : route.link + " · " + edgeStatus[route.status];
       const text = route.fromName + " → " + route.toName + " · " + linkLabel
         + (route.batches.length ? " · Batch " + route.batches.join(", ") : "")
         + " · " + route.goodput;
