@@ -229,6 +229,46 @@ class EmbeddedPlarsRoundTwoTests(Fixture):
         self.write_profile(PROFILE + RELAY_PROFILE)
         self.assertIn("relay", self.runtime(relay=True).config.schedule.relay_links)
 
+    def test_swarm_profile_keeps_grouped_sessions_over_http(self):
+        # A profile copied before #154 must not drop back to one batch per Croc session.
+        self.write_profile(PROFILE)
+        self.pair_managers(self.b)
+        _, source = self.loopback()
+        job, _ = self.make_job(source, [self.b])
+        job_id = job["job_id"]
+        target, _ = self.accept(source, job, self.b, forward=True)
+        self.touch(source, job_id, [0, 1], scoped=False)
+        self.touch(target, job_id, [])
+        offered, = wait_for(lambda: self.assignments(target, job_id))
+        self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1])
+
+    def test_adaptive_sessions_default_follows_mode(self):
+        profiles = profiles_for({"direct": BUDGET})
+        path = self.a.data_dir / "embedded-plars.toml"
+        for mode, expected in (("swarm", True), ("direct", False), ("gateway", False)):
+            with self.subTest(mode=mode):
+                self.write_profile(PROFILE.replace('mode = "swarm"', f'mode = "{mode}"'))
+                policy = load_embedded_plars(path, profiles, self.a.identity.device_id)[2]
+                self.assertIs(policy.adaptive_sessions, expected)
+        self.write_profile(PROFILE.replace('mode = "swarm"', 'mode = "swarm"\nadaptive_sessions = false'))
+        policy = load_embedded_plars(path, profiles, self.a.identity.device_id)[2]
+        self.assertIs(policy.adaptive_sessions, False)
+
+    def test_adaptive_sessions_outside_swarm_or_not_boolean_falls_back(self):
+        # Measured forwarding would move work off the origin in a fixed direct or
+        # gateway baseline, so only swarm may enable it.
+        for setting, error in (
+                ('mode = "direct"\nadaptive_sessions = true', "swarm"),
+                ('mode = "gateway"\nadaptive_sessions = true', "swarm"),
+                ('mode = "swarm"\nadaptive_sessions = "yes"', "true or false"),
+        ):
+            with self.subTest(setting=setting):
+                self.write_profile(PROFILE.replace('mode = "swarm"', setting))
+                with self.assertLogs("ratatoss.embedded_controller", logging.WARNING) as logs:
+                    runtime = self.runtime()
+                self.assertIsNone(runtime.config.plars)
+                self.assertIn(error, "\n".join(logs.output))
+
     # The wheel smoke runs a copy of tests/ outside the checkout; GITHUB_WORKSPACE names it.
     EXAMPLE = (Path(os.environ.get("GITHUB_WORKSPACE") or Path(__file__).resolve().parents[1])
                / "spec" / "operations" / "embedded-plars.example.toml")
@@ -241,3 +281,4 @@ class EmbeddedPlarsRoundTwoTests(Fixture):
         runtime = self.runtime(relay=True)
         self.assertIsNotNone(runtime.config.plars)
         self.assertEqual(runtime.config.plars.decision_log.parent, self.a.data_dir.resolve())
+        self.assertIs(runtime.config.plars.adaptive_sessions, True)

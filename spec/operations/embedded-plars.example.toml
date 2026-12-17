@@ -2,8 +2,9 @@
 #
 # Cách dùng: sao chép thành "embedded-plars.toml" trong thư mục dữ liệu Node
 # (Windows mặc định: %LOCALAPPDATA%\Ratatoss\), sửa số theo đo hoặc cấu hình đã khóa
-# cho ca thử, rồi khởi động lại ứng dụng. Không có tệp thì dùng lịch cố định
-# (status "scheduler" = "fixed"). Tệp sai thì ứng dụng ghi cảnh báo và quay về lịch cố định.
+# cho ca thử, rồi khởi động lại ứng dụng. Không có tệp thì bản cài tự bật PLARS với giá trị
+# an toàn và số đo theo cặp, nên chỉ cần tệp này khi phải khóa cấu hình cho ca đo.
+# Tệp sai thì ứng dụng ghi cảnh báo và quay về lịch cố định (status "scheduler" = "fixed").
 #
 # Nguồn: ADR 0002, ADR 0003; mã nạp ở ratatoss/controller/config.py load_embedded_plars.
 # Mọi khóa đều bắt buộc trừ khi ghi "tùy chọn". Khóa lạ bị từ chối.
@@ -20,6 +21,9 @@ min_gain_permille = 100          # lợi ích tối thiểu tương đối (ph�
 decision_log = "plars.jsonl"     # tên tệp .jsonl hoặc "logs/<tên>.jsonl" trong thư mục dữ liệu; cấm tuyệt đối, "..", NUL, liên kết
 mode = "swarm"                   # direct | gateway | swarm ("auto" bị từ chối: chưa có nguồn mẫu)
 # min_samples = 3                # tùy chọn; khóa "samples" không được dùng ở chế độ nhúng
+# adaptive_sessions = true       # tùy chọn; mặc định true với swarm, false với direct và gateway.
+#                                # true: gom batch liền kề vào một phiên Croc và ưu tiên peer có số đo
+#                                # nhanh hơn. Chỉ swarm được bật; direct hoặc gateway kèm true bị từ chối.
 
 [plars.bottlenecks]              # tài nguyên dùng chung, đơn vị bit/s (VÍ DỤ, không phải số đo)
 uplink = 8000000
