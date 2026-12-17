@@ -8,6 +8,7 @@ import sys
 import time
 from dataclasses import replace
 from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
 from uuid import uuid4
 
 from ratatoss.controller.common import HEARTBEAT_TIMEOUT_MS
@@ -15,6 +16,7 @@ from ratatoss.controller_client import ControllerError, ControllerUnavailable
 from ratatoss.job_roster import CredentialPackage, Member, Roster, secret_digest
 from ratatoss.paired_node import CONTROLLER_IDLE_S, PairedNode, TargetClient
 from ratatoss.store import NodeStore
+from ratatoss.transport import _PayloadProgress
 from test_node_agent import BUDGET, Browser, FakeCroc, NodeServer, wait
 from test_pairing import Fixture, wait_for
 
@@ -46,7 +48,19 @@ class PairedTransferTests(Fixture):
         async def offer(node):
             return next((offer for offer in (await node.snapshot())["offers"] if offer["state"] == "PENDING"), None)
 
-        async def transfer(sender, receiver, name, *, unpair=False):
+        async def transfer(sender, receiver, name, kind, *, unpair=False):
+            receive = receiver.adapters("direct").receive
+
+            async def measured_receive(*args, **kwargs):
+                await receive(*args, **kwargs)
+                output = _PayloadProgress(observe_progress=False, observe_measurement=True)
+                output.feed(f"Ratatoss RX measurement: kind={kind} elapsed_ns=2000000000".encode(), 1.0)
+                return SimpleNamespace(route_sample=output.route_sample,
+                                       stopped_at="2026-12-17T07:00:00.000Z")
+
+            original_adapter = receiver.adapters
+            receiver.adapters = lambda profile: SimpleNamespace(receive=measured_receive,
+                                                                 send=original_adapter(profile).send)
             send_allowed = asyncio.Event()
             if unpair:
                 original = sender.source.adapters("direct")
@@ -106,6 +120,11 @@ class PairedTransferTests(Fixture):
                              hashlib.sha256(raw).digest())
             flow = sender.source.statuses[job_id]["transfer_flow"]
             self.assertEqual(flow["assignments"], [])
+            self.assertEqual(flow["links"], [{
+                "from": sender.pairing.identity.device_id, "to": receiver.pairing.identity.device_id,
+                "kind": kind, "goodput_bps": len(raw) * 4, "measured_at": "2026-12-17T07:00:00.000Z",
+            }])
+            receiver.adapters = original_adapter
             self.assertTrue(any(event["kind"] == "FILE_VERIFIED" for event in flow["events"]))
             self.assertEqual(next(item for item in flow["nodes"] if item["role"] == "TARGET")["held_batches"], [0])
 
@@ -113,8 +132,8 @@ class PairedTransferTests(Fixture):
             await a.start()
             await b.start()
             try:
-                await transfer(b, a, "from-b.txt")
-                await transfer(a, b, "from-a.txt", unpair=True)
+                await transfer(b, a, "from-b.txt", "lan")
+                await transfer(a, b, "from-a.txt", "wan", unpair=True)
                 self.assertEqual(croc.spawns["A", "TX"], 1)
                 self.assertEqual(croc.spawns["B", "TX"], 1)
             finally:

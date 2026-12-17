@@ -102,12 +102,16 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
             stdout.write(
                 b"connect to [2001:db8::1]:9009 for test-session-code\r\n"
                 b"Tailcat transport summary: path=direct streams=8 setup=5ms sent=0 received=1234\n"
+                b"Ratatoss RX measurement: kind=lan elapsed_ns=2000000000\n"
             )
             return FakeChild(0)
 
         with patch("ratatoss.transport.start_croc_child", side_effect=receive_with_output):
-            result = await self.receive(self.adapter())
+            adapter = self.adapter()
+            adapter.measure_route = True
+            result = await self.receive(adapter)
         summary = result.tailcat_summary
+        self.assertEqual((result.route_sample.kind, result.route_sample.elapsed_ns), ("lan", 2_000_000_000))
         self.assertEqual((summary.path, summary.streams, summary.sent, summary.received), ("direct", 8, 0, 1234))
         self.assertNotIn("test-session-code", repr(result))
         self.assertNotIn("2001:db8", repr(result))
@@ -162,7 +166,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                 adapter._expected_binary()
         with patch("ratatoss.transport.DIRECT_ONLY_WINDOWS_X64_SHA256", "a" * 64):
             self.assertEqual(adapter._expected_binary(),
-                             ("a" * 64, "11.6.5-ratatoss.direct.1", ("--direct-only",)))
+                             ("a" * 64, "11.6.5-ratatoss.direct.2", ("--direct-only",)))
         self.profile = replace(self.profile, direct_only=False)
         self.assertEqual(self.adapter()._expected_binary(), (WINDOWS_X64_SHA256, "11.6.5", ()))
 
@@ -171,7 +175,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_macos_pins_both_croc_builds(self, _machine):
         self.profile = self.direct_profile()
         self.assertEqual(self.adapter()._expected_binary(),
-                         (DIRECT_ONLY_DARWIN_ARM64_SHA256, "11.6.5-ratatoss.direct.1", ("--direct-only",)))
+                         (DIRECT_ONLY_DARWIN_ARM64_SHA256, "11.6.5-ratatoss.direct.2", ("--direct-only",)))
         self.profile = replace(self.profile, direct_only=False)
         self.assertEqual(self.adapter()._expected_binary(), (DARWIN_ARM64_SHA256, "11.6.5", ()))
 

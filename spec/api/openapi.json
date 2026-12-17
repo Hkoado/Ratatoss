@@ -3099,6 +3099,10 @@
           },
           "croc_code": {
             "$ref": "#/components/schemas/CrocCode"
+          },
+          "accepts_measurement": {
+            "type": "boolean",
+            "description": "The controller accepts an optional receiver measurement in the ACK."
           }
         },
         "required": [
@@ -3122,6 +3126,35 @@
         "properties": {
           "batch_sha256": {
             "$ref": "#/components/schemas/Sha256"
+          },
+          "measurement": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "lan",
+                  "wan",
+                  "relay"
+                ]
+              },
+              "elapsed_ns": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 9223372036854775807
+              },
+              "measured_at": {
+                "type": "string",
+                "format": "date-time",
+                "pattern": "(Z|\\+00:00)$"
+              }
+            },
+            "required": [
+              "kind",
+              "elapsed_ns",
+              "measured_at"
+            ],
+            "additionalProperties": false
           }
         },
         "required": [

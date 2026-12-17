@@ -34,6 +34,79 @@ index f4304fe..fedb21f 100644
  
  		if update := de.c.connCounter.Load(); update != nil {
  			update(0, netip.AddrPortFrom(de.nodeAddr, 0), derpAddr, len(buffs), txBytes, false)
+diff --git a/wgengine/magicsock/magicsock.go b/wgengine/magicsock/magicsock.go
+index aa1932c..af4508c 100644
+--- a/wgengine/magicsock/magicsock.go
++++ b/wgengine/magicsock/magicsock.go
+@@ -1511,6 +1511,8 @@ func (c *Conn) Send(buffs [][]byte, ep conn.Endpoint, offset int) (err error) {
+ 	switch ep := ep.(type) {
+ 	case *endpoint:
+ 		return ep.send(buffs, offset)
++	case *ratatossMeasuredEndpoint:
++		return ep.endpoint.send(buffs, offset)
+ 	case *lazyEndpoint:
+ 		// A [*lazyEndpoint] may end up on this TX codepath when wireguard-go is
+ 		// deemed "under handshake load" and ends up transmitting a cookie reply
+@@ -1888,6 +1890,9 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
+ 	}
+ 	rp.Size = len(b)
+ 
++	// Preserve the UDP source until WireGuard confirms the packet came
++	// from its authenticated peer. Only the measurement process needs this.
++	measure := ratatossRX.Load() != nil && ratatossTransportData(b)
+ 	if cache.epAddr == src && cache.de != nil && cache.gen == cache.de.numStopAndReset() {
+ 		ep = cache.de
+ 	} else {
+@@ -1897,7 +1902,7 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
+ 		if !ok {
+ 			// TODO(jwhited): reuse [lazyEndpoint] across calls to receiveIP()
+ 			//  for the same batch & [epAddr] src.
+-			rp.Endpoint = &lazyEndpoint{c: c, src: src}
++			rp.Endpoint = &lazyEndpoint{c: c, src: src, ratatossMeasure: measure}
+ 			return isGeneveEncap, true
+ 		}
+ 		cache.epAddr = src
+@@ -1919,10 +1924,14 @@ func (c *Conn) receiveIP(b []byte, ipp netip.AddrPort, cache *epAddrEndpointCach
+ 		// unlucky and fail to JIT configure the "correct" peer.
+ 		// TODO(jwhited): relax this to include direct connections
+ 		//  See http://go/corp/29422 & http://go/corp/30042
+-		rp.Endpoint = &lazyEndpoint{c: c, maybeEP: ep, src: src}
++		rp.Endpoint = &lazyEndpoint{c: c, maybeEP: ep, src: src, ratatossMeasure: measure}
+ 		return isGeneveEncap, true
+ 	}
+-	rp.Endpoint = ep
++	if measure {
++		rp.Endpoint = &ratatossMeasuredEndpoint{endpoint: ep, src: src}
++	} else {
++		rp.Endpoint = ep
++	}
+ 	return isGeneveEncap, true
+ }
+ 
+@@ -4453,9 +4462,10 @@ func (c *Conn) GetDERPRegionLatency() map[tailcfg.DERPRegionID]time.Duration {
+ // relays versus direct connections, as peer relay connections do not upsert
+ // into [peerMap] around disco packet reception, but direct connections do.
+ type lazyEndpoint struct {
+-	c       *Conn
+-	maybeEP *endpoint // or nil if unknown
+-	src     epAddr
++	c               *Conn
++	maybeEP         *endpoint // or nil if unknown
++	src             epAddr
++	ratatossMeasure bool
+ }
+ 
+ var _ conn.InitiationAwareEndpoint = (*lazyEndpoint)(nil)
+@@ -4512,6 +4522,9 @@ func (le *lazyEndpoint) DstToBytes() []byte {
+ // packet it calls us here, and we update our [peerMap] to associate le.src with
+ // peerPublicKey.
+ func (le *lazyEndpoint) FromPeer(peerPublicKey [32]byte) {
++	if le.ratatossMeasure {
++		ratatossRX.Load().observe(le.src)
++	}
+ 	pubKey := key.NodePublicFromRaw32(mem.B(peerPublicKey[:]))
+ 	if le.maybeEP != nil && pubKey.Compare(le.maybeEP.publicKey) == 0 {
+ 		return
 diff --git a/wgengine/magicsock/ratatoss_direct.go b/wgengine/magicsock/ratatoss_direct.go
 new file mode 100644
 index 0000000..15a66ff
@@ -73,5 +146,153 @@ index 0000000..15a66ff
 +		DirectOnly:     ratatossDirectOnly.Load(),
 +		DERPDataBytes:  ratatossDERPDataBytes.Load(),
 +		BlockedPackets: ratatossBlockedPackets.Load(),
++	}
++}
+diff --git a/wgengine/magicsock/ratatoss_receive.go b/wgengine/magicsock/ratatoss_receive.go
+new file mode 100644
+index 0000000..d65cde5
+--- /dev/null
++++ b/wgengine/magicsock/ratatoss_receive.go
+@@ -0,0 +1,103 @@
++package magicsock
++
++import (
++	"encoding/binary"
++	"net"
++	"net/netip"
++	"sync/atomic"
++
++	"github.com/tailscale/wireguard-go/device"
++)
++
++const (
++	ratatossLAN uint32 = 1 << iota
++	ratatossWAN
++	ratatossOther
++)
++
++type ratatossRXRoutes struct {
++	onLink []netip.Prefix
++	seen   atomic.Uint32
++}
++
++var ratatossRX atomic.Pointer[ratatossRXRoutes]
++
++// ratatossMeasuredEndpoint retains the source until WireGuard authenticates
++// the packet. Send still uses the original magicsock endpoint and its policy.
++type ratatossMeasuredEndpoint struct {
++	*endpoint
++	src epAddr
++}
++
++func (e *ratatossMeasuredEndpoint) FromPeer(peerPublicKey [32]byte) {
++	if peerPublicKey == e.publicKey.Raw32() {
++		ratatossRX.Load().observe(e.src)
++	}
++}
++
++// StartRatatossRX snapshots the directly connected, non-loopback networks of
++// this receiver. Addresses stay in-process and are used only for classification.
++func StartRatatossRX() {
++	interfaces, err := net.Interfaces()
++	if err != nil {
++		return
++	}
++	routes := new(ratatossRXRoutes)
++	for _, iface := range interfaces {
++		if iface.Flags&net.FlagUp == 0 || iface.Flags&(net.FlagLoopback|net.FlagPointToPoint) != 0 {
++			continue
++		}
++		addresses, err := iface.Addrs()
++		if err != nil {
++			return
++		}
++		for _, address := range addresses {
++			if prefix, err := netip.ParsePrefix(address.String()); err == nil && prefix.Bits() > 0 {
++				routes.onLink = append(routes.onLink, prefix.Masked())
++			}
++		}
++	}
++	if len(routes.onLink) > 0 {
++		ratatossRX.Store(routes)
++	}
++}
++
++func ratatossTransportData(packet []byte) bool {
++	return len(packet) > device.MessageKeepaliveSize &&
++		binary.LittleEndian.Uint32(packet) == device.MessageTransportType
++}
++
++func (r *ratatossRXRoutes) observe(src epAddr) {
++	route := ratatossOther
++	addr := src.ap.Addr().Unmap().WithZone("")
++	if src.isDirect() && (addr.IsGlobalUnicast() || addr.IsLinkLocalUnicast()) {
++		route = ratatossWAN
++		for _, prefix := range r.onLink {
++			if prefix.Contains(addr) {
++				route = ratatossLAN
++				break
++			}
++		}
++	}
++	r.seen.Or(route)
++}
++
++// RatatossRXKind reports a single authenticated path class. Mixed or
++// unclassifiable sessions are excluded from the per-pair measurements.
++func RatatossRXKind() string {
++	if routes := ratatossRX.Load(); routes != nil {
++		return routes.kind()
++	}
++	return ""
++}
++
++func (r *ratatossRXRoutes) kind() string {
++	switch r.seen.Load() {
++	case ratatossLAN:
++		return "lan"
++	case ratatossWAN:
++		return "wan"
++	default:
++		return ""
++	}
++}
+diff --git a/wgengine/magicsock/ratatoss_receive_test.go b/wgengine/magicsock/ratatoss_receive_test.go
+new file mode 100644
+index 0000000..a478c39
+--- /dev/null
++++ b/wgengine/magicsock/ratatoss_receive_test.go
+@@ -0,0 +1,33 @@
++package magicsock
++
++import (
++	"net/netip"
++	"testing"
++)
++
++func TestRatatossRXRoute(t *testing.T) {
++	prefixes := []netip.Prefix{netip.MustParsePrefix("192.168.42.0/24"), netip.MustParsePrefix("fd00:42::/64")}
++	tests := []struct {
++		name  string
++		addrs []string
++		want  string
++	}{
++		{"unobserved", nil, ""},
++		{"on-link IPv4", []string{"192.168.42.8:1234"}, "lan"},
++		{"on-link IPv6", []string{"[fd00:42::8]:1234"}, "lan"},
++		{"off-link private address", []string{"192.168.43.8:1234"}, "wan"},
++		{"loopback", []string{"127.0.0.1:1234"}, ""},
++		{"route change", []string{"192.168.42.8:1234", "192.168.43.8:1234"}, ""},
++	}
++	for _, tt := range tests {
++		t.Run(tt.name, func(t *testing.T) {
++			routes := ratatossRXRoutes{onLink: prefixes}
++			for _, input := range tt.addrs {
++				routes.observe(epAddr{ap: netip.MustParseAddrPort(input)})
++			}
++			if got := routes.kind(); got != tt.want {
++				t.Fatalf("got %q, want %q", got, tt.want)
++			}
++		})
 +	}
 +}

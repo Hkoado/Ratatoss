@@ -532,12 +532,17 @@ class NodeAgent:
             timeout = self._check_budget(worker, segment.size)
             adapter = self.adapters(worker.link)
             worker.phase = "downloading"
-            await adapter.receive(
+            process = await adapter.receive(
                 staging, code, batch=Batch(UUID(worker.assignment_id), segment.size, segment.sha256),
                 timeout=timeout, lease_deadline=worker.lease_deadline,
             )
             worker.phase = "verifying"
-            await asyncio.to_thread(self.store.commit_receive, worker.assignment_id)
+            sample = getattr(process, "route_sample", None)
+            if ready.get("accepts_measurement") is True and sample is not None:
+                measurement = {"kind": sample.kind, "elapsed_ns": sample.elapsed_ns, "measured_at": process.stopped_at}
+                await asyncio.to_thread(self.store.commit_receive, worker.assignment_id, measurement=measurement)
+            else:
+                await asyncio.to_thread(self.store.commit_receive, worker.assignment_id)
             committed = True
         except asyncio.CancelledError:
             await asyncio.to_thread(self.store.abort_receive, worker.assignment_id, state="CANCELED")

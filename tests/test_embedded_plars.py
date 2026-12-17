@@ -253,7 +253,7 @@ class EmbeddedPlarsTests(Fixture):
         self.write_profile(PROFILE + RELAY_PROFILE)
         self.pair_managers(self.b)
         _, source = self.loopback(relay=True)
-        job, _ = self.make_job(source, [self.b])
+        job, manifest = self.make_job(source, [self.b])
         job_id = job["job_id"]
         target, offer = self.accept(source, job, self.b, forward=False)
         self.touch(source, job_id, [0, 1], scoped=False)
@@ -273,6 +273,25 @@ class EmbeddedPlarsTests(Fixture):
         self.assertEqual(relay["relay_profile"], "relay")
         self.assertEqual(relay["batch_id"], direct["batch_id"])
         self.assertNotEqual(relay["assignment_id"], direct["assignment_id"])
+        path = f"/v1/assignments/{relay['assignment_id']}"
+        ready = target.request("POST", f"{path}/ready", key=str(uuid4()), job_scope=job_id).body
+        self.assertIs(ready["accepts_measurement"], True)
+        ack = {"batch_sha256": manifest.batches[relay["batch_id"]].sha256,
+               "measurement": {"kind": "relay", "elapsed_ns": 2_000_000,
+                               "measured_at": "2026-12-17T07:00:00.000Z"}}
+        invalid = dict(ack, measurement=dict(ack["measurement"], elapsed_ns=True))
+        with self.assertRaises(ControllerError) as bad_sample:
+            target.request("POST", f"{path}/ack", key=str(uuid4()), body=invalid, job_scope=job_id)
+        self.assertEqual(bad_sample.exception.status, 400)
+        ack_key = str(uuid4())
+        for _ in range(2):
+            outcome = target.request("POST", f"{path}/ack", key=ack_key, body=ack, job_scope=job_id).body
+            self.assertEqual(outcome["outcome"], "ACKED")
+        flow = source.request("GET", f"/v1/jobs/{job_id}/status").body["transfer_flow"]
+        self.assertEqual(flow["links"], [{
+            "from": self.a.identity.device_id, "to": self.b.identity.device_id,
+            "kind": "relay", "goodput_bps": 4_000, "measured_at": "2026-12-17T07:00:00.000Z",
+        }])
 
     def test_invalid_profile_is_rejected(self):
         profiles = profiles_for({"direct": BUDGET})

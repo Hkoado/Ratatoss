@@ -28,9 +28,9 @@ CROC_VERSION = "11.6.5"
 WINDOWS_X64_SHA256 = "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
 DARWIN_ARM64_SHA256 = "56d4c1845f2638217c6e8fe2464e3db19db518a0772b570aafbe61af0125a54b"
 # Croc built by packaging/croc-direct with the direct-only patches (#89).
-DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.1"
-DIRECT_ONLY_WINDOWS_X64_SHA256 = "cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944"
-DIRECT_ONLY_DARWIN_ARM64_SHA256 = "a4f22182501c09c88e76a3b944dde79150d86c66ffc64369c9ec192ffde19747"
+DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.2"
+DIRECT_ONLY_WINDOWS_X64_SHA256 = "94e40e01df3fe423552765d41a36b8bed5780bb1269b64d3046f03da1b1bd083"
+DIRECT_ONLY_DARWIN_ARM64_SHA256 = "86e3c57eb2cc8ad95db56ccee26752ff45b111757811a5c1c44f8f64f0d08505"
 # Reasons the direct-only profile reports for the target's UI (#9, ADR 0003).
 DIRECT_ONLY_REASONS = ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_UNAVAILABLE", "DIRECT_PATH_LOST",
                        "RELAY_PAYLOAD_DETECTED")
@@ -53,6 +53,12 @@ class TailcatSummary:
     direct_only: bool | None = None
 
 
+@dataclass(frozen=True)
+class RouteSample:
+    kind: Literal["lan", "wan", "relay"]
+    elapsed_ns: int
+
+
 class _PayloadProgress:
     """Extract only progress timestamps and a bounded Tailcat summary."""
 
@@ -63,6 +69,7 @@ class _PayloadProgress:
         rb"received=([0-9]{1,20})(?: derp_data_bytes=([0-9]{1,20}) "
         rb"relay_blocked_packets=([0-9]{1,20}) direct_only=(true|false))?(?=\s|$)"
     )
+    _measurement = re.compile(rb"^Ratatoss RX measurement: kind=(lan|wan|relay) elapsed_ns=([0-9]{1,19})$")
     _counters = re.compile(
         rb"\bTailcat relay counters: derp_data_bytes=([0-9]{1,20}) "
         rb"relay_blocked_packets=[0-9]{1,20} direct_only=(?:true|false)(?=\s|$)"
@@ -76,9 +83,11 @@ class _PayloadProgress:
     )
 
     def __init__(self, *, observe_progress: bool = True, observe_tailcat: bool = False,
-                 rendezvous: str | None = None):
+                 observe_measurement: bool = False, rendezvous: str | None = None):
         self.observe_progress = observe_progress
         self.observe_tailcat = observe_tailcat
+        self.observe_measurement = observe_measurement
+        self.route_sample = None
         self.first = None
         self.last = None
         self.first_percent = None
@@ -96,6 +105,10 @@ class _PayloadProgress:
             detail = frame.split(self.rendezvous_marker, 1)[1]
             if b"dial tcp " in detail or b"lookup " in detail:
                 self.rendezvous_unreachable = True
+        if self.observe_measurement and complete and (sample := self._measurement.fullmatch(frame)):
+            elapsed_ns = int(sample[2])
+            if 0 < elapsed_ns < 2**63:
+                self.route_sample = RouteSample(sample[1].decode("ascii"), elapsed_ns)
         if self.observe_tailcat and complete and (summary := self._summary.search(frame)):
             extended = summary[5] is not None
             self.tailcat = TailcatSummary(
@@ -232,6 +245,7 @@ class ProcessRun:
     sha256_done_monotonic: float | None = None
     first_progress_percent: int | None = None
     tailcat_summary: TailcatSummary | None = None
+    route_sample: RouteSample | None = None
 
 
 class CrocError(RuntimeError):
@@ -319,11 +333,12 @@ class CrocAdapter:
     RX delivers a verified file into caller staging for a separate store commit.
     """
 
-    def __init__(self, executable: Path, root: Path, relay: RelayProfile, *, observe_payload=False):
+    def __init__(self, executable: Path, root: Path, relay: RelayProfile, *, observe_payload=False, measure_route=False):
         self.executable = executable
         self.root = root
         self.relay = relay
         self.observe_payload = observe_payload
+        self.measure_route = measure_route
         try:
             _check_path(root, directory=True)
         except OSError as exc:
@@ -332,10 +347,11 @@ class CrocAdapter:
 
     def _expected_binary(self) -> tuple[str, str, tuple[str, ...]]:
         """Return the pinned digest, version and extra flags for this profile."""
-        if self.relay.direct_only:
+        if self.relay.direct_only or self.measure_route:
             if not (digest := direct_only_sha256()):
                 raise CrocError("CROC_DIRECT_ONLY_NOT_PINNED")
-            return digest, DIRECT_ONLY_VERSION, ("--direct-only",)
+            flags = ("--direct-only", "--ratatoss-measure") if self.measure_route else ("--direct-only",)
+            return digest, DIRECT_ONLY_VERSION, flags
         return DARWIN_ARM64_SHA256 if _macos_arm64() else WINDOWS_X64_SHA256, CROC_VERSION, ()
 
     def _verify_binary(self) -> None:
@@ -378,6 +394,8 @@ class CrocAdapter:
             common.append("--debug")
         if self.relay.direct_only:
             common.append("--direct-only")
+        if role == "rx" and self.measure_route:
+            common.append("--ratatoss-measure")
         common.extend(("--relay", self.relay.endpoint))
         if role == "tx":
             return [*common, "send", "--no-local", "--transport", self.relay.transport, batch.filename]
@@ -574,8 +592,9 @@ class CrocAdapter:
         started_at = _utc_now()
         observe_progress = role == "rx" and self.observe_payload
         observe_tailcat = self.relay.transport != "relay"
+        observe_measurement = role == "rx" and self.measure_route
         output = _PayloadProgress(observe_progress=observe_progress, observe_tailcat=observe_tailcat,
-                                  rendezvous=self.relay.endpoint)
+                                  observe_measurement=observe_measurement, rendezvous=self.relay.endpoint)
         reader = None
         try:
             argv = self.argv(role, batch)
@@ -620,6 +639,7 @@ class CrocAdapter:
             last_byte_monotonic=output.last,
             first_progress_percent=output.first_percent,
             tailcat_summary=output.tailcat,
+            route_sample=output.route_sample,
         )
         if self.relay.direct_only:
             error = self._direct_only_outcome(error, output)
