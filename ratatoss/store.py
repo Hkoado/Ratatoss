@@ -547,7 +547,7 @@ class NodeStore:
         registered = False
         try:
             with self._job_lock(job_id):
-                self._prepare_tx(job_id, batch_id, path)
+                self._prepare_tx(job_id, batch_id, path, cancel_event)
                 self._active_tx.setdefault((job_id, batch_id), {})[path] = cancel_event or Event()
                 registered = True
             yield path
@@ -560,7 +560,7 @@ class NodeStore:
                         del self._active_tx[(job_id, batch_id)]
             path.unlink(missing_ok=True)
 
-    def _prepare_tx(self, job_id, batch_id, path):
+    def _prepare_tx(self, job_id, batch_id, path, cancel_event=None):
         with self._db() as db:
             job = self._job(db, job_id)
             available = batch_id in self._inventory(db, job_id)
@@ -586,6 +586,10 @@ class NodeStore:
         with closing(self._read_source_batch(job_id, snapshot, segment)) as blocks, path.open("xb") as outgoing:
             for block in blocks:
                 outgoing.write(block)
+                # Stop reading once the worker is cancelled. The verified batch is untouched;
+                # tx_batch() discards the partial copy.
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StoreError("TX_CANCELED")
         if self._batch_state(path, manifest, batch_id) != "AVAILABLE":
             with self._db(write=True) as db:
                 self._invalidate(db, job_id, batch_id, "CORRUPT")
@@ -913,11 +917,38 @@ class NodeStore:
                 return None
             return self._job_view(db, job)
 
-    def list_jobs(self, *, limit: int = 50) -> tuple[dict, ...]:
-        """List local jobs, open ones first and then the most recent."""
+    def local_job_for_offer(self, offer_id: str) -> dict | None:
+        """Look up a stored target job by its unique offer ID."""
         with self._db() as db:
+            job = db.execute("SELECT * FROM local_jobs WHERE offer_id = ?", (offer_id,)).fetchone()
+            return self._job_view(db, job) if job is not None else None
+
+    def list_open_jobs(self, *, source_device_id: str | None = None) -> tuple[dict, ...]:
+        """List all open jobs, or just those owned by the given sender."""
+        query = "SELECT * FROM local_jobs WHERE closed_at_ms IS NULL"
+        params = ()
+        if source_device_id is not None:
+            query += " AND role = 'SOURCE' AND source_device_id = ?"
+            params = (source_device_id,)
+        with self._db() as db:
+            rows = db.execute(query + " ORDER BY created_at_ms DESC", params).fetchall()
+            return tuple(self._job_view(db, job) for job in rows)
+
+    def list_jobs(self, *, limit: int = 50, include_all_open: bool = False) -> tuple[dict, ...]:
+        """List local jobs, newest first within open and closed groups.
+
+        With include_all_open, the limit budgets space for history after open
+        jobs. Open jobs can exceed that budget, leaving no room for history.
+        """
+        with self._db() as db:
+            if include_all_open and limit >= 0:
+                # Read the count and the ordered rows in the same statement.
+                limit_sql = "max(?, (SELECT count(*) FROM local_jobs WHERE closed_at_ms IS NULL))"
+            else:
+                limit_sql = "?"
             rows = db.execute(
-                "SELECT * FROM local_jobs ORDER BY closed_at_ms IS NOT NULL, created_at_ms DESC LIMIT ?",
+                "SELECT * FROM local_jobs ORDER BY closed_at_ms IS NOT NULL, created_at_ms DESC LIMIT "
+                + limit_sql,
                 (limit,),
             ).fetchall()
             return tuple(self._job_view(db, job) for job in rows)

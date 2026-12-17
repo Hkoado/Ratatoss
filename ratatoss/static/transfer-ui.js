@@ -211,9 +211,9 @@
     replaceView(root, content, [status, view.reason].filter(Boolean).join(". "), retainedControls);
   }
 
-  function etaText(eta) {
+  function etaText(eta, fileVerified = false) {
     if (eta === "estimating") return "Đang ước tính";
-    if (eta === null) return null;
+    if (!Number.isFinite(eta) || eta < 0 || (eta === 0 && !fileVerified)) return null;
     const seconds = Math.ceil(eta / 1000);
     if (seconds < 60) return `Còn khoảng ${number.format(seconds)} giây`;
     return `Còn khoảng ${number.format(Math.ceil(seconds / 60))} phút`;
@@ -300,11 +300,11 @@
       content.append(element("p", "rt-transfer-note", `Tốc độ: ${speed ?? "chưa xác định"}`));
     }
     const seconds = view.eta_seconds;
-    const measuredEta = moving && Number.isFinite(seconds) && seconds >= 0 ? etaText(seconds * 1000) : null;
-    if (moving && !measuredEta && view.eta == null) {
+    const measuredEta = moving && Number.isFinite(seconds) ? etaText(seconds * 1000) : null;
+    const eta = measuredEta ?? etaText(view.eta, view.file_verified);
+    if (moving && !eta) {
       content.append(element("p", "rt-transfer-note", "Thời gian còn lại: chưa xác định"));
     }
-    const eta = measuredEta ?? etaText(view.eta ?? null);
     if (eta) content.append(element("p", "rt-transfer-note", eta));
     if (view.eta === "estimating") announcement.push(eta);
     const digest = typeof view.sha256 === "string" && /^[a-f0-9]{64}$/i.test(view.sha256)

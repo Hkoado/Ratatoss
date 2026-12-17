@@ -67,6 +67,12 @@ class PairedAgent(NodeAgent):
             return job["job_id"] == self.job_id and job["role"] == "TARGET"
         return job["role"] == "SOURCE" and job["source_device_id"] == self.credentials.device_id
 
+    def _open_jobs(self):
+        if self.role == "SOURCE":
+            return list(self.store.list_open_jobs(source_device_id=self.credentials.device_id))
+        job = self.store.local_job(self.job_id)
+        return [job] if job is not None and not job["closed"] and self.owns_job(job) else []
+
     def _free(self, role):
         return self.node.free_slots(role)
 
@@ -437,10 +443,9 @@ class PairedNode:
                                      and is_uuid4(offer["offer_id"]) and is_uuid4(offer["job_id"])]
 
     async def tick(self):
-        jobs = await asyncio.to_thread(self.store.list_jobs, limit=200)
-        open_sources = [job for job in jobs if not job["closed"] and self.source.owns_job(job)]
-        open_targets = [job for job in jobs if not job["closed"] and job["role"] == "TARGET"
-                        and job["consent"] == "ACCEPT"]
+        jobs = await asyncio.to_thread(self.store.list_open_jobs)
+        open_sources = [job for job in jobs if self.source.owns_job(job)]
+        open_targets = [job for job in jobs if job["role"] == "TARGET" and job["consent"] == "ACCEPT"]
         # The sender can reboot after committing a receipt but before the
         # recipient sees the response. Restore its replay path while it is recent.
         if open_sources or (
@@ -521,8 +526,7 @@ class PairedNode:
         return await agent.retry_delivery(job_id, file_name)
 
     async def _offer_agent(self, offer_id):
-        job = next((item for item in await asyncio.to_thread(self.store.list_jobs, limit=200)
-                    if item["offer_id"] == offer_id), None)
+        job = await asyncio.to_thread(self.store.local_job_for_offer, offer_id)
         if job is not None:
             return self.target(job["source_device_id"], job["job_id"]), job
         for peer, offers in self.offers.items():
@@ -603,7 +607,7 @@ class PairedNode:
             if pair["state"] == "ACTIVE":
                 active.add(pair["device_id"])
                 pair["online"] = self.online_peers.get(pair["device_id"])
-        jobs = await asyncio.to_thread(self.store.list_jobs, limit=50)
+        jobs = await asyncio.to_thread(self.store.list_jobs, include_all_open=True)
         views = []
         for job in jobs:
             agent = self.source if self.source.owns_job(job) else self.targets.get(job["job_id"])

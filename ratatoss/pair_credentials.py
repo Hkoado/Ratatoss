@@ -14,6 +14,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ._store_files import check_path
+
+if os.name == "nt":
+    from ._windows_credentials import restrict_to_current_user
+
 CREDENTIALS_NAME = "pair-credentials.json"
 FORMAT = 1
 _TOKEN = re.compile(r"[0-9a-f]{64}")
@@ -60,6 +65,20 @@ class PairCredentials:
     def __init__(self, data_dir: Path):
         self.path = Path(data_dir) / CREDENTIALS_NAME
         self._lock = _path_lock(self.path)
+        if os.name == "nt":
+            with self._lock:
+                for path in (self.path, self.path.with_suffix(".part")):
+                    try:
+                        _retry_sharing(lambda: self._restrict(path))
+                    except FileNotFoundError:
+                        pass
+
+    @staticmethod
+    def _restrict(path: Path) -> None:
+        path = path.absolute()
+        if check_path(path).st_nlink != 1:
+            raise OSError("Pair credentials must be a private file without additional links")
+        restrict_to_current_user(path)
 
     def _load(self) -> dict:
         try:
@@ -88,6 +107,9 @@ class PairCredentials:
             temporary.unlink(missing_ok=True)
             descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                # Windows ignores 0600 here. Apply the DACL before writing secret bytes.
+                if os.name == "nt":
+                    self._restrict(temporary)
                 json.dump(data, stream, sort_keys=True)
                 stream.flush()
                 os.fsync(stream.fileno())
