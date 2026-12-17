@@ -10,8 +10,10 @@ from types import SimpleNamespace
 from unittest.mock import patch
 from uuid import uuid4
 
+from ratatoss.controller.plars import PlarsScheduler
 from ratatoss.manifest import build_manifest
 from ratatoss.paired_node import PairedNode
+from ratatoss.plars_selection import Batch, Device, Route, Snapshot, select_assignments
 from ratatoss.store import NodeStore
 from ratatoss.transport import CrocError, RouteSample
 from test_node_agent import BUDGET
@@ -188,6 +190,20 @@ class PairedBatchSessionTests(fixtures.Fixture):
     def test_two_free_tx_slots_allow_parallel_grouped_sessions(self):
         self._check_tx_slot_contention(2)
 
+    def test_session_limit_shared_by_ready_targets_caps_the_group_at_one_batch(self):
+        batch_ids = frozenset({0, 1})
+        origin = Device("A", True, True, batch_ids, (), (0, 0), False, True, True)
+        targets = tuple(Device(name, True, True, frozenset(), (0,), (), True) for name in ("B", "C"))
+        routes = tuple(Route("A", target.device_id, 100_000_000, 200, True, (), link="direct",
+                             eligible_batches=batch_ids) for target in targets)
+        batches = (Batch(0, 8 * 1024**2), Batch(1, 8 * 1024**2))
+        snapshot = Snapshot(batches, (origin, *targets), routes, (), link_slots=(("direct", 4),), max_selections=1)
+        selected, = select_assignments(snapshot).selections
+        self.assertTrue(PlarsScheduler.session_contended(
+            snapshot, routes[0], selected, (selected,), {dev.device_id: dev for dev in snapshot.devices},
+            {batch.batch_id: batch.size for batch in batches}, {(selected.target_id, selected.batch_id)},
+        ))
+
     def _check_tx_slot_contention(self, slots):
         third = self.node("C", 13)
         for target in (self.b, third):
@@ -205,6 +221,27 @@ class PairedBatchSessionTests(fixtures.Fixture):
         self.assertEqual(len(granted), slots)
         for item in granted:
             self.assertEqual(len(item.get("batch_assignments", [item])), slots)
+
+    def test_previous_relay_consent_does_not_preempt_a_direct_seed(self):
+        third = self.node("C", 13)
+        for target in (self.b, third):
+            self.pair_managers(target)
+        runtime, sender = self.loopback(relay=True)
+        job, _ = self.sized_job(sender, [self.b, third], 16)
+        job_id = job["job_id"]
+        seed, _ = self.accept(sender, job, self.b, forward=True)
+        receiver, offer_id = self.accept(sender, job, third, forward=False)
+        with runtime.transaction() as registry:
+            registry.db.execute("INSERT INTO relay_consents VALUES (?, 'relay', ?)", (offer_id, registry.now_ms))
+            registry.db.execute("INSERT INTO route_measurements VALUES (?, ?, 'lan', ?, ?)",
+                                (self.b.identity.device_id, third.identity.device_id, registry.now_ms, 200_000_000))
+        self.touch(seed, job_id, [])
+        self.touch(receiver, job_id, [])
+        self.touch(sender, job_id, [0, 1], tx=2, scoped=False)
+        runtime.tick()
+        direct, = self.assignments(seed, job_id)
+        self.assertEqual(direct["relay_profile"], "direct")
+        self.assertEqual(self.assignments(receiver, job_id), [])
 
     def test_one_recipient_gets_both_batches_in_one_session(self):
         self.pair_managers(self.b)

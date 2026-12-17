@@ -341,8 +341,7 @@ class PlarsScheduler:
             measurements.setdefault((row["source_device_id"], row["target_device_id"], kind), row)
         return measurements
 
-    @staticmethod
-    def prefer_measured_forwarding(snapshot, live):
+    def prefer_measured_forwarding(self, snapshot, live):
         routes, devices = snapshot.routes, snapshot.devices
         devices_by_id = {device.device_id: device for device in devices}
         origin = next(device for device in devices if device.is_origin)
@@ -414,7 +413,7 @@ class PlarsScheduler:
         # The strict ordering leaves at least one seed even with mutual links.
         for seed, targets in reached.items():
             seed_route = external.get(seed)
-            if seed_route is None:
+            if seed_route is None or 0 not in devices_by_id[seed].rx_slot_free_in_ms:
                 continue
             seedable = (seed_route.eligible_batches & origin.verified_batches) - devices_by_id[seed].verified_batches
             for target, candidates in local.items():
@@ -424,7 +423,13 @@ class PlarsScheduler:
                             deferred[target].update(seedable & candidate.eligible_batches - verified_paths[target])
         preferred = []
         for route in routes:
-            if route.wan and route.link == "direct":
+            if route.link in self.config.schedule.relay_links:
+                # Seeding only defers a usable direct path. It must not make
+                # an earlier relay confirmation take effect while direct works.
+                route = replace(route, eligible_batches=route.eligible_batches - (
+                    deferred[route.target_id] & origin.verified_batches
+                ))
+            elif route.wan and route.link == "direct":
                 eligible = route.eligible_batches
                 if route.source_id == origin.device_id:
                     eligible -= deferred[route.target_id]
@@ -488,6 +493,7 @@ class PlarsScheduler:
         tx = Counter(item.source_id for item in selections)
         rx = Counter(item.target_id for item in selections)
         links = Counter(item.link for item in selections)
+        session_limit_reached = snapshot.max_selections is not None and len(selections) >= snapshot.max_selections
         initial_links = dict(snapshot.link_slots)
         available = {resource.resource_id: resource.available_bps for resource in snapshot.resources}
         resources = {(item.source_id, item.target_id, item.link): item.resources for item in snapshot.routes}
@@ -514,7 +520,8 @@ class PlarsScheduler:
             missing = (other.eligible_batches & sender.verified_batches) - receiver.verified_batches
             if released_rate and any(
                 (receiver.device_id, batch) not in reserved and route_fits(other, sizes[batch], released_rate)
-                and (free_tx <= 0 or free_link <= 0 or not rate or not route_fits(other, sizes[batch], rate))
+                and (session_limit_reached or free_tx <= 0 or free_link <= 0
+                     or not rate or not route_fits(other, sizes[batch], rate))
                 for batch in missing
             ):
                 return True
