@@ -178,6 +178,42 @@ class TransportLifecycle(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_cancel_grouped_forward_releases_both_pins(self):
+        async def run():
+            adapter = FakeAdapter()
+
+            async def send_batches(items, _code, **_kwargs):
+                self.assertEqual(len(items), 2)
+                await adapter._run()
+
+            adapter.send_batches = send_batches
+            agent = self.make_agent(adapter)
+            job_id = self.forwarding_target()
+            second = str(uuid4())
+            self.store.begin_receive(job_id, 1, second).write_bytes(PAYLOAD[BATCH:])
+            self.store.commit_receive(second)
+            leader = str(uuid4())
+            worker = Worker(leader, "TX", job_id, 0, LINK,
+                            batches=((leader, 0), (str(uuid4()), 1)))
+            agent.workers[leader] = worker
+            agent._update_worker(worker, {"state": "RUNNING", "croc_code": SESSION_CODE,
+                                          "lease_remaining_ms": LEASE_MS}, self.now[0])
+            try:
+                await asyncio.wait_for(adapter.started.wait(), WAIT_S)
+                self.assertEqual(len(self.store._active_tx), 2)
+                with self.assertLogs("ratatoss.agent", level="WARNING") as log:
+                    await agent._stop_job_workers(job_id)
+                self.assertIn("reason=JOB_STOPPED", "\n".join(log.output))
+                self.assertSafeLogs(log.output)
+                self.assertEqual(agent._free("TX"), 1)
+                self.assertEqual(self.store._active_tx, {})
+                self.assertEqual(self.residue(job_id), [])
+                self.assertEqual(self.available(job_id), (0, 1))
+            finally:
+                await agent._stop_job_workers(job_id)
+
+        asyncio.run(run())
+
     # (2) -----------------------------------------------------------------
 
     def test_cancel_during_batch_preparation_leaves_no_residue(self):

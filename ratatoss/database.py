@@ -11,7 +11,7 @@ from .settings import local_absolute_path
 
 Role = Literal["node", "controller"]
 NODE_DATABASE_NAME = "node.sqlite3"
-SCHEMA_VERSIONS = {"node": 4, "controller": 3}
+SCHEMA_VERSIONS = {"node": 4, "controller": 4}
 BUSY_TIMEOUT_MS = 5000
 # Controller schema 2 adds the table below. Keep it identical to spec/db/controller.sql.
 RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
@@ -151,6 +151,9 @@ def open_database(path: Path, role: Role) -> sqlite3.Connection:
                     connection.execute(RELAY_CONSENTS_DDL)
                 if version < 3:
                     connection.execute(ROUTE_MEASUREMENTS_DDL)
+                if version < 4:
+                    connection.execute("ALTER TABLE assignments ADD COLUMN session_id TEXT REFERENCES assignments(assignment_id)")
+                    connection.execute("CREATE INDEX assignments_session ON assignments(session_id) WHERE session_id IS NOT NULL")
             elif role == "node" and version < target_version:
                 if version < 2:
                     connection.execute(

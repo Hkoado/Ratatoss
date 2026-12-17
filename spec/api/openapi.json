@@ -1240,6 +1240,17 @@
             "DeviceBearer": []
           }
         ],
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Ratatoss-Batch-Sessions",
+            "description": "Indicates support for grouped assignments. Grouping requires support from both devices.",
+            "schema": {
+              "type": "string",
+              "const": "1"
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -2870,6 +2881,9 @@
                 "type": "integer",
                 "minimum": 0
               },
+              "batch_assignments": {
+                "$ref": "#/components/schemas/BatchAssignments"
+              },
               "source_device_id": {
                 "$ref": "#/components/schemas/Id"
               },
@@ -2929,6 +2943,9 @@
               "batch_id": {
                 "type": "integer",
                 "minimum": 0
+              },
+              "batch_assignments": {
+                "$ref": "#/components/schemas/BatchAssignments"
               },
               "source_device_id": {
                 "$ref": "#/components/schemas/Id"
@@ -3056,6 +3073,26 @@
         ],
         "additionalProperties": false
       },
+      "BatchAssignments": {
+        "description": "Contiguous batches in ascending order. The first assignment ID identifies the session for Ready, heartbeat and Fail. Each batch has an individual assignment ID for ACK.",
+        "type": "array",
+        "minItems": 2,
+        "maxItems": 8192,
+        "items": {
+          "type": "object",
+          "properties": {
+            "assignment_id": {
+              "$ref": "#/components/schemas/Id"
+            },
+            "batch_id": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": ["assignment_id", "batch_id"],
+          "additionalProperties": false
+        }
+      },
       "Ready": {
         "type": "object",
         "properties": {
@@ -3068,6 +3105,9 @@
           "batch_id": {
             "type": "integer",
             "minimum": 0
+          },
+          "batch_assignments": {
+            "$ref": "#/components/schemas/BatchAssignments"
           },
           "source_device_id": {
             "$ref": "#/components/schemas/Id"

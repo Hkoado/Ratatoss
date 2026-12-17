@@ -126,13 +126,13 @@ class EmbeddedPlarsTests(Fixture):
         self.assertEqual(grant["target_id"], self.b.identity.device_id)
         self.assertEqual(grant["goodput_bps"], 8_000_000)
 
-    def test_absent_profile_reports_fixed_over_http(self):
+    def test_absent_profile_enables_default_plars_over_http(self):
         self.pair_managers(self.b)
         runtime, source = self.loopback()
-        self.assertIsNone(runtime.config.plars)
+        self.assertTrue(runtime.config.plars.adaptive_sessions)
         job, _ = self.make_job(source, [self.b])
         response = source.request("GET", f"/v1/jobs/{job['job_id']}/status")
-        self.assertEqual(response.body["scheduler"], "fixed")
+        self.assertEqual(response.body["scheduler"], "PLARS")
 
     def loopback(self, *, relay=False, clock=None):
         profiles = profiles_for({"direct": BUDGET, **({"relay": BUDGET} if relay else {})})

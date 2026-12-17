@@ -145,7 +145,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                 adapter._expected_binary()
         with patch("ratatoss.transport.DIRECT_ONLY_WINDOWS_X64_SHA256", "a" * 64):
             self.assertEqual(adapter._expected_binary(),
-                             ("a" * 64, "11.6.5-ratatoss.direct.2", ("--direct-only",)))
+                             ("a" * 64, "11.6.5-ratatoss.direct.4", ("--direct-only",)))
         self.profile = replace(self.profile, direct_only=False)
         self.assertEqual(self.adapter()._expected_binary(), (WINDOWS_X64_SHA256, "11.6.5", ()))
 
@@ -154,7 +154,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_macos_pins_both_croc_builds(self, _machine):
         self.profile = self.direct_profile()
         self.assertEqual(self.adapter()._expected_binary(),
-                         (DIRECT_ONLY_DARWIN_ARM64_SHA256, "11.6.5-ratatoss.direct.2", ("--direct-only",)))
+                         (DIRECT_ONLY_DARWIN_ARM64_SHA256, "11.6.5-ratatoss.direct.4", ("--direct-only",)))
         self.profile = replace(self.profile, direct_only=False)
         self.assertEqual(self.adapter()._expected_binary(), (DARWIN_ARM64_SHA256, "11.6.5", ()))
 
@@ -204,6 +204,47 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn(caught.exception.code, ("RELAY_PAYLOAD_DETECTED", "DIRECT_PATH_UNAVAILABLE"))
                 self.assertFalse(self.destination.exists())
                 self.batch = self.new_batch()
+
+    async def test_group_direct_checkpoint_requires_policy_proof_before_terminal_failure(self):
+        self.profile = self.direct_profile()
+        first, last = self.batch, self.new_batch()
+        unfinished = self.root / "unfinished.bin"
+        items = ((first, self.destination), (last, unfinished))
+        process = FakeChild(None)
+        completed = []
+        terminal = None
+
+        def child(argv, *, cwd, env, stdout, stderr):
+            nonlocal terminal
+            batches = cwd / "batches"
+            batches.mkdir()
+            for batch, verified in ((first, "true"), (last, "false")):
+                (batches / batch.filename).write_bytes(self.payload)
+                stdout.write(
+                    (f"Ratatoss RX batch: name={batch.filename} kind=lan elapsed_ns=100 "
+                     f"direct_only={verified} derp_data_bytes=0\n").encode("ascii")
+                )
+            terminal = os.fdopen(os.dup(stdout.fileno()), "wb", buffering=0)
+            self.addCleanup(terminal.close)
+            return process
+
+        async def received(batch, sample, _stopped_at, *, policy_verified):
+            self.assertTrue(policy_verified)
+            self.assertEqual(sample.kind, "lan")
+            completed.append(batch)
+            terminal.write(b"Tailcat relay counters: derp_data_bytes=80 relay_blocked_packets=0 direct_only=true\n")
+            terminal.close()
+            process.exit_code = 1
+
+        with patch("ratatoss.transport.start_croc_child", side_effect=child):
+            with self.assertRaisesRegex(CrocError, "^RELAY_PAYLOAD_DETECTED$"):
+                await self.adapter().receive_batches(
+                    items, "test-session-code", timeout=2, lease_deadline=time.monotonic() + 2,
+                    on_received=received,
+                )
+        self.assertEqual(completed, [first])
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assertFalse(unfinished.exists())
 
     async def test_final_path_sample_does_not_discard_a_verified_direct_only_batch(self):
         result = await self.run_direct(
