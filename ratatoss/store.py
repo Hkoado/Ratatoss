@@ -319,11 +319,11 @@ class NodeStore:
             if not active:
                 del self._active_tx[(job_id, batch_id)]
 
-    def commit_receive(self, assignment_id: str) -> Path:
+    def commit_receive(self, assignment_id: str, *, measurement: dict | None = None) -> Path:
         """Verify after the RX worker stops, publish, then commit availability and ACK."""
         assignment_id = _uuid(assignment_id)
         try:
-            return self._commit_receive(assignment_id)
+            return self._commit_receive(assignment_id, measurement)
         finally:
             self._release_attempt(assignment_id)
 
@@ -333,7 +333,7 @@ class NodeStore:
         if held is not None:
             self._release_receive(*held)
 
-    def _commit_receive(self, assignment_id: str) -> Path:
+    def _commit_receive(self, assignment_id: str, measurement: dict | None) -> Path:
         with self._db() as db:
             attempt = db.execute("SELECT * FROM local_attempts WHERE assignment_id = ?", (assignment_id,)).fetchone()
         if attempt is None or attempt["role"] != "RX" or attempt["boot_id"] != self.boot_id:
@@ -391,8 +391,10 @@ class NodeStore:
             with self._db(write=True) as db:
                 self._set_batch(db, job_id, batch_id, path, "AVAILABLE")
                 self._finish_attempt(db, assignment_id, "FINISHED")
-                self._enqueue(db, job_id, "ACK", {"batch_sha256": manifest.batches[batch_id].sha256},
-                              batch_id=batch_id, assignment_id=assignment_id)
+                ack = {"batch_sha256": manifest.batches[batch_id].sha256}
+                if measurement is not None:
+                    ack["measurement"] = measurement
+                self._enqueue(db, job_id, "ACK", ack, batch_id=batch_id, assignment_id=assignment_id)
             staging.unlink(missing_ok=True)
             return path
 

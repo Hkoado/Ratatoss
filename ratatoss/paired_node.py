@@ -44,7 +44,7 @@ def from_installation(data_dir, pairing, direct_croc):
     config = NodeConfig("", croc_executable=pairing.channel.executable, links=links,
                         direct_only_executable=direct_croc)
     return PairedNode(NodeStore(data_dir), pairing, config.budgets(),
-                      config.croc_adapters(data_dir / "croc-work"))
+                      config.croc_adapters(data_dir / "croc-work", measure_routes=True))
 
 
 class PairedAgent(NodeAgent):

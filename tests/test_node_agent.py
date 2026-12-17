@@ -1071,16 +1071,18 @@ class RelayConfirmationTests(EnrolledLab):
 
         asyncio.run(scenario())
 
-    def test_controller_schema_one_gains_the_relay_consent_table(self):
+    def test_controller_schema_one_gains_relay_consents_and_route_measurements(self):
         path = self.root / "old-controller.sqlite3"
         with closing(open_database(path, "controller")) as db:
+            db.execute("DROP TABLE route_measurements")
             db.execute("DROP TABLE relay_consents")
             db.execute("PRAGMA user_version = 1")
             db.commit()
         with closing(open_database(path, "controller")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
-            self.assertIsNotNone(db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE name = 'relay_consents'").fetchone())
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (3,))
+            self.assertEqual(db.execute(
+                "SELECT name FROM sqlite_schema WHERE name IN ('relay_consents', 'route_measurements') ORDER BY name"
+            ).fetchall(), [("relay_consents",), ("route_measurements",)])
 
 
 class HelperTests(unittest.TestCase):
