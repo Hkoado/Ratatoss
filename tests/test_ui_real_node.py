@@ -68,6 +68,9 @@ class RealNodeUiTests(capacity.SharedVolumeCapacityTests):
             # Space freed: the next poll re-enables consent without a reload.
             free["bytes"] = 2 * size
             expect(accept).to_be_enabled(timeout=10000)
+            forward = card.get_by_role("checkbox", name="Cho phép chuyển tiếp trong lượt gửi này")
+            expect(forward).to_be_checked()
+            forward.uncheck()
             assemble = store_module.assemble_batches
             blocked = {"on": True}
 
@@ -80,6 +83,7 @@ class RealNodeUiTests(capacity.SharedVolumeCapacityTests):
                 with page.expect_response(lambda r: "/decision" in r.url) as decided:
                     accept.click()
                 self.assertTrue(decided.value.ok)
+                self.assertIs(decided.value.request.post_data_json["allow_forward"], False)
                 self.routes[tuple(ids)] = nodes.LINK
 
                 open_progress(page)

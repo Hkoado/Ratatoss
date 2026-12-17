@@ -8,7 +8,7 @@ Bản dựng Croc v11.6.5 có thêm chính sách chỉ truyền trực tiếp th
 
 | Tệp | Áp vào | Thay đổi |
 | --- | --- | --- |
-| [croc-direct-only.patch](patches/croc-direct-only.patch) | Nguồn Croc tại tag `v11.6.5` (commit `b97d50e`) | Cờ `--direct-only` cho cả hai đầu. Bên gửi bắt buộc dùng `--transport derp`. Feature `ratatoss-direct-only-v1` đi trong gói PAKE để báo `direct-only unsupported by peer` khi peer thiếu khả năng. Chính sách được ràng buộc vào transcript xác nhận khóa PAKE, nên peer không bật cùng chính sách sẽ thất bại trước khi mở kênh dữ liệu. Tắt mọi fallback sang croc relay. Bundle Tailcat dừng phiên khi thiếu đường trực tiếp quá 10 giây và ghi `Tailcat transport: direct path lost`. Dòng tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`. Phiên bản báo `11.6.5-ratatoss.direct.2`. |
+| [croc-direct-only.patch](patches/croc-direct-only.patch) | Nguồn Croc tại tag `v11.6.5` (commit `b97d50e`) | Cờ `--direct-only` cho cả hai đầu. Bên gửi bắt buộc dùng `--transport derp`. Feature `ratatoss-direct-only-v1` đi trong gói PAKE để báo `direct-only unsupported by peer` khi peer thiếu khả năng. Chính sách được ràng buộc vào transcript xác nhận khóa PAKE, nên peer không bật cùng chính sách sẽ thất bại trước khi mở kênh dữ liệu. Tắt mọi fallback sang croc relay. Bundle Tailcat dừng phiên khi thiếu đường trực tiếp quá 10 giây và ghi `Tailcat transport: direct path lost`. Dòng tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`. Phiên bản báo `11.6.5-ratatoss.direct.3`. |
 | [magicsock-direct-only.patch](patches/magicsock-direct-only.patch) | `vendor/tailscale.com` sau `go mod vendor` | Khi bật chính sách, `endpoint.send()` chỉ gửi gói WireGuard tới địa chỉ UDP trực tiếp. Nhánh DERP và peer relay bị bỏ như mất gói, đồng thời đếm số gói bị chặn. Disco vẫn dùng DERP để dò đường. Bộ đếm `derp_data_bytes` ghi số byte WireGuard thực sự giao cho DERP, không gồm disco. |
 
 Mỗi đầu tự thực thi chính sách trong tiến trình của mình. TX không gửi gói tệp qua relay, RX không gửi gói phản hồi qua relay. Kênh điều khiển và PAKE của Croc vẫn đi qua điểm ghép phiên TCP 9009, như ADR 0003 cho phép.
@@ -27,9 +27,9 @@ Digest đã ghim của bản dựng hiện tại:
 
 | Binary | SHA-256 | Byte |
 | --- | --- | --- |
-| `windows-amd64/croc.exe` | `94e40e01df3fe423552765d41a36b8bed5780bb1269b64d3046f03da1b1bd083` | 24.086.528 |
-| `linux-amd64/croc` | `ca3e7e55848dd9f96106de63fb4ada27497fd42c24a0a1f2b66e6bc619dd5dde` | 24.002.684 |
-| `darwin-arm64/croc` | `86e3c57eb2cc8ad95db56ccee26752ff45b111757811a5c1c44f8f64f0d08505` | 22.224.834 |
+| `windows-amd64/croc.exe` | `18208e3ff2b51427e78380e249a5b7d7a6ea9e1ef52ffdae340b63a0aa63f885` | 24.088.576 |
+| `linux-amd64/croc` | `aba8b5c60e1f280ab4f22f680b326897d11058b25b7bcdab01c41aec7b1f7484` | 24.002.684 |
+| `darwin-arm64/croc` | `484cf31ef0531cf463942c15239605d2df69a0ff83f6ca75cebcd3ddb95dc852` | 22.224.866 |
 | `ratatoss-link/windows-amd64/ratatoss-link.exe` | `3da1b27523e1c1df4f5b999b9298637a5f1ae478d4a683e4b04e48f03a94ad66` | 20.650.496 |
 | `ratatoss-link/linux-amd64/ratatoss-link` | `97e386da1b5b1cdac3336f63172ae5d565cf9528efac85329f758528f9f367a1` | 20.611.196 |
 | `ratatoss-link/darwin-arm64/ratatoss-link` | `fd72dd1fd98ac0f969b9692a09c58e669b59432dd067f1cfede3c7a1982b4622` | 18.986.834 |
@@ -83,3 +83,7 @@ Node chạy sidecar khi người dùng mở hoặc nhập mã ghép trực tiế
 - Các ca nghiệm thu LAN, WAN chỉ IPv4, WAN chỉ IPv6, hai họ cùng thông, cả hai không thông và mất đường giữa phiên trên máy thật. Hồ sơ #60 và #78 giữ nguyên làm mốc đối chứng.
 - Tái sử dụng kết nối theo cặp (phần 2 của #89). Issue yêu cầu làm sau khi đã chứng minh đường trực tiếp trên lab. Croc CLI hiện mở một phiên cho mỗi tệp.
 - `ratatoss-link` trên hai máy, hai mạng khác nhau hay sau CGNAT. Hiện mới chạy nhiều sidecar trên cùng một máy macOS arm64.
+
+### Phiên Croc nhiều batch
+
+Bản vá `.3` có cờ `--ratatoss-multi` ở cả hai đầu. Ratatoss gửi thư mục staging chứa các tên batch tổng hợp. Croc báo tên và loại đường đo được khi đóng từng tệp. Adapter kiểm kích thước và SHA-256 trước khi Node lưu và gửi ACK cho batch đó. Các batch đã được ACK có thể chuyển tiếp trong lúc Croc vẫn nhận phần tiếp theo.

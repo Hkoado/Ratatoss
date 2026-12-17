@@ -31,7 +31,7 @@ CROC_REPOSITORY = "https://github.com/schollz/croc.git"
 CROC_TAG = "v11.6.5"
 CROC_COMMIT = "b97d50e03ed0afd54226052365fe9f5d4f96f5ad"
 GO_VERSION = "go1.27.3"
-VERSION = "11.6.5-ratatoss.direct.2"
+VERSION = "11.6.5-ratatoss.direct.3"
 TAILSCALE_MODULE = "tailscale.com"
 PATCHES = HERE / "patches"
 TARGETS = {
@@ -41,9 +41,9 @@ TARGETS = {
 }
 # Digests of the reproducible build, first produced by CI for PR #92.
 PINNED_SHA256 = {
-    "windows-amd64": "94e40e01df3fe423552765d41a36b8bed5780bb1269b64d3046f03da1b1bd083",
-    "linux-amd64": "ca3e7e55848dd9f96106de63fb4ada27497fd42c24a0a1f2b66e6bc619dd5dde",
-    "darwin-arm64": "86e3c57eb2cc8ad95db56ccee26752ff45b111757811a5c1c44f8f64f0d08505",
+    "windows-amd64": "18208e3ff2b51427e78380e249a5b7d7a6ea9e1ef52ffdae340b63a0aa63f885",
+    "linux-amd64": "aba8b5c60e1f280ab4f22f680b326897d11058b25b7bcdab01c41aec7b1f7484",
+    "darwin-arm64": "484cf31ef0531cf463942c15239605d2df69a0ff83f6ca75cebcd3ddb95dc852",
 }
 LINK_SOURCE = HERE / "ratatoss-link"
 LINK_VERSION = "1.0.0-ratatoss.1"

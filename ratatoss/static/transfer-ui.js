@@ -111,6 +111,7 @@
     const group = element("div", "rt-transfer-consent");
     const label = element("label", "rt-transfer-forward");
     const forward = element("input", "rt-checkbox");
+    forward.defaultChecked = true;
     forward.type = "checkbox";
     forward.dataset.transferFocus = "forward";
     label.append(forward, "Cho phép chuyển tiếp trong lượt gửi này");
@@ -197,8 +198,6 @@
       const controls = retainedControls ?? (view.state === "PENDING"
         ? consentControls(root, view.offer_id) : withdrawControls(root, view.offer_id));
       if (view.state === "PENDING") {
-        // The default follows the snapshot. Native checkbox edits keep their value.
-        controls.querySelector(".rt-checkbox").defaultChecked = view.allow_forward === true;
         const accept = controls.querySelector('[data-transfer-focus="accept"]');
         accept.disabled = noSpace;
         if (noSpace) accept.title = "Không đủ dung lượng trống";

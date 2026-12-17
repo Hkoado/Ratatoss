@@ -62,7 +62,7 @@ class SchedulerNoteTests(Fixture):
         _, source = self.loopback()
         job, _ = self.make_job(source, [self.b])
         body = self.status(source, job)
-        self.assertEqual(body["scheduler"], "fixed")
+        self.assertEqual(body["scheduler"], "PLARS")
         self.assertNotIn("scheduler_note", body)
         self.write_profile(PROFILE)
         _, source = self.loopback()

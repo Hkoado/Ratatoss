@@ -123,6 +123,7 @@ CREATE TABLE assignments (
     expires_at_ms INTEGER NOT NULL CHECK (expires_at_ms > created_at_ms),
     closed_at_ms INTEGER CHECK (closed_at_ms >= created_at_ms),
     ack_processed_at_ms INTEGER CHECK (ack_processed_at_ms >= created_at_ms),
+    session_id TEXT REFERENCES assignments(assignment_id),
     state TEXT NOT NULL CHECK (state IN ('OFFERED','RUNNING','ACKED','FAILED','EXPIRED','CANCELED')),
     CHECK (source_device_id <> target_device_id),
     CHECK ((state IN ('OFFERED','RUNNING')) = (closed_at_ms IS NULL)),
@@ -135,6 +136,7 @@ CREATE TABLE assignments (
 
 CREATE UNIQUE INDEX assignments_one_live ON assignments(job_id, target_device_id, batch_id)
     WHERE state IN ('OFFERED','RUNNING');
+CREATE INDEX assignments_session ON assignments(session_id) WHERE session_id IS NOT NULL;
 CREATE INDEX assignments_live_source ON assignments(source_device_id, expires_at_ms)
     WHERE state IN ('OFFERED','RUNNING');
 CREATE INDEX assignments_live_target ON assignments(target_device_id, expires_at_ms)

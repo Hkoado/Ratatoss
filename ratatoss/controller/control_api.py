@@ -263,6 +263,7 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify | No
             return connections.heartbeat(
                 registry, device_id, _uuid(body["boot_id"]), _count(body["free_rx_slots"]),
                 _count(body["free_tx_slots"]), _unique_list(body["active_assignment_ids"], is_uuid4),
+                batch_sessions=request.headers.get("x-ratatoss-batch-sessions") == "1",
             )
         return await run(request, apply, json_body=True)
 
