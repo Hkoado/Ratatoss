@@ -85,6 +85,38 @@ class Worker:
     ready_key: str = field(default_factory=lambda: str(uuid4()))
     cancel_event: threading.Event = field(default_factory=threading.Event)
     batches: tuple[tuple[str, int], ...] = ()
+    # Why the agent cancelled this worker, for the log line. None if it was not cancelled.
+    stop_reason: str | None = None
+
+
+_SAFE_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
+
+
+def _safe_failure_code(exc: BaseException) -> str:
+    """Return a fixed reason code for logs, never a message, path or session code."""
+    code = getattr(exc, "code", None)
+    if code is None and isinstance(exc, StoreError) and exc.args:
+        code = exc.args[0]
+    if isinstance(code, str) and _SAFE_CODE.fullmatch(code):
+        return code
+    if isinstance(exc, OSError):
+        number = getattr(exc, "winerror", None) or exc.errno
+        return f"OS_ERROR_{number}" if type(number) is int else "OS_ERROR"
+    return type(exc).__name__
+
+
+async def _wait_for_cleanup(future: asyncio.Future) -> bool:
+    """Wait until work finishes, even if the task is cancelled meanwhile.
+
+    Return whether a cancellation arrived. The caller raises it after cleanup.
+    """
+    cancelled = False
+    while not future.done():
+        try:
+            await asyncio.wait({future})
+        except asyncio.CancelledError:
+            cancelled = True
+    return cancelled
 
 
 def is_uuid4(value: object) -> bool:
@@ -112,7 +144,7 @@ def free_destination(directory: Path, name: str) -> Path:
 
 
 def failure_code(exc: BaseException) -> str:
-    code = getattr(exc, "code", None)
+    code = _safe_failure_code(exc)
     if code in FAIL_CODES:
         return code
     if code in ("INSUFFICIENT_LEASE_BUDGET",):
@@ -202,8 +234,11 @@ class NodeAgent:
             with suppress(asyncio.CancelledError):
                 await self._run_task
         tasks = [worker.task for worker in self.workers.values() if worker.task is not None]
+        for worker in self.workers.values():
+            worker.stop_reason = worker.stop_reason or "AGENT_STOPPING"
         for task in tasks:
-            task.cancel()
+            if not task.cancelling():
+                task.cancel()
         for task in tasks:
             with suppress(BaseException):
                 await task
@@ -265,7 +300,7 @@ class NodeAgent:
         return limit - sum(worker.role == role for worker in self.workers.values())
 
     def _open_jobs(self) -> list[dict]:
-        return [job for job in self.store.list_jobs(limit=200) if not job["closed"] and self.owns_job(job)]
+        return [job for job in self.store.list_open_jobs() if self.owns_job(job)]
 
     def owns_job(self, job: dict) -> bool:
         return True
@@ -425,7 +460,9 @@ class NodeAgent:
                 del self.workers[assignment_id]
             elif worker.phase in ("reserved", "preparing", "downloading", "sending"):
                 # The lease left the full snapshot: stop the transfer and discard staging.
-                worker.task.cancel()
+                worker.stop_reason = worker.stop_reason or "LEASE_WITHDRAWN"
+                if not worker.task.cancelling():
+                    worker.task.cancel()
         for assignment_id, assignment in assignments.items():
             worker = self.workers.get(assignment_id)
             if worker is None:
@@ -514,23 +551,46 @@ class NodeAgent:
         result = budget.evaluate(batch_bytes, remaining_lease_ms=remaining_lease_ms,
                                  remaining_adapter_ms=budget.adapter_timeout_ms)
         if not result.fits:
-            raise _LocalFailure("TRANSPORT_TIMEOUT")
+            raise _LocalFailure("INSUFFICIENT_LEASE_BUDGET")
         return budget.adapter_timeout_ms / 1000
 
+    def _log_stop(self, worker: Worker, reason: str, report: str | None = None) -> None:
+        """Log why a transfer stopped, with the controller lease left by the local clock.
+
+        ``expired`` tells a lost controller lease from the adapter's own deadline. Only
+        fixed codes and numbers are logged: no session code, path or exception text.
+        """
+        lease_left_ms = None
+        if worker.lease_deadline is not None:
+            lease_left_ms = math.floor((worker.lease_deadline - self.clock()) * 1000)
+        if lease_left_ms is not None and lease_left_ms <= 0:
+            expired = "LEASE"
+        elif reason == "TRANSPORT_TIMEOUT":
+            expired = "ADAPTER"
+        else:
+            expired = "NONE"
+        LOGGER.log(
+            logging.INFO if reason == "AGENT_STOPPING" else logging.WARNING,
+            "%s batch %d stopped in %s: reason=%s report=%s expired=%s lease_left_ms=%s attempt=%s",
+            worker.role, worker.batch_id, worker.phase, reason, report or "-", expired,
+            lease_left_ms if lease_left_ms is not None else "-", worker.assignment_id[:8],
+        )
+
     @staticmethod
-    async def _store_work(operation, *args, **kwargs):
+    async def _store_work(operation, *args, on_cancel=None, **kwargs):
         # Keep ownership of staging paths until a canceled worker's thread
         # has left the store operation.
         task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
         try:
-            return await asyncio.shield(task)
+            await asyncio.wait({task})
         except asyncio.CancelledError:
-            while not task.done():
-                with suppress(asyncio.CancelledError):
-                    await asyncio.wait({task})
+            if on_cancel is not None:
+                on_cancel()
+            await _wait_for_cleanup(task)
             if not task.cancelled():
                 task.exception()
             raise
+        return task.result()
 
     def _batch(self, job, assignment_id, index):
         segment = job["manifest"].batches[index]
@@ -594,13 +654,19 @@ class NodeAgent:
                         raise CrocError("CORRUPT")
                     await commit(*checkpoints[assignment_id])
             finished = True
+        except asyncio.CancelledError:
+            self._log_stop(worker, worker.stop_reason or "CANCELLED")
+            raise
         except ControllerUnavailable:
-            pass
+            self._log_stop(worker, "CONTROLLER_UNAVAILABLE")
         except (_LocalFailure, CrocError, StoreError) as exc:
             report = failure_code(exc)
-            self.job_errors[worker.job_id] = str(getattr(exc, "code", exc))
+            reason = _safe_failure_code(exc)
+            self._log_stop(worker, reason, report)
+            self.job_errors[worker.job_id] = reason
         except OSError:
             report = "NO_SPACE"
+            self._log_stop(worker, report, report)
         finally:
             for assignment_id, _ in worker.batches:
                 if assignment_id not in committed:
@@ -630,13 +696,17 @@ class NodeAgent:
                     available = free_space(self.store.root)
                     if available is not None and available < needed:
                         raise _LocalFailure("NO_SPACE")
-                return [
-                    (self._batch(job, assignment_id, index),
-                     held.enter_context(self.store.tx_batch(worker.job_id, index, cancel_event=worker.cancel_event)))
-                    for assignment_id, index in worker.batches
-                ]
+                items = []
+                for assignment_id, index in worker.batches:
+                    if worker.cancel_event.is_set():
+                        raise StoreError("TX_CANCELED")
+                    context = self.store.tx_batch(worker.job_id, index, cancel_event=worker.cancel_event)
+                    items.append((self._batch(job, assignment_id, index), held.enter_context(context)))
+                return items
+
+            worker.phase = "preparing"
+            items = await self._store_work(pin_all, on_cancel=worker.cancel_event.set)
             worker.phase = "sending"
-            items = await self._store_work(pin_all)
             timeout = session_budget_ms(self.budgets[worker.link].adapter_timeout_ms, len(items)) / 1000
             send = self.adapters(worker.link).send_batches(
                 items, worker.croc_code, timeout=timeout, lease_deadline=worker.lease_deadline,
@@ -645,16 +715,21 @@ class NodeAgent:
             if self.job_errors.get(worker.job_id) in {"NO_SPACE", "CROC_RENDEZVOUS_UNREACHABLE"}:
                 self.job_errors.pop(worker.job_id)
         except asyncio.CancelledError:
-            if not worker.cancel_event.is_set():
+            if (worker.stop_reason is not None or worker.phase == "preparing"
+                    or not worker.cancel_event.is_set()):
+                self._log_stop(worker, worker.stop_reason or "CANCELLED")
                 raise
             report = "CORRUPT"
+            self._log_stop(worker, "BATCH_INVALIDATED", report)
         except (_LocalFailure, CrocError, StoreError) as exc:
             report = failure_code(exc)
+            self._log_stop(worker, _safe_failure_code(exc), report)
             if isinstance(exc, CrocError) and exc.code == "CROC_RENDEZVOUS_UNREACHABLE":
                 self.job_errors[worker.job_id] = exc.code
         except OSError as exc:
             no_space = exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
             report = "NO_SPACE" if no_space else "TRANSPORT_TIMEOUT"
+            self._log_stop(worker, report, report)
         finally:
             worker.phase = "awaiting_ack"
             worker.croc_code = None
@@ -677,8 +752,9 @@ class NodeAgent:
         except asyncio.CancelledError:
             if not send.done():
                 send.cancel()
-                with suppress(BaseException):
-                    await send
+            await _wait_for_cleanup(send)
+            if not send.cancelled():
+                send.exception()
             raise
 
     async def _receive(self, worker: Worker, job: dict) -> None:
@@ -692,7 +768,8 @@ class NodeAgent:
             try:
                 ready = await self._call("POST", f"/v1/assignments/{worker.assignment_id}/ready",
                                          key=worker.ready_key)
-            except ControllerError:
+            except ControllerError as exc:
+                self._log_stop(worker, "LEASE_WITHDRAWN" if exc.status == 410 else "READY_REJECTED")
                 return
             code, remaining = ready.get("croc_code"), ready.get("lease_remaining_ms")
             if not isinstance(code, str) or type(remaining) is not int:
@@ -714,15 +791,18 @@ class NodeAgent:
                 await asyncio.to_thread(self.store.commit_receive, worker.assignment_id)
             committed = True
         except asyncio.CancelledError:
+            self._log_stop(worker, worker.stop_reason or "CANCELLED")
             await asyncio.to_thread(self.store.abort_receive, worker.assignment_id, state="CANCELED")
             raise
         except ControllerUnavailable:
-            pass
+            self._log_stop(worker, "CONTROLLER_UNAVAILABLE")
         except (_LocalFailure, CrocError, StoreError) as exc:
             report = failure_code(exc)
             self.job_errors[worker.job_id] = str(getattr(exc, "code", exc))
-        except OSError:
+            self._log_stop(worker, _safe_failure_code(exc), report)
+        except OSError as exc:
             report = "NO_SPACE"
+            self._log_stop(worker, _safe_failure_code(exc), report)
         finally:
             self.workers.pop(worker.assignment_id, None)
             if not committed:
@@ -742,15 +822,31 @@ class NodeAgent:
         entered = False
         try:
             job = await asyncio.to_thread(self.store.local_job, worker.job_id)
+            if job is None:
+                raise _LocalFailure("NO_SLOT")
             segment = job["manifest"].batches[worker.batch_id]
             timeout = self._check_budget(worker, segment.size)
-            worker.phase = "sending"
+            worker.phase = "preparing"
             context = self.store.tx_batch(worker.job_id, worker.batch_id, cancel_event=worker.cancel_event)
-            path = await asyncio.to_thread(context.__enter__)
+            # Collect errors before shielding. Otherwise Python 3.14 emits
+            # the preparation traceback if the outer wait is cancelled.
+            enter = asyncio.gather(asyncio.to_thread(context.__enter__), return_exceptions=True)
+            try:
+                path, = await asyncio.shield(enter)
+            except asyncio.CancelledError:
+                # The preparing thread outlives the cancel. Ask it to stop reading, then wait so
+                # the store's hold and partial copy are released below and not left behind.
+                worker.cancel_event.set()
+                await _wait_for_cleanup(enter)
+                entered = not isinstance(enter.result()[0], BaseException)
+                raise
+            if isinstance(path, BaseException):
+                raise path
             entered = True
             adapter = self.adapters(worker.link)
             # Recheck after the store pinned the batch: preparing a source batch reads disk.
             timeout = self._check_budget(worker, segment.size)
+            worker.phase = "sending"
             try:
                 await self._send_with_cancel(worker, adapter.send(
                     path, worker.croc_code,
@@ -762,22 +858,32 @@ class NodeAgent:
             except asyncio.CancelledError:
                 if worker.cancel_event.is_set():
                     report = "CORRUPT"
+                    self._log_stop(worker, "BATCH_INVALIDATED", report)
                 else:
                     raise
+        except asyncio.CancelledError:
+            self._log_stop(worker, worker.stop_reason or "CANCELLED")
+            raise
         except (_LocalFailure, CrocError, StoreError) as exc:
             report = failure_code(exc)
+            self._log_stop(worker, _safe_failure_code(exc), report)
             if isinstance(exc, CrocError) and exc.code == "CROC_RENDEZVOUS_UNREACHABLE":
                 self.job_errors[worker.job_id] = exc.code
-        except OSError:
+        except OSError as exc:
             report = "TRANSPORT_TIMEOUT"
+            self._log_stop(worker, _safe_failure_code(exc), report)
         finally:
             # Hold this assignment through the receiver's hash check and ACK.
             # The controller can still list it as RUNNING after this send exits.
             worker.phase = "awaiting_ack"
             worker.croc_code = None
             if entered:
+                leave = asyncio.ensure_future(asyncio.to_thread(context.__exit__, None, None, None))
+                cancelled = await _wait_for_cleanup(leave)
                 with suppress(Exception):
-                    await asyncio.to_thread(context.__exit__, None, None, None)
+                    leave.result()
+                if cancelled:
+                    raise asyncio.CancelledError
         if report is not None:
             await self._report_failure(worker.assignment_id, report)
         self.wake()
@@ -975,12 +1081,31 @@ class NodeAgent:
                 await self._maybe_publish(job_id, automatic=True)
 
     async def _close_missing_job(self, job_id: str) -> None:
+        await self._stop_job_workers(job_id, "JOB_NOT_FOUND")
         await asyncio.to_thread(self.store.close_job, job_id)
 
-    async def _stop_job_workers(self, job_id: str) -> None:
+    async def _stop_job_workers(self, job_id: str, reason: str = "JOB_STOPPED") -> None:
+        """Stop a job's transfers and release their slots and store holds.
+
+        A stopped job is not polled again (a paired target's agent stops ticking), so its
+        workers cannot wait for the lease to leave the controller's snapshot.
+        """
+        current = asyncio.current_task()
+        tasks = []
         for worker in list(self.workers.values()):
-            if worker.job_id == job_id and worker.task is not None:
-                worker.task.cancel()
+            if worker.job_id != job_id:
+                continue
+            worker.stop_reason = worker.stop_reason or reason
+            if worker.task is not None and worker.task is not current:
+                if not worker.task.cancelling():
+                    worker.task.cancel()
+                tasks.append(worker.task)
+        if tasks:
+            await asyncio.wait(tasks)
+            await asyncio.gather(*tasks, return_exceptions=True)
+        for assignment_id, worker in list(self.workers.items()):
+            if worker.job_id == job_id and (worker.task is None or worker.task.done()):
+                del self.workers[assignment_id]
 
     # ---- local API actions ----------------------------------------------
 
@@ -1263,9 +1388,8 @@ class NodeAgent:
 
     async def confirm_relay(self, offer_id: str, relay_profile: str) -> dict:
         """Send this target's own confirmation that a relay may carry its missing batches."""
-        job = next((job for job in await asyncio.to_thread(self.store.list_jobs, limit=200)
-                    if job["offer_id"] == offer_id), None)
-        if job is None or job["consent"] != "ACCEPT" or job["closed"]:
+        job = await asyncio.to_thread(self.store.local_job_for_offer, offer_id)
+        if job is None or not self.owns_job(job) or job["consent"] != "ACCEPT" or job["closed"]:
             raise AgentError("STATE_CONFLICT", "Lượt nhận không còn hiệu lực trên máy này.")
         proposal = ((self.statuses.get(job["job_id"]) or {}).get("target") or {}).get("relay_proposal")
         if not proposal or proposal.get("relay_profile") != relay_profile:
@@ -1278,12 +1402,11 @@ class NodeAgent:
         return result
 
     async def withdraw_offer(self, offer_id: str) -> dict:
-        job = next((job for job in await asyncio.to_thread(self.store.list_jobs, limit=200)
-                    if job["offer_id"] == offer_id), None)
-        if job is not None and job["consent"] == "ACCEPT" and not job["closed"]:
+        job = await asyncio.to_thread(self.store.local_job_for_offer, offer_id)
+        if job is not None and self.owns_job(job) and job["consent"] == "ACCEPT" and not job["closed"]:
             # Block local RX/TX before telling the controller.
             await asyncio.to_thread(self.store.withdraw_target, job["job_id"])
-            await self._stop_job_workers(job["job_id"])
+            await self._stop_job_workers(job["job_id"], "TARGET_WITHDREW")
         result = await self._action("POST", f"/v1/offers/{offer_id}/withdraw", key=str(uuid4()))
         self._next_status = 0
         self.wake()
@@ -1309,7 +1432,7 @@ class NodeAgent:
                 await self._finish_publication_cancel(job_id)
                 return {"job_id": job_id, "state": "CANCELED"}
         result = await self._action("POST", f"/v1/jobs/{job_id}/cancel", key=str(uuid4()))
-        await self._stop_job_workers(job_id)
+        await self._stop_job_workers(job_id, "USER_CANCELLED")
         await asyncio.to_thread(self.store.close_job, job_id)
         # The closed job is no longer polled, so keep the controller's answer for the UI.
         if isinstance(result, dict) and result.get("state"):
@@ -1321,7 +1444,8 @@ class NodeAgent:
 
     async def snapshot(self) -> dict:
         """Build the view the loopback UI renders. It never includes tokens or Croc codes."""
-        jobs = [job for job in await asyncio.to_thread(self.store.list_jobs, limit=50) if self.owns_job(job)]
+        jobs = await asyncio.to_thread(self.store.list_jobs, include_all_open=True)
+        jobs = [job for job in jobs if self.owns_job(job)]
         local_offers = {job["offer_id"]: job for job in jobs if job["offer_id"]}
         offers = []
         for offer in self.offers:
