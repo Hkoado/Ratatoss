@@ -752,7 +752,9 @@ class CrocAdapter:
                                   observe_measurement=observe_measurement, observe_batches=on_complete is not None,
                                   rendezvous=self.relay.endpoint)
 
-        last_checkpoint = started
+        # Croc still has to reach the rendezvous before there can be a batch.
+        # The session deadline bounds startup; the idle timer bounds gaps between batches.
+        last_checkpoint = None
 
         async def drain_batches():
             nonlocal last_checkpoint
@@ -767,7 +769,7 @@ class CrocAdapter:
                     return
                 if not self.relay.direct_only or policy_verified:
                     await on_complete(name, sample, observed_at)
-                last_checkpoint = time.monotonic()
+                    last_checkpoint = time.monotonic()
 
         reader = None
         try:
@@ -794,7 +796,8 @@ class CrocAdapter:
                 if exit_code is not None:
                     break
                 await drain_batches()
-                if on_complete is not None and idle_timeout is not None and time.monotonic() >= last_checkpoint + idle_timeout:
+                if (last_checkpoint is not None and idle_timeout is not None
+                        and time.monotonic() >= last_checkpoint + idle_timeout):
                     raise CrocError("TRANSPORT_TIMEOUT")
                 await asyncio.sleep(min(0.025, max(0, deadline - time.monotonic())))
             if exit_code is None:
