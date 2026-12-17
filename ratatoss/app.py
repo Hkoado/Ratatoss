@@ -23,7 +23,7 @@ from starlette.requests import ClientDisconnect
 
 from .cache_cleanup import cache_retention_days, close_grace_ms, scan_cache
 from .settings import DEFAULT_NODE_PORT, LOOPBACK
-from .store import StoreError
+from .store import BROWSER_UPLOAD_PREFIX, StoreError
 
 LOGGER = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
@@ -310,7 +310,7 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
             # The upload and its immutable source snapshot overlap during import.
             if shutil.disk_usage(root).free < 2 * size:
                 return _error(507, "NO_SPACE", "Không đủ chỗ để nhập tệp.")
-            with tempfile.TemporaryDirectory(prefix=".upload-", dir=root) as directory:
+            with tempfile.TemporaryDirectory(prefix=BROWSER_UPLOAD_PREFIX, dir=root) as directory:
                 path = Path(directory) / safe_file_name(name)
                 received = 0
                 with path.open("xb") as stream:
