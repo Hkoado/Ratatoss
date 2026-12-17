@@ -11,7 +11,7 @@ from .settings import local_absolute_path
 
 Role = Literal["node", "controller"]
 NODE_DATABASE_NAME = "node.sqlite3"
-SCHEMA_VERSIONS = {"node": 4, "controller": 4}
+SCHEMA_VERSIONS = {"node": 4, "controller": 5}
 BUSY_TIMEOUT_MS = 5000
 # Controller schema 2 adds the table below. Keep it identical to spec/db/controller.sql.
 RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
@@ -29,6 +29,17 @@ ROUTE_MEASUREMENTS_DDL = """CREATE TABLE route_measurements (
     goodput_bps INTEGER NOT NULL CHECK (goodput_bps > 0),
     PRIMARY KEY (source_device_id, target_device_id, kind),
     CHECK (source_device_id <> target_device_id)
+) STRICT"""
+# Controller schema 5 retains setup separately so an ACK without it doesn't refresh its age.
+ROUTE_SETUP_MEASUREMENTS_DDL = """CREATE TABLE route_setup_measurements (
+    source_device_id TEXT NOT NULL,
+    target_device_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    measured_at_ms INTEGER NOT NULL CHECK (measured_at_ms >= 0),
+    setup_ms INTEGER NOT NULL CHECK (setup_ms BETWEEN 1 AND 2147483647),
+    PRIMARY KEY (source_device_id, target_device_id, kind),
+    FOREIGN KEY (source_device_id, target_device_id, kind)
+        REFERENCES route_measurements(source_device_id, target_device_id, kind)
 ) STRICT"""
 # Node schema 3 adds the local pair store (ADR 0004). Keep it identical to spec/db/node.sql.
 NODE_PAIRS_DDL = """CREATE TABLE pairs (
@@ -154,6 +165,8 @@ def open_database(path: Path, role: Role) -> sqlite3.Connection:
                 if version < 4:
                     connection.execute("ALTER TABLE assignments ADD COLUMN session_id TEXT REFERENCES assignments(assignment_id)")
                     connection.execute("CREATE INDEX assignments_session ON assignments(session_id) WHERE session_id IS NOT NULL")
+                if version < 5:
+                    connection.execute(ROUTE_SETUP_MEASUREMENTS_DDL)
             elif role == "node" and version < target_version:
                 if version < 2:
                     connection.execute(

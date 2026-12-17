@@ -113,6 +113,8 @@ def tick_record(*, job_id: str, tick: int, now_ms: int, snapshot: Snapshot,
                         "lease_budget_ms": route.lease_budget_ms,
                         "lease_margin_ms": route.lease_margin_ms,
                         "lease_setup_ms": route.lease_setup_ms,
+                        **({"lease_goodput_bps": route.lease_goodput_bps}
+                           if route.lease_goodput_bps is not None else {}),
                         "eligible_batches": sorted(route.eligible_batches)
                         if route.eligible_batches is not None else None,
                     } if route.link else {}),

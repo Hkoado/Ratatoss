@@ -8,10 +8,10 @@ from ..plars_decision_log import tick_record
 from ..lease_profile import MAX_SESSION_BATCHES, evaluate_lease_budget, session_budget_ms
 from ..plars_selection import (
     LEASE_BUDGET, SHORTEST_ETA_FIRST, Batch, Device, Rejection,
-    SelectionRound, SharedResource, Snapshot, select_assignments,
+    SelectionRound, SharedResource, Snapshot, route_fits, route_rates, select_assignments,
 )
-from .config import ControllerConfig, EMBEDDED_SETUP_MS
-from .leases import maintain_dispatchable_leases
+from .config import ControllerConfig
+from .leases import ROUTE_SAMPLE_CLOCK_SKEW_MS, ROUTE_SAMPLE_MAX_AGE_MS, maintain_dispatchable_leases
 from .plars_eta import Hold, target_etas
 from .plars_policy import (
     MAX_FORECAST_WORK, Mode, fixed_gateway, gateway_candidates, may_forward, paths_for_mode, projected_makespan,
@@ -82,8 +82,6 @@ class PlarsScheduler:
             ))
             leased = frozenset((row["target_device_id"], row["batch_id"]) for row in live)
             routes, rejected, samples = self.routes(chooser, job_id, devices, batches, leased, measured)
-            if self.policy.adaptive_sessions:
-                routes = self.prefer_measured_forwarding(routes, devices, live)
             deadlines = {(row["target_device_id"], row["batch_id"]): row["expires_at_ms"] - registry.now_ms
                          for row in live}
             snapshot = Snapshot(
@@ -97,6 +95,8 @@ class PlarsScheduler:
                 max_selections=max(0, self.config.schedule.max_sessions - len(live_sessions) - len(issued))
                 if job["state"] == "OPEN" else 0,
             )
+            if self.policy.adaptive_sessions:
+                snapshot = replace(snapshot, routes=self.prefer_measured_forwarding(snapshot, live))
             devices, _ = target_etas(snapshot, holds, deadlines)
             snapshot = replace(snapshot, devices=devices)
             mode, adopted, mode_decision = self.mode(
@@ -117,6 +117,7 @@ class PlarsScheduler:
             cooldowns = self.lease_decisions(registry, job_id, live, result)
             selected = snapshot.leased | {(item.target_id, item.batch_id) for item in result.selections}
             grouped = {}
+            route_map = {(route.source_id, route.target_id, route.link): route for route in snapshot.routes}
             staging_limited = {
                 (row["source_device_id"], row["target_device_id"], row["relay_profile"])
                 for row in registry.rows(
@@ -132,7 +133,8 @@ class PlarsScheduler:
                 if (self.policy.adaptive_sessions and (source, target, link) not in staging_limited
                         and registry.slot_report(source).batch_sessions
                         and registry.slot_report(target).batch_sessions):
-                    batch_ids = self.session_batches(snapshot, selection, selected)
+                    route = route_map[source, target, link]
+                    batch_ids = self.session_batches(snapshot, route, selection, selected, result.selections)
                     selected |= {(target, batch_id) for batch_id in batch_ids}
                 assignment_id = reserve_session(
                     registry, job_id, batch_ids, source, target, link,
@@ -157,7 +159,8 @@ class PlarsScheduler:
                 for item in record["selections"]:
                     if batch_ids := grouped.get((item["target_id"], item["batch_id"])):
                         item["batch_ids"] = list(batch_ids)
-                        extra = sum(sizes[batch_id] for batch_id in batch_ids[1:])
+                        extra = sum(sizes[batch_id] for batch_id in batch_ids if batch_id != item["batch_id"])
+                        item["batch_id"] = batch_ids[0]
                         for field in ("wan_bytes", "origin_bytes"):
                             if item[field]:
                                 item[field] += extra
@@ -287,15 +290,22 @@ class PlarsScheduler:
                     estimate = replace(estimate, setup_ms=link_estimate.setup_ms)
                 if not goodput_count:
                     estimate = replace(estimate, goodput_bps=link_estimate.goodput_bps)
+            setup_budget = max(estimate.setup_ms, profile.setup_budget_ms)
             observation = (measured or {}).get((source_id, target_id, kind))
             if observation is not None:
                 estimate = replace(estimate, goodput_bps=observation["goodput_bps"],
                                    wan=observation["kind"] != "lan")
                 goodput_count += 1
+                if observation["setup_ms"] is not None:
+                    estimate = replace(estimate, setup_ms=observation["setup_ms"])
+                    setup_count += 1
             route = replace(
                 estimate, link=link, verify_ms=profile.verify_commit_ms,
                 lease_budget_ms=min(profile.lease_ms, profile.adapter_timeout_ms),
-                lease_margin_ms=profile.margin_ms, lease_setup_ms=profile.setup_budget_ms,
+                lease_margin_ms=profile.margin_ms, lease_setup_ms=setup_budget,
+                # Legacy elapsed time starts at the file request. It can rank
+                # paths, but request overhead must not shrink the locked budget.
+                lease_goodput_bps=profile.min_goodput_bps if observation is not None else None,
             )
             eligible = frozenset(batch for batch, size in sizes.items()
                                  if chooser.fits(source_id, target_id, link, size))
@@ -319,17 +329,21 @@ class PlarsScheduler:
         # Drop stale observations after devices may have changed network. Leave
         # some clock skew for the peer that stamped the verified payload.
         measurements = {}
+        fresh = (registry.now_ms - ROUTE_SAMPLE_MAX_AGE_MS, registry.now_ms + ROUTE_SAMPLE_CLOCK_SKEW_MS)
         for row in registry.rows(
-            "SELECT * FROM route_measurements WHERE measured_at_ms BETWEEN ? AND ? "
-            "ORDER BY measured_at_ms DESC",
-            (registry.now_ms - 15 * 60_000, registry.now_ms + 60_000),
+            "SELECT r.*, CASE WHEN s.measured_at_ms BETWEEN ? AND ? THEN s.setup_ms END AS setup_ms "
+            "FROM route_measurements r LEFT JOIN route_setup_measurements s "
+            "USING (source_device_id, target_device_id, kind) "
+            "WHERE r.measured_at_ms BETWEEN ? AND ? ORDER BY r.measured_at_ms DESC",
+            (*fresh, *fresh),
         ):
             kind = "relay" if row["kind"] == "relay" else "direct"
             measurements.setdefault((row["source_device_id"], row["target_device_id"], kind), row)
         return measurements
 
     @staticmethod
-    def prefer_measured_forwarding(routes, devices, live):
+    def prefer_measured_forwarding(snapshot, live):
+        routes, devices = snapshot.routes, snapshot.devices
         devices_by_id = {device.device_id: device for device in devices}
         origin = next(device for device in devices if device.is_origin)
         external = {route.target_id: route for route in routes
@@ -338,18 +352,36 @@ class PlarsScheduler:
         incoming = defaultdict(set)
         for row in live:
             incoming[row["target_device_id"]].add(row["batch_id"])
+        available = {resource.resource_id: resource.available_bps for resource in snapshot.resources}
+        sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
+        verified_paths = defaultdict(set)
+        for route in routes:
+            if route.source_id != origin.device_id:
+                verified_paths[route.target_id].update(
+                    devices_by_id[route.source_id].verified_batches & route.eligible_batches,
+                )
 
-        # Only a currently usable route with measured LAN throughput above the
-        # external route can claim work from it. Missing or cooled-down routes
-        # leave the origin available.
+        # Use fast measured LAN hops to decide where to seed future work.
+        # Verified candidates compete with each other in the regular ETA choice.
         local = defaultdict(list)
         for route in routes:
             source = devices_by_id[route.source_id]
             external_route = external.get(route.target_id)
-            if (not route.wan and not source.is_origin
+            if (not route.wan and route.link == "direct" and not source.is_origin
                     and (0 in source.tx_slot_free_in_ms or route.source_id in transmitting)
-                    and external_route is not None and route.goodput_bps > external_route.goodput_bps):
-                local[route.target_id].append(route)
+                    and external_route is not None):
+                rate, budget_rate = route_rates(route, available)
+                origin_rate, _ = route_rates(external_route, available)
+                if not rate or rate <= origin_rate:
+                    continue
+                eligible = frozenset(batch for batch in route.eligible_batches & external_route.eligible_batches
+                    if route_fits(route, sizes[batch], budget_rate)
+                                     and route.setup_ms + (sizes[batch] * 8000 + rate - 1) // rate
+                                     <= external_route.setup_ms
+                                     + (sizes[batch] * 8000 + max(1, origin_rate) - 1) // max(1, origin_rate))
+                if not eligible:
+                    continue
+                local[route.target_id].append(replace(route, eligible_batches=eligible))
 
         def downstream(seed):
             found = {seed}
@@ -371,9 +403,10 @@ class PlarsScheduler:
             for route in candidates:
                 verified = devices_by_id[route.source_id].verified_batches
                 shareable = (verified | incoming[route.source_id]) & route.eligible_batches
-                deferred[target].update(shareable)
+                deferred[target].update(shareable - verified_paths[target])
                 if (0 in receiver.rx_slot_free_in_ms
-                        and shareable - receiver.verified_batches - incoming[target]):
+                        and 0 in devices_by_id[route.source_id].tx_slot_free_in_ms
+                        and verified & shareable - receiver.verified_batches - incoming[target]):
                     local_work.add(route.source_id)
 
         # Seed an eligible receiver that can serve more of the measured
@@ -384,64 +417,108 @@ class PlarsScheduler:
             if seed_route is None:
                 continue
             seedable = (seed_route.eligible_batches & origin.verified_batches) - devices_by_id[seed].verified_batches
-            for target in targets:
-                if rank[seed] < rank[target]:
-                    deferred[target].update(seedable)
+            for target, candidates in local.items():
+                if target in targets and rank[seed] < rank[target]:
+                    for candidate in candidates:
+                        if candidate.source_id == seed:
+                            deferred[target].update(seedable & candidate.eligible_batches - verified_paths[target])
         preferred = []
         for route in routes:
-            if route.wan:
-                eligible = route.eligible_batches - deferred[route.target_id]
+            if route.wan and route.link == "direct":
+                eligible = route.eligible_batches
+                if route.source_id == origin.device_id:
+                    eligible -= deferred[route.target_id]
                 origin_route = external.get(route.target_id)
                 # Keep a forwarder's slot for verified work on a faster path
                 # when the origin can serve the same WAN work at the same rate.
                 if (route.source_id in local_work and origin_route is not None
-                        and origin_route.goodput_bps >= route.goodput_bps):
-                    eligible -= origin_route.eligible_batches & origin.verified_batches
+                        and 0 in origin.tx_slot_free_in_ms):
+                    peer_rate, _ = route_rates(route, available)
+                    origin_rate, budget_rate = route_rates(origin_route, available)
+                    if origin_rate >= peer_rate > 0 and origin_route.setup_ms <= route.setup_ms:
+                        eligible -= {batch for batch in origin_route.eligible_batches & origin.verified_batches
+                                     if route_fits(origin_route, sizes[batch], budget_rate)}
                 route = replace(route, eligible_batches=eligible)
             preferred.append(route)
         return tuple(preferred)
 
-    def session_batches(self, snapshot, selection, reserved):
+    def session_batches(self, snapshot, route, selection, reserved, selections):
         """Extend a grant to contiguous missing batches without taking another slot."""
         devices = {device.device_id: device for device in snapshot.devices}
         source = devices[selection.source_id]
         target = devices[selection.target_id]
-        route = next(route for route in snapshot.routes if
-                     (route.source_id, route.target_id, route.link)
-                     == (selection.source_id, selection.target_id, selection.link))
         profile = self.config.lease_profiles[route.link]
         eligible = (route.eligible_batches & source.verified_batches) - target.verified_batches
         eligible -= {batch for device, batch in reserved if device == target.device_id}
-        contenders = any(
-            other.source_id == source.device_id and other.target_id != target.device_id
-            and ((other.eligible_batches & source.verified_batches)
-                 - devices[other.target_id].verified_batches
-                 - {batch for device, batch in snapshot.leased if device == other.target_id})
-            for other in snapshot.routes
-        )
         sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
-        first = selection.batch_id
-        batches = [first]
-        total = sizes[first]
-        for candidate in range(first + 1, first + MAX_SESSION_BATCHES):
-            if candidate not in eligible:
-                break
-            count = len(batches) + 1
-            payload = total + sizes[candidate]
-            if contenders and payload * 8_000 > selection.goodput_bps * 2 * EMBEDDED_SETUP_MS:
-                break
-            budget = evaluate_lease_budget(
+        first = last = selection.batch_id
+        if self.session_contended(snapshot, route, selection, selections, devices, sizes, reserved):
+            return (first,)
+
+        def fits(payload, count):
+            return evaluate_lease_budget(
                 batch_bytes=payload, min_goodput_bps=min(selection.goodput_bps, profile.min_goodput_bps),
                 remaining_lease_ms=session_budget_ms(profile.lease_ms, count),
                 remaining_adapter_ms=session_budget_ms(profile.adapter_timeout_ms, count),
-                remaining_setup_ms=profile.setup_budget_ms, verify_commit_ms=profile.verify_commit_ms * count,
+                remaining_setup_ms=route.lease_setup_ms,
+                verify_commit_ms=profile.verify_commit_ms * count,
                 margin_ms=profile.margin_ms,
-            )
-            if not budget.fits:
+            ).fits
+
+        total = sizes[first]
+        # The quickest individual batch can be the short tail. Extend toward
+        # the start of its run before adding later batches.
+        while first - 1 in eligible and last - first + 1 < MAX_SESSION_BATCHES:
+            payload = total + sizes[first - 1]
+            if not fits(payload, last - first + 2):
                 break
-            batches.append(candidate)
+            first -= 1
             total = payload
-        return tuple(batches)
+        while last + 1 in eligible and last - first + 1 < MAX_SESSION_BATCHES:
+            payload = total + sizes[last + 1]
+            if not fits(payload, last - first + 2):
+                break
+            last += 1
+            total = payload
+        return tuple(range(first, last + 1))
+
+    @staticmethod
+    def session_contended(snapshot, route, selection, selections, devices, sizes, reserved):
+        """Would releasing this grant let another ready receiver use its resources?"""
+        tx = Counter(item.source_id for item in selections)
+        rx = Counter(item.target_id for item in selections)
+        links = Counter(item.link for item in selections)
+        initial_links = dict(snapshot.link_slots)
+        available = {resource.resource_id: resource.available_bps for resource in snapshot.resources}
+        resources = {(item.source_id, item.target_id, item.link): item.resources for item in snapshot.routes}
+        for item in selections:
+            for resource in resources[item.source_id, item.target_id, item.link]:
+                available[resource] -= item.goodput_bps
+        released = available.copy()
+        for resource in route.resources:
+            released[resource] += selection.goodput_bps
+        for other in snapshot.routes:
+            if other.target_id == route.target_id:
+                continue
+            sender, receiver = devices[other.source_id], devices[other.target_id]
+            if receiver.rx_slot_free_in_ms.count(0) <= rx[receiver.device_id]:
+                continue
+            same_tx = other.source_id == route.source_id
+            same_link = other.link == route.link
+            free_tx = sender.tx_slot_free_in_ms.count(0) - tx[sender.device_id]
+            free_link = initial_links[other.link] - links[other.link]
+            if free_tx + same_tx <= 0 or free_link + same_link <= 0:
+                continue
+            _, rate = route_rates(other, available)
+            _, released_rate = route_rates(other, released)
+            missing = (other.eligible_batches & sender.verified_batches) - receiver.verified_batches
+            if released_rate and any(
+                (receiver.device_id, batch) not in reserved and route_fits(other, sizes[batch], released_rate)
+                and (free_tx <= 0 or free_link <= 0 or not rate or not route_fits(other, sizes[batch], rate))
+                for batch in missing
+            ):
+                return True
+        return False
 
     def mode(self, job_id, now, snapshot, samples, busy):
         configured = self.policy.mode

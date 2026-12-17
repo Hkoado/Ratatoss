@@ -11,6 +11,8 @@ from ..lease_profile import evaluate_lease_budget, session_budget_ms
 from .registry import HEARTBEAT_TIMEOUT_MS, SQLITE_MAX_INTEGER, Registry, RegistryError, online, utc
 
 LIVE_STATES = ("OFFERED", "RUNNING")
+ROUTE_SAMPLE_MAX_AGE_MS = 15 * 60_000
+ROUTE_SAMPLE_CLOCK_SKEW_MS = 60_000
 
 
 @dataclass(frozen=True)
@@ -228,17 +230,27 @@ class RouteMeasurement:
     kind: str
     elapsed_ns: int
     measured_at_ms: int
+    setup_ms: int | None = None
 
     def record(self, registry: Registry, assignment: sqlite3.Row):
         goodput = min(SQLITE_MAX_INTEGER, max(1, assignment["size_bytes"] * 8_000_000_000 // self.elapsed_ns))
+        key = (assignment["source_device_id"], assignment["target_device_id"], self.kind)
         registry.db.execute(
             "INSERT INTO route_measurements VALUES (?, ?, ?, ?, ?) "
             "ON CONFLICT(source_device_id, target_device_id, kind) DO UPDATE SET "
             "measured_at_ms = excluded.measured_at_ms, goodput_bps = excluded.goodput_bps "
             "WHERE excluded.measured_at_ms >= route_measurements.measured_at_ms",
-            (assignment["source_device_id"], assignment["target_device_id"], self.kind,
-             self.measured_at_ms, goodput),
+            (*key, self.measured_at_ms, goodput),
         )
+        if (self.setup_ms is not None and registry.now_ms - ROUTE_SAMPLE_MAX_AGE_MS <= self.measured_at_ms
+                <= registry.now_ms + ROUTE_SAMPLE_CLOCK_SKEW_MS):
+            registry.db.execute(
+                "INSERT INTO route_setup_measurements VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(source_device_id, target_device_id, kind) DO UPDATE SET "
+                "measured_at_ms = excluded.measured_at_ms, setup_ms = excluded.setup_ms "
+                "WHERE excluded.measured_at_ms >= route_setup_measurements.measured_at_ms",
+                (*key, self.measured_at_ms, self.setup_ms),
+            )
 
 
 def ack(registry: Registry, device_id: str, assignment_id: str, batch_sha256: str, *,
@@ -268,6 +280,18 @@ def ack(registry: Registry, device_id: str, assignment_id: str, batch_sha256: st
         _audit(registry, row, outcome)
     if (measurement is not None and row["size_bytes"] > 0
             and (measurement.kind == "relay") == (row["relay_profile"] in relay_links)):
+        # Only the final ACK for a session carries setup, regardless of file order.
+        # The ACK is processed once,
+        # including when the sender replays it with a new idempotency key.
+        if measurement.setup_ms is not None and (
+            row["state"] != "RUNNING"
+            or (row["session_id"] and registry.row(
+                "SELECT 1 FROM assignments WHERE session_id = ? AND assignment_id <> ? "
+                "AND ack_processed_at_ms IS NULL",
+                (row["session_id"], row["assignment_id"]),
+            ))
+        ):
+            measurement = replace(measurement, setup_ms=None)
         measurement.record(registry, row)
     registry.db.execute(
         "UPDATE assignments SET ack_processed_at_ms = max(created_at_ms, ?), "

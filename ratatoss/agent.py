@@ -604,12 +604,14 @@ class NodeAgent:
         accept_measurement = False
         finished = False
 
-        async def commit(batch, sample, stopped_at):
+        async def commit(batch, sample, stopped_at, setup_ms=None):
             assignment_id = str(batch.attempt_id)
             options = {}
             if accept_measurement and sample is not None:
                 options["measurement"] = {"kind": sample.kind, "elapsed_ns": sample.elapsed_ns,
                                           "measured_at": stopped_at}
+                if setup_ms is not None:
+                    options["measurement"]["setup_ms"] = setup_ms
             await self._store_work(self.store.commit_receive, assignment_id, **options)
             committed.add(assignment_id)
 
@@ -644,15 +646,18 @@ class NodeAgent:
             worker.lease_deadline = sent_at + remaining / 1000
             timeout = session_budget_ms(self.budgets[worker.link].adapter_timeout_ms, len(items)) / 1000
             worker.phase = "downloading"
-            await self.adapters(worker.link).receive_batches(
+            process = await self.adapters(worker.link).receive_batches(
                 items, code, timeout=timeout, lease_deadline=worker.lease_deadline, on_received=received,
             )
             worker.phase = "verifying"
-            for assignment_id, _ in worker.batches:
-                if assignment_id not in committed:
-                    if assignment_id not in checkpoints:
-                        raise CrocError("CORRUPT")
-                    await commit(*checkpoints[assignment_id])
+            setup_ms = (getattr(process, "setup_ms", None)
+                        if ready.get("accepts_setup_measurement") is True else None)
+            pending = [assignment_id for assignment_id, _ in worker.batches if assignment_id not in committed]
+            for assignment_id in pending:
+                if assignment_id not in checkpoints:
+                    raise CrocError("CORRUPT")
+                await commit(*checkpoints[assignment_id],
+                             setup_ms=setup_ms if assignment_id == pending[-1] else None)
             finished = True
         except asyncio.CancelledError:
             self._log_stop(worker, worker.stop_reason or "CANCELLED")
@@ -786,6 +791,9 @@ class NodeAgent:
             sample = getattr(process, "route_sample", None)
             if ready.get("accepts_measurement") is True and sample is not None:
                 measurement = {"kind": sample.kind, "elapsed_ns": sample.elapsed_ns, "measured_at": process.stopped_at}
+                setup_ms = getattr(process, "setup_ms", None)
+                if ready.get("accepts_setup_measurement") is True and setup_ms is not None:
+                    measurement["setup_ms"] = setup_ms
                 await asyncio.to_thread(self.store.commit_receive, worker.assignment_id, measurement=measurement)
             else:
                 await asyncio.to_thread(self.store.commit_receive, worker.assignment_id)
