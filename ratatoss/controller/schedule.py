@@ -71,7 +71,8 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
     registry.expire_offers()
     maintain_dispatchable_leases(registry)
     live = registry.rows(
-        "SELECT relay_profile FROM assignments WHERE state IN ('OFFERED', 'RUNNING')"
+        "SELECT DISTINCT coalesce(session_id, assignment_id), relay_profile FROM assignments "
+        "WHERE state IN ('OFFERED', 'RUNNING')"
     )
     remaining = schedule.max_sessions - len(live)
     if remaining <= 0:
@@ -143,13 +144,23 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
 
 def reserve_assignment(registry: Registry, job_id: str, batch_id: int, source: str, target: str,
                        link: str, source_epoch: int, target_epoch: int) -> str:
-    assignment_id = str(uuid4())
-    registry.db.execute(
+    return reserve_session(registry, job_id, (batch_id,), source, target, link, source_epoch, target_epoch)
+
+
+def reserve_session(registry: Registry, job_id: str, batch_ids: tuple[int, ...], source: str,
+                    target: str, link: str, source_epoch: int, target_epoch: int) -> str:
+    # Croc walks the staging directory in filename order. Files are named
+    # after their assignments, so assign the UUIDs in the same order as batches.
+    assignment_ids = sorted(str(uuid4()) for _ in batch_ids)
+    assignment_id = assignment_ids[0]
+    session_id = assignment_id if len(batch_ids) > 1 else None
+    registry.db.executemany(
         "INSERT INTO assignments (assignment_id, job_id, batch_id, source_device_id, "
         "target_device_id, source_epoch, target_epoch, relay_profile, created_at_ms, "
-        "expires_at_ms, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OFFERED')",
-        (assignment_id, job_id, batch_id, source, target, source_epoch, target_epoch, link,
-         registry.now_ms, registry.now_ms + PREPARE_LEASE_MS),
+        "expires_at_ms, session_id, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OFFERED')",
+        ((member_id, job_id, batch_id, source, target, source_epoch, target_epoch, link,
+          registry.now_ms, registry.now_ms + PREPARE_LEASE_MS, session_id)
+         for member_id, batch_id in zip(assignment_ids, batch_ids, strict=True)),
     )
     registry.db.execute("UPDATE devices SET rx_free = rx_free - 1 WHERE device_id = ?", (target,))
     registry.db.execute("UPDATE devices SET tx_free = tx_free - 1 WHERE device_id = ?", (source,))
@@ -183,14 +194,19 @@ class _RouteChooser:
         key = (job_id, source, target, link)
         if key not in self._pauses:
             rows = self.registry.rows(
-                "SELECT a.closed_at_ms, CASE WHEN a.ack_processed_at_ms IS NOT NULL THEN 'ACKED' "
+                "WITH attempts AS (SELECT a.closed_at_ms, a.rowid AS sequence, "
+                "max(a.closed_at_ms, coalesce(a.ack_processed_at_ms, 0)) AS last_activity, "
+                "row_number() OVER (PARTITION BY coalesce(a.session_id, a.assignment_id) "
+                "ORDER BY max(a.closed_at_ms, coalesce(a.ack_processed_at_ms, 0)) DESC, a.rowid DESC) AS member, "
+                "CASE WHEN a.ack_processed_at_ms IS NOT NULL THEN 'ACKED' "
                 "WHEN a.state = 'EXPIRED' THEN 'LEASE_EXPIRED' ELSE "
                 "(SELECT u.result_code FROM audit u WHERE u.assignment_id = a.assignment_id "
                 "ORDER BY u.event_id DESC LIMIT 1) END AS code "
                 "FROM assignments a WHERE a.job_id = ? AND a.source_device_id = ? "
                 "AND a.target_device_id = ? AND a.relay_profile = ? "
-                "AND a.state IN ('ACKED', 'FAILED', 'EXPIRED') "
-                "ORDER BY max(a.closed_at_ms, coalesce(a.ack_processed_at_ms, 0)) DESC, a.rowid DESC LIMIT ?",
+                "AND a.state IN ('ACKED', 'FAILED', 'EXPIRED')) "
+                "SELECT closed_at_ms, code FROM attempts WHERE member=1 "
+                "ORDER BY last_activity DESC, sequence DESC LIMIT ?",
                 (*key, DIRECT_ATTEMPTS),
             )
             reason = None

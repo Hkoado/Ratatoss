@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 from string import ascii_letters, digits
 from threading import Lock
 
-from ..lease_profile import evaluate_lease_budget
+from ..lease_profile import evaluate_lease_budget, session_budget_ms
 from .registry import HEARTBEAT_TIMEOUT_MS, SQLITE_MAX_INTEGER, Registry, RegistryError, online, utc
 
 LIVE_STATES = ("OFFERED", "RUNNING")
@@ -92,6 +92,14 @@ def maintain_dispatchable_leases(registry: Registry) -> None:
         "WHERE i.job_id = a.job_id AND i.batch_id = a.batch_id AND i.device_id = a.target_device_id)",
         (registry.now_ms,),
     )
+    # A group that lost a member before authorization must be offered again
+    # with a fresh, consistent file list.
+    registry.db.execute(
+        "UPDATE assignments AS a SET state = 'CANCELED', closed_at_ms = max(created_at_ms, ?) "
+        "WHERE a.state = 'OFFERED' AND a.session_id IS NOT NULL AND EXISTS "
+        "(SELECT 1 FROM assignments b WHERE b.session_id = a.session_id AND b.state = 'CANCELED')",
+        (registry.now_ms,),
+    )
 
 
 def reset_connections(registry: Registry) -> None:
@@ -125,7 +133,13 @@ def _assignment(registry: Registry, device_id: str, assignment_id: str, *,
     return row
 
 
-def _view(row, role: str, now_ms: int, *, code: str | None = None) -> dict:
+def _session_batches(registry: Registry, session_id: str) -> list[dict]:
+    return [dict(row) for row in registry.rows(
+        "SELECT assignment_id, batch_id FROM assignments WHERE session_id = ? ORDER BY batch_id", (session_id,),
+    )]
+
+
+def _view(registry: Registry, row, role: str, now_ms: int, *, code: str | None = None) -> dict:
     result = {key: row[key] for key in (
         "assignment_id", "job_id", "batch_id", "source_device_id", "target_device_id",
         "relay_profile", "state",
@@ -133,6 +147,10 @@ def _view(row, role: str, now_ms: int, *, code: str | None = None) -> dict:
     result.update(role=role, manifest_sha256=row["manifest_sha256"].hex(),
                   lease_expires_at=utc(row["expires_at_ms"]),
                   lease_remaining_ms=row["expires_at_ms"] - now_ms)
+    if session_id := row["session_id"]:
+        result["assignment_id"] = session_id
+        result["batch_assignments"] = _session_batches(registry, session_id)
+        result["batch_id"] = result["batch_assignments"][0]["batch_id"]
     if code is not None:
         result["croc_code"] = code
     return result
@@ -149,16 +167,21 @@ def list_assignments(registry: Registry, device_id: str, codes: SessionCodes, *,
         (registry.now_ms, device_id, device_id, job_id, job_id),
     )
     assignments = []
+    seen = set()
     for row in rows:
+        session_id = row["session_id"] or row["assignment_id"]
+        if session_id in seen:
+            continue
+        seen.add(session_id)
         role = "RX" if row["target_device_id"] == device_id else "TX"
         code = None
         if row["state"] == "RUNNING":
-            session_code = codes.get(row["assignment_id"], registry.now_ms)
+            session_code = codes.get(session_id, registry.now_ms)
             if session_code is None:
                 continue
             if role == "TX":
                 code = session_code
-        assignments.append(_view(row, role, registry.now_ms, code=code))
+        assignments.append(_view(registry, row, role, registry.now_ms, code=code))
     return {"server_time": utc(registry.now_ms), "assignments": assignments}
 
 
@@ -169,21 +192,26 @@ def ready(registry: Registry, device_id: str, assignment_id: str, codes: Session
     row = _assignment(registry, device_id, assignment_id, rx_only=True)
     if row["expires_at_ms"] <= registry.now_ms:
         raise RegistryError(410)
+    session_id = row["session_id"]
+    if session_id is not None and session_id != assignment_id:
+        raise RegistryError(409)
     if replay and row["state"] == "RUNNING":
         code = codes.get(assignment_id, registry.now_ms)
         if code is None:
             raise RegistryError(409)
-        return _view(row, "RX", registry.now_ms, code=code)
+        return _view(registry, row, "RX", registry.now_ms, code=code)
     profile = profiles.get(row["relay_profile"])
     if replay or row["state"] != "OFFERED" or profile is None or not profile.fits(row["size_bytes"]):
         raise RegistryError(409)
-    expires = registry.now_ms + profile.lease_ms
+    count = len(_session_batches(registry, session_id)) if session_id else 1
+    expires = registry.now_ms + session_budget_ms(profile.lease_ms, count)
     registry.db.execute(
-        "UPDATE assignments SET state = 'RUNNING', expires_at_ms = ? WHERE assignment_id = ?",
-        (expires, assignment_id),
+        "UPDATE assignments SET state = 'RUNNING', expires_at_ms = ? "
+        "WHERE (assignment_id = ? OR session_id = ?) AND state = 'OFFERED'",
+        (expires, assignment_id, session_id),
     )
     code = codes.issue(assignment_id, expires)
-    return _view(dict(row, state="RUNNING", expires_at_ms=expires), "RX", registry.now_ms, code=code)
+    return _view(registry, dict(row, state="RUNNING", expires_at_ms=expires), "RX", registry.now_ms, code=code)
 
 
 def _audit(registry: Registry, row, result: str) -> None:
@@ -255,15 +283,23 @@ def fail(registry: Registry, device_id: str, assignment_id: str, code: str) -> d
     row = _assignment(registry, device_id, assignment_id)
     if row["expires_at_ms"] <= registry.now_ms:
         raise RegistryError(410)
-    if row["state"] not in LIVE_STATES:
+    session_id = row["session_id"]
+    if session_id is not None and session_id != assignment_id:
         raise RegistryError(409)
-    registry.db.execute(
-        "UPDATE assignments SET state = 'FAILED', closed_at_ms = max(created_at_ms, ?) "
-        "WHERE assignment_id = ?", (registry.now_ms, assignment_id),
+    rows = registry.rows(
+        "SELECT * FROM assignments WHERE session_id = ? AND state IN ('OFFERED','RUNNING') ORDER BY rowid",
+        (session_id,),
+    ) if session_id else ([row] if row["state"] in LIVE_STATES else [])
+    if not rows:
+        raise RegistryError(409)
+    registry.db.executemany(
+        "UPDATE assignments SET state = 'FAILED', closed_at_ms = max(created_at_ms, ?) WHERE assignment_id = ?",
+        ((registry.now_ms, member["assignment_id"]) for member in rows),
     )
-    if row["state"] == "OFFERED":
-        _release_prepared_slots(registry, row)
-    _audit(registry, row, code)
+    if rows[0]["state"] == "OFFERED":
+        _release_prepared_slots(registry, rows[0])
+    for member in rows:
+        _audit(registry, member, code)
     return {"assignment_id": assignment_id, "state": "FAILED"}
 
 
@@ -272,7 +308,7 @@ def _release_prepared_slots(registry: Registry, assignment: sqlite3.Row) -> None
         (assignment["source_device_id"], "tx"), (assignment["target_device_id"], "rx"),
     ):
         report = registry.slot_report(device_id)
-        if assignment["assignment_id"] in report.active_ids:
+        if (assignment["session_id"] or assignment["assignment_id"]) in report.active_ids:
             continue
         debt_field = f"{direction}_debt"
         debt = getattr(report, debt_field)

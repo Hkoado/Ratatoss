@@ -166,3 +166,33 @@ class CrocBinaryOutageTests(unittest.TestCase):
                     ))
                 self.assertEqual(failure.exception.code, "CROC_RENDEZVOUS_UNREACHABLE")
                 self.assertFalse((root / "partial.bin").exists())
+
+    def test_pinned_croc_reports_unreachable_rendezvous_for_group(self):
+        with tempfile.TemporaryDirectory() as folder, socket.socket() as endpoint:
+            endpoint.bind(("127.0.0.1", 0))
+            root = Path(folder).resolve()
+            work = root / "worker"
+            work.mkdir()
+            adapter = CrocAdapter(Path(os.environ["RATATOSS_TEST_OUTAGE_CROC"]), work,
+                                  RelayProfile(f"127.0.0.1:{endpoint.getsockname()[1]}", None,
+                                               1000000, 100, 100, 100, transport="derp", direct_only=True),
+                                  measure_route=True)
+            payload = b"synthetic batch"
+            batches = [Batch(uuid4(), len(payload), hashlib.sha256(payload).hexdigest()) for _ in range(2)]
+            uploads = [(batch, root / f"input-{index}.bin") for index, batch in enumerate(batches)]
+            destinations = [(batch, root / f"output-{index}.bin") for index, batch in enumerate(batches)]
+            for _, path in uploads:
+                path.write_bytes(payload)
+
+            async def unexpected_checkpoint(*args, **kwargs):
+                self.fail("Unreachable rendezvous must not yield a checkpoint")
+
+            for role, items in (("send_batches", uploads), ("receive_batches", destinations)):
+                options = {"on_received": unexpected_checkpoint} if role == "receive_batches" else {}
+                with self.subTest(role=role), self.assertRaises(CrocError) as failure:
+                    asyncio.run(getattr(adapter, role)(
+                        items, "123-" + uuid4().hex, timeout=10, lease_deadline=time.monotonic() + 12,
+                        **options,
+                    ))
+                self.assertEqual(failure.exception.code, "CROC_RENDEZVOUS_UNREACHABLE")
+            self.assertTrue(all(not path.exists() for _, path in destinations))

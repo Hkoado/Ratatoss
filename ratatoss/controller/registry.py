@@ -27,6 +27,7 @@ class SlotReport:
     # Reservations that exceeded the reported free slots before clamping to zero.
     rx_debt: int = 0
     tx_debt: int = 0
+    batch_sessions: bool = False
 
 
 class RegistryError(Exception):

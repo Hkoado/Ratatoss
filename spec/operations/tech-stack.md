@@ -117,6 +117,10 @@ Thay UUID trong ví dụ bằng ID thiết bị đã ghi danh. Có thể dùng b
 
 ### Cấu hình lịch động PLARS
 
+Bản cài có link trực tiếp tự bật PLARS khi thiếu `embedded-plars.toml`. Cấu hình lỗi chuyển về lịch cố định. Lịch mặc định dùng goodput an toàn theo link và mốc mở Croc 8,52 giây đo trong #153. Mẫu đã xác minh trong 15 phút gần nhất cập nhật loại đường và goodput đúng chiều. Khi một tuyến LAN đo được nhanh hơn đường ngoài tới cùng đích, PLARS ưu tiên chuyển tiếp từ peer đã cho phép chia sẻ.
+
+Khi hai Node hỗ trợ phiên nhiều batch, PLARS gom các batch còn thiếu liền kề theo khả năng gửi của nguồn. Nếu nguồn còn đích khác chờ, scheduler giới hạn kích thước lượt theo goodput ước tính và chi phí mở hai phiên. Với một đích đủ điều kiện, lượt có thể chở cả tệp. Node có thể ghi và ACK các batch đầu ngay sau khi kiểm SHA-256 và xác nhận chính sách đường truyền của batch. Batch cuối chờ kết quả phiên trước khi công bố tệp. Nếu một lượt nhiều batch thiếu dung lượng staging, controller chuyển sang cấp từng batch cho tuyến đó đến hết job.
+
 Thêm bảng `[plars]` để bật lịch động. Các cấu hình controller đang dùng lịch cố định giữ nguyên cách khai báo. Nhập các giá trị đã đo hoặc đã khóa cho ca thử trong `alpha`, `tolerance_ms`, `starvation_ms`, `cooldown_ms`, `min_gain_ms` và `min_gain_permille`. Đặt đường dẫn `decision_log` tới tệp JSONL trong thư mục có quyền ghi. Đường dẫn tương đối tính từ tệp TOML. Mọi link đã dùng trong một tuyến PLARS cần ngân sách lease.
 
 - `[plars.bottlenecks]` ánh xạ tên nhóm nghẽn tới dung lượng bps. Ví dụ, cấu hình hai tuyến chung uplink bằng cách đặt `resources = ["a-uplink"]` trên cả hai tuyến và khóa dung lượng tại khóa `a-uplink`. Dùng `wan = true` để tính chi phí WAN khi xếp hạng. Với `relay_link`, khai báo riêng `relay_resources` và `relay_wan`. Link relay mặc định được tính là WAN. Giá trị đặt chỗ băng thông dùng trong xếp lịch và được tính chung giữa các job.

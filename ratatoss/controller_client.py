@@ -128,6 +128,8 @@ class ControllerClient:
     def request(self, method: str, path: str, *, body: object = None, key: str | None = None,
                 auth: bool = True, job_scope: str | None = None) -> Response:
         headers = {"Accept": "application/json"}
+        if path == "/v1/devices/me/heartbeat":
+            headers["X-Ratatoss-Batch-Sessions"] = "1"
         if job_scope is not None:
             headers["X-Ratatoss-Job"] = job_scope
         if auth:

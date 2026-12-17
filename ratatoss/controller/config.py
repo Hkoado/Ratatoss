@@ -36,6 +36,7 @@ class PlarsConfig:
     sample_digest: str | None
     path_resolver: Callable[[str, str, str], PathMetadata] | None = None
     link_estimates: Mapping[str, RouteEstimate] = field(default_factory=dict)
+    adaptive_sessions: bool = False
 
 
 @dataclass(frozen=True)
@@ -261,6 +262,28 @@ def _path_metadata(entry, prefix: str, limits, *, wan_default: bool = False):
             or len(set(resources)) != len(resources)):
         raise ValueError("Invalid PLARS route resource metadata")
     return wan, tuple(resources)
+
+
+# Sender-side median measured on the two-host LAN in #153.
+EMBEDDED_SETUP_MS = 8_520
+
+
+def default_embedded_plars(root: Path, profiles: Mapping[str, LeaseProfile]):
+    """Use conservative estimates until a paired transfer measures its route."""
+    if "direct" not in profiles:
+        return None
+    estimates = {link: RouteEstimate(EMBEDDED_SETUP_MS, profile.min_goodput_bps)
+                 for link, profile in profiles.items()}
+    policy = PlarsConfig(
+        telemetry=RouteTelemetry(TelemetryConfig(0.25, estimates["direct"])),
+        cooldown=CooldownConfig(cooldown_ms=10_000, min_gain_ms=2_000, min_gain_permille=100),
+        bottlenecks={link: 1_000_000_000 for link in profiles}, paths={},
+        tolerance_ms=100, starvation_ms=30_000, decision_log=root / "plars.jsonl",
+        mode="swarm", min_samples=None, sample_digest=None,
+        path_resolver=lambda _source, _target, link: (True, (link,)),
+        link_estimates=estimates, adaptive_sessions=True,
+    )
+    return 4, {link: 4 for link in profiles}, policy
 
 
 def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin: str
