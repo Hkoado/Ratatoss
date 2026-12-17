@@ -29,6 +29,8 @@ class PairedBatchSessionTests(fixtures.Fixture):
         self.touch(receiver, job_id, [])
         offered, = wait_for(lambda: self.assignments(receiver, job_id))
         self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1])
+        first, second = offered["batch_assignments"]
+        self.assertLess(first["assignment_id"], second["assignment_id"])
         ready = receiver.request("POST", f"/v1/assignments/{offered['assignment_id']}/ready",
                                  key=str(uuid4()), job_scope=job_id).body
         self.assertEqual(ready["batch_assignments"], offered["batch_assignments"])

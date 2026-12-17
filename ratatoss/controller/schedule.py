@@ -149,15 +149,18 @@ def reserve_assignment(registry: Registry, job_id: str, batch_id: int, source: s
 
 def reserve_session(registry: Registry, job_id: str, batch_ids: tuple[int, ...], source: str,
                     target: str, link: str, source_epoch: int, target_epoch: int) -> str:
-    assignment_id = str(uuid4())
+    # Croc walks the staging directory in filename order. Files are named
+    # after their assignments, so assign the UUIDs in the same order as batches.
+    assignment_ids = sorted(str(uuid4()) for _ in batch_ids)
+    assignment_id = assignment_ids[0]
     session_id = assignment_id if len(batch_ids) > 1 else None
     registry.db.executemany(
         "INSERT INTO assignments (assignment_id, job_id, batch_id, source_device_id, "
         "target_device_id, source_epoch, target_epoch, relay_profile, created_at_ms, "
         "expires_at_ms, session_id, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OFFERED')",
-        ((assignment_id if index == 0 else str(uuid4()), job_id, batch_id, source, target,
-          source_epoch, target_epoch, link, registry.now_ms, registry.now_ms + PREPARE_LEASE_MS, session_id)
-         for index, batch_id in enumerate(batch_ids)),
+        ((member_id, job_id, batch_id, source, target, source_epoch, target_epoch, link,
+          registry.now_ms, registry.now_ms + PREPARE_LEASE_MS, session_id)
+         for member_id, batch_id in zip(assignment_ids, batch_ids, strict=True)),
     )
     registry.db.execute("UPDATE devices SET rx_free = rx_free - 1 WHERE device_id = ?", (target,))
     registry.db.execute("UPDATE devices SET tx_free = tx_free - 1 WHERE device_id = ?", (source,))
