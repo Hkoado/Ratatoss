@@ -537,10 +537,12 @@ class NodeAgent:
     async def _receive_batches(self, worker: Worker, job: dict) -> None:
         report = None
         items = []
+        checkpoints = {}
         committed = set()
         accept_measurement = False
+        finished = False
 
-        async def received(batch, sample, stopped_at):
+        async def commit(batch, sample, stopped_at):
             assignment_id = str(batch.attempt_id)
             options = {}
             if accept_measurement and sample is not None:
@@ -548,11 +550,14 @@ class NodeAgent:
                                           "measured_at": stopped_at}
             await self._store_work(self.store.commit_receive, assignment_id, **options)
             committed.add(assignment_id)
-            if len(committed) == len(worker.batches):
-                # The last ACK can close the lease. Let Croc finish before
-                # publishing and deliberately flushing this ACK.
-                worker.phase = "verifying"
-            else:
+
+        async def received(batch, sample, stopped_at, *, policy_verified=False):
+            checkpoint = (batch, sample, stopped_at)
+            checkpoints[str(batch.attempt_id)] = checkpoint
+            # Only a policy-verified prefix can be forwarded during the
+            # session. The final batch waits for Croc's terminal policy check.
+            if policy_verified and len(checkpoints) < len(items):
+                await commit(*checkpoint)
                 await self._flush_job(worker.job_id)
                 self.wake()
 
@@ -580,6 +585,13 @@ class NodeAgent:
             await self.adapters(worker.link).receive_batches(
                 items, code, timeout=timeout, lease_deadline=worker.lease_deadline, on_received=received,
             )
+            worker.phase = "verifying"
+            for assignment_id, _ in worker.batches:
+                if assignment_id not in committed:
+                    if assignment_id not in checkpoints:
+                        raise CrocError("CORRUPT")
+                    await commit(*checkpoints[assignment_id])
+            finished = True
         except ControllerUnavailable:
             pass
         except (_LocalFailure, CrocError, StoreError) as exc:
@@ -596,7 +608,7 @@ class NodeAgent:
             if report is not None:
                 await self._report_failure(worker.assignment_id, report)
         if committed:
-            if len(committed) == len(worker.batches):
+            if finished:
                 self.job_errors.pop(worker.job_id, None)
                 await self._maybe_publish(worker.job_id)
                 await self._flush_job(worker.job_id)
@@ -607,7 +619,15 @@ class NodeAgent:
         held = ExitStack()
         try:
             job = await asyncio.to_thread(self.store.local_job, worker.job_id)
+            if job is None:
+                raise _LocalFailure("NO_SLOT")
+
             def pin_all():
+                if job["role"] == "SOURCE":
+                    needed = sum(job["manifest"].batches[index].size for _, index in worker.batches)
+                    available = free_space(self.store.root)
+                    if available is not None and available < needed:
+                        raise _LocalFailure("NO_SPACE")
                 return [
                     (self._batch(job, assignment_id, index),
                      held.enter_context(self.store.tx_batch(worker.job_id, index, cancel_event=worker.cancel_event)))
@@ -620,19 +640,24 @@ class NodeAgent:
                 items, worker.croc_code, timeout=timeout, lease_deadline=worker.lease_deadline,
             )
             await self._send_with_cancel(worker, send)
+            if self.job_errors.get(worker.job_id) == "NO_SPACE":
+                self.job_errors.pop(worker.job_id)
         except asyncio.CancelledError:
             if not worker.cancel_event.is_set():
                 raise
             report = "CORRUPT"
         except (_LocalFailure, CrocError, StoreError) as exc:
             report = failure_code(exc)
-        except OSError:
-            report = "TRANSPORT_TIMEOUT"
+        except OSError as exc:
+            no_space = exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+            report = "NO_SPACE" if no_space else "TRANSPORT_TIMEOUT"
         finally:
             worker.phase = "awaiting_ack"
             worker.croc_code = None
             await self._store_work(held.close)
         if report is not None:
+            if report == "NO_SPACE":
+                self.job_errors[worker.job_id] = report
             await self._report_failure(worker.assignment_id, report)
         self.wake()
 
@@ -728,6 +753,8 @@ class NodeAgent:
                     batch=Batch(UUID(worker.assignment_id), segment.size, segment.sha256),
                     timeout=timeout, lease_deadline=worker.lease_deadline,
                 ))
+                if self.job_errors.get(worker.job_id) == "NO_SPACE":
+                    self.job_errors.pop(worker.job_id)
             except asyncio.CancelledError:
                 if worker.cancel_event.is_set():
                     report = "CORRUPT"

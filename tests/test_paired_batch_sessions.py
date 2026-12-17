@@ -1,10 +1,13 @@
 """Installed controller behavior for grouped leases and measured forwarding."""
 
 import asyncio
+from contextlib import contextmanager
+import errno
 from uuid import uuid4
 
 from ratatoss.paired_node import PairedNode
 from ratatoss.store import NodeStore
+from ratatoss.transport import CrocError
 from test_node_agent import BUDGET
 
 import test_embedded_plars as fixtures
@@ -135,6 +138,15 @@ class PairedBatchSessionTests(fixtures.Fixture):
                          body={"batch_sha256": manifest.batches[item["batch_id"]].sha256})
 
     def test_paired_node_commits_first_batch_before_the_session_ends(self):
+        self._paired_flow("early")
+
+    def test_direct_policy_failure_does_not_publish_unproven_batches(self):
+        self._paired_flow("unsafe")
+
+    def test_disk_fits_one_batch_and_group_failure_falls_back_to_single_leases(self):
+        self._paired_flow("disk")
+
+    def _paired_flow(self, mode):
         self.pair_managers(self.b)
 
         async def scenario():
@@ -144,8 +156,14 @@ class PairedBatchSessionTests(fixtures.Fixture):
             complete = asyncio.Event()
             payloads = {}
             session_sizes = []
+            singles = {}
 
             class Sender:
+                async def send(self, path, _code, *, batch, **_kwargs):
+                    session_sizes.append(1)
+                    payloads[batch.attempt_id] = path.read_bytes()
+                    singles.setdefault(batch.attempt_id, asyncio.Event()).set()
+
                 async def send_batches(self, items, _code, **_kwargs):
                     session_sizes.append(len(items))
                     payloads.update({batch.attempt_id: path.read_bytes() for batch, path in items})
@@ -153,15 +171,24 @@ class PairedBatchSessionTests(fixtures.Fixture):
                     await complete.wait()
 
             class Receiver:
+                async def receive(self, path, _code, *, batch, **_kwargs):
+                    await singles.setdefault(batch.attempt_id, asyncio.Event()).wait()
+                    path.write_bytes(payloads[batch.attempt_id])
+
                 async def receive_batches(self, items, _code, *, on_received, **_kwargs):
                     await sent.wait()
                     for index, (batch, path) in enumerate(items):
                         path.write_bytes(payloads[batch.attempt_id])
-                        await on_received(batch, None, "2026-12-17T07:00:00.000Z")
-                        if index == 0:
-                            first.set()
-                            await resume.wait()
+                        if mode == "unsafe":
+                            await on_received(batch, None, "2026-12-17T07:00:00.000Z")
+                        else:
+                            await on_received(batch, None, "2026-12-17T07:00:00.000Z", policy_verified=True)
+                            if index == 0:
+                                first.set()
+                                await resume.wait()
                     complete.set()
+                    if mode == "unsafe":
+                        raise CrocError("RELAY_PAYLOAD_DETECTED")
 
             def node(manager, adapter):
                 download = manager.data_dir / "downloads"
@@ -170,6 +197,22 @@ class PairedBatchSessionTests(fixtures.Fixture):
                                   lambda _link: adapter, download_dir=download, poll_s=0.1)
 
             sender, receiver = node(self.a, Sender()), node(self.b, Receiver())
+            if mode == "disk":
+                original_tx = sender.store.tx_batch
+                pinned = set()
+
+                @contextmanager
+                def limited_tx(job_id, index, **kwargs):
+                    if pinned:
+                        raise OSError(errno.ENOSPC, "fixture fits one staged batch")
+                    with original_tx(job_id, index, **kwargs) as path:
+                        pinned.add(index)
+                        try:
+                            yield path
+                        finally:
+                            pinned.remove(index)
+
+                sender.store.tx_batch = limited_tx
             fixture = self.root / "two-batches.bin"
             data = b"A" * 4096 + b"B" * 4096
             fixture.write_bytes(data)
@@ -192,22 +235,43 @@ class PairedBatchSessionTests(fixtures.Fixture):
                 job_id = result["job_id"]
                 offer = await until(pending)
                 await receiver.decide_offer(offer["offer_id"], "ACCEPT", True)
-                await asyncio.wait_for(first.wait(), timeout=15)
-                self.assertEqual(receiver.store.inventory(job_id), (0,))
-                with sender.runtime.transaction(write=False) as registry:
-                    self.assertIsNotNone(registry.row(
-                        "SELECT 1 FROM inventory WHERE job_id=? AND device_id=? AND batch_id=0",
-                        (job_id, self.b.identity.device_id),
-                    ))
-                self.assertFalse(complete.is_set())
-                resume.set()
+                if mode == "early":
+                    await asyncio.wait_for(first.wait(), timeout=15)
+                    self.assertEqual(receiver.store.inventory(job_id), (0,))
+                    with sender.runtime.transaction(write=False) as registry:
+                        self.assertIsNotNone(registry.row(
+                            "SELECT 1 FROM inventory WHERE job_id=? AND device_id=? AND batch_id=0",
+                            (job_id, self.b.identity.device_id),
+                        ))
+                    self.assertFalse(complete.is_set())
+                    resume.set()
+
+                if mode == "unsafe":
+                    async def failed():
+                        with sender.runtime.transaction(write=False) as registry:
+                            return registry.row(
+                                "SELECT 1 FROM audit WHERE job_id=? AND result_code='DIRECT_PATH_UNAVAILABLE'",
+                                (job_id,),
+                            )
+
+                    await until(failed)
+                    self.assertEqual(receiver.store.inventory(job_id), ())
+                    self.assertFalse((receiver.download_dir / fixture.name).exists())
+                    with sender.runtime.transaction(write=False) as registry:
+                        self.assertIsNone(registry.row("SELECT 1 FROM receipts WHERE job_id=?", (job_id,)))
+                    return
 
                 async def published():
                     return sender.source.statuses.get(job_id, {}).get("state") == "COMPLETE"
 
                 await until(published)
-                self.assertEqual(session_sizes, [2])
+                self.assertEqual(session_sizes, [1, 1] if mode == "disk" else [2])
                 self.assertEqual((receiver.download_dir / fixture.name).read_bytes(), data)
+                if mode == "disk":
+                    with sender.runtime.transaction(write=False) as registry:
+                        self.assertIsNotNone(registry.row(
+                            "SELECT 1 FROM audit WHERE job_id=? AND result_code='NO_SPACE'", (job_id,),
+                        ))
             finally:
                 resume.set()
                 complete.set()

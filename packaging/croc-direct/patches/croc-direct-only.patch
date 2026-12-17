@@ -239,10 +239,10 @@ index 0000000..3602b39
 +}
 diff --git a/src/croc/ratatoss_measure.go b/src/croc/ratatoss_measure.go
 new file mode 100644
-index 0000000..a821cc4
+index 0000000..2290551
 --- /dev/null
 +++ b/src/croc/ratatoss_measure.go
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,71 @@
 +package croc
 +
 +import (
@@ -293,7 +293,10 @@ index 0000000..a821cc4
 +	if kind == "" {
 +		kind = "unknown"
 +	}
-+	fmt.Fprintf(os.Stderr, "Ratatoss RX batch: name=%s kind=%s elapsed_ns=%d\n", name, kind, elapsed.Nanoseconds())
++	counters := tailcattransport.DirectOnlyCounters()
++	direct := c.Options.DirectOnly && c.selectedDataTransport.Load() == selectedTransportTailcat && counters.Enabled
++	fmt.Fprintf(os.Stderr, "Ratatoss RX batch: name=%s kind=%s elapsed_ns=%d direct_only=%t derp_data_bytes=%d\n",
++		name, kind, elapsed.Nanoseconds(), direct, counters.DERPDataBytes)
 +}
 +
 +func (c *Client) ratatossReceiveKind() string {
@@ -634,7 +637,7 @@ index 0000000..0350347
 +func MeasureDirectReceive()     {}
 +func DirectReceiveKind() string { return "" }
 diff --git a/src/version/version.go b/src/version/version.go
-index a239728..085d09d 100644
+index a239728..1140035 100644
 --- a/src/version/version.go
 +++ b/src/version/version.go
 @@ -2,4 +2,4 @@
@@ -642,4 +645,4 @@ index a239728..085d09d 100644
  
  // Value is the current croc release version.
 -const Value = "11.6.5"
-+const Value = "11.6.5-ratatoss.direct.3"
++const Value = "11.6.5-ratatoss.direct.4"

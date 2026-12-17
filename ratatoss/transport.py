@@ -29,9 +29,9 @@ CROC_VERSION = "11.6.5"
 WINDOWS_X64_SHA256 = "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
 DARWIN_ARM64_SHA256 = "56d4c1845f2638217c6e8fe2464e3db19db518a0772b570aafbe61af0125a54b"
 # Croc built by packaging/croc-direct with the direct-only patches (#89).
-DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.3"
-DIRECT_ONLY_WINDOWS_X64_SHA256 = "18208e3ff2b51427e78380e249a5b7d7a6ea9e1ef52ffdae340b63a0aa63f885"
-DIRECT_ONLY_DARWIN_ARM64_SHA256 = "484cf31ef0531cf463942c15239605d2df69a0ff83f6ca75cebcd3ddb95dc852"
+DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.4"
+DIRECT_ONLY_WINDOWS_X64_SHA256 = "96f2b923e502a5a78b661c02f9e4e9345a3a7a5618c08b1d9afc9432982a99fb"
+DIRECT_ONLY_DARWIN_ARM64_SHA256 = "ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5"
 # Reasons the direct-only profile reports for the target's UI (#9, ADR 0003).
 DIRECT_ONLY_REASONS = ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_UNAVAILABLE", "DIRECT_PATH_LOST",
                        "RELAY_PAYLOAD_DETECTED")
@@ -72,7 +72,8 @@ class _PayloadProgress:
     )
     _measurement = re.compile(rb"^Ratatoss RX measurement: kind=(lan|wan|relay) elapsed_ns=([0-9]{1,19})$")
     _batch_done = re.compile(
-        rb"^Ratatoss RX batch: name=(batch-[0-9a-f]{32}\.bin) kind=(lan|wan|relay|unknown) elapsed_ns=([0-9]{1,19})$"
+        rb"^Ratatoss RX batch: name=(batch-[0-9a-f]{32}\.bin) kind=(lan|wan|relay|unknown) "
+        rb"elapsed_ns=([0-9]{1,19}) direct_only=(true|false) derp_data_bytes=([0-9]{1,20})$"
     )
     _counters = re.compile(
         rb"\bTailcat relay counters: derp_data_bytes=([0-9]{1,20}) "
@@ -104,7 +105,10 @@ class _PayloadProgress:
         if self.completed is not None and complete and (record := self._batch_done.fullmatch(frame)):
             kind, elapsed_ns = record[2].decode("ascii"), int(record[3])
             sample = RouteSample(kind, elapsed_ns) if kind != "unknown" and 0 < elapsed_ns < 2**63 else None
-            self.completed.put((record[1].decode("ascii"), sample, _utc_now()))
+            derp_bytes = int(record[5])
+            self.relay_payload_detected |= derp_bytes > 0
+            policy_verified = record[4] == b"true" and derp_bytes == 0 and kind != "relay"
+            self.completed.put((record[1].decode("ascii"), sample, _utc_now(), policy_verified))
         if self.observe_measurement and complete and (sample := self._measurement.fullmatch(frame)):
             elapsed_ns = int(sample[2])
             if 0 < elapsed_ns < 2**63:
@@ -459,7 +463,7 @@ class CrocAdapter:
             # restart. Verify a separate inode before handing it to the store.
             snapshot = work / name
             await self._file_work(self._checkpoint_file, payloads / name, snapshot, destination, batch)
-            await on_received(batch, sample, stopped_at)
+            await on_received(batch, sample, stopped_at, policy_verified=True)
             completed.add(name)
 
         try:
@@ -747,10 +751,11 @@ class CrocAdapter:
                 raise CrocError("RELAY_PAYLOAD_DETECTED")
             while True:
                 try:
-                    name, sample, observed_at = output.completed.get_nowait()
+                    name, sample, observed_at, policy_verified = output.completed.get_nowait()
                 except Empty:
                     return
-                await on_complete(name, sample, observed_at)
+                if not self.relay.direct_only or policy_verified:
+                    await on_complete(name, sample, observed_at)
                 last_checkpoint = time.monotonic()
 
         reader = None

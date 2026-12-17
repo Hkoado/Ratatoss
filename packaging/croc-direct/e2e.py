@@ -47,7 +47,7 @@ MARKERS = {
     "direct_path_lost": "Tailcat transport: direct path lost",
     "tailcat_failed": re.compile(r"Tailcat [a-z ]+ failed"),
 }
-BATCH_MARKER = re.compile(r"^Ratatoss RX batch: name=(batch-[0-9a-f]{32}\.bin) kind=(lan|wan) elapsed_ns=([0-9]{1,19})$")
+BATCH_MARKER = re.compile(r"^Ratatoss RX batch: name=(batch-[0-9a-f]{32}\.bin) kind=(lan|wan) elapsed_ns=([0-9]{1,19}) direct_only=true derp_data_bytes=0$")
 CASES = {
     "direct-group": {"tx": True, "rx": True, "rx_env": {}},
     "direct": {"tx": True, "rx": True, "rx_env": {}},

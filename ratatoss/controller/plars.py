@@ -117,10 +117,20 @@ class PlarsScheduler:
             cooldowns = self.lease_decisions(registry, job_id, live, result)
             selected = snapshot.leased | {(item.target_id, item.batch_id) for item in result.selections}
             grouped = {}
+            staging_limited = {
+                (row["source_device_id"], row["target_device_id"], row["relay_profile"])
+                for row in registry.rows(
+                    "SELECT DISTINCT a.source_device_id, a.target_device_id, a.relay_profile "
+                    "FROM audit u JOIN assignments a USING (assignment_id) "
+                    "WHERE u.job_id = ? AND u.result_code = 'NO_SPACE' AND a.session_id IS NOT NULL",
+                    (job_id,),
+                )
+            } if self.policy.adaptive_sessions and result.selections else set()
             for selection in result.selections:
                 source, target, link = selection.source_id, selection.target_id, selection.link
                 batch_ids = (selection.batch_id,)
-                if (self.policy.adaptive_sessions and registry.slot_report(source).batch_sessions
+                if (self.policy.adaptive_sessions and (source, target, link) not in staging_limited
+                        and registry.slot_report(source).batch_sessions
                         and registry.slot_report(target).batch_sessions):
                     batch_ids = self.session_batches(snapshot, selection, selected)
                     selected |= {(target, batch_id) for batch_id in batch_ids}
