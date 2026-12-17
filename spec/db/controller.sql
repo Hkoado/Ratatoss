@@ -183,4 +183,15 @@ CREATE TABLE relay_consents (
     PRIMARY KEY (offer_id, relay_profile)
 ) STRICT;
 
+-- Latest verified payload measurement by direction and route kind.
+CREATE TABLE route_measurements (
+    source_device_id TEXT NOT NULL REFERENCES devices(device_id),
+    target_device_id TEXT NOT NULL REFERENCES devices(device_id),
+    kind TEXT NOT NULL CHECK (kind IN ('lan','wan','relay')),
+    measured_at_ms INTEGER NOT NULL CHECK (measured_at_ms >= 0),
+    goodput_bps INTEGER NOT NULL CHECK (goodput_bps > 0),
+    PRIMARY KEY (source_device_id, target_device_id, kind),
+    CHECK (source_device_id <> target_device_id)
+) STRICT;
+
 COMMIT;
