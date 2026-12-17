@@ -12,7 +12,9 @@ from uuid import uuid4
 import uvicorn
 
 from .agent import AgentError, NodeAgent, is_uuid4
-from .controller_client import ControllerClient, ControllerError, ControllerUnavailable
+from .controller_client import (
+    ControllerClient, ControllerConnectionUnavailable, ControllerError, ControllerUnavailable, DerpUnavailable,
+)
 from .database import NODE_DATABASE_NAME, open_database
 from .embedded_controller import CONTROL_PORT, EmbeddedRuntime, profiles_for, write_private_json
 from .job_roster import CredentialPackage, Roster
@@ -208,6 +210,22 @@ class TargetClient:
         return self.node.remote_client(source, package.token).request(method, path, job_scope=self.job_id, **kwargs)
 
 
+class _LinkedControllerClient(ControllerClient):
+    def __init__(self, port, token, link, region):
+        super().__init__(f"http://127.0.0.1:{port}", token=token, allow_http=True, timeout=3)
+        self.link = link
+        self.region = region
+
+    def request(self, *args, **kwargs):
+        try:
+            return super().request(*args, **kwargs)
+        except ControllerConnectionUnavailable:
+            probe = getattr(self.link, "derp_unreachable", None)
+            if probe is not None and probe(self.region):
+                raise DerpUnavailable() from None
+            raise
+
+
 class PairedNode:
     mode = "paired"
 
@@ -225,6 +243,8 @@ class PairedNode:
         self.targets = {}
         self.offers = {}
         self.online_peers = {}
+        self.derp_blocked_peers = set()
+        self.controller_error = None
         self._controller = None
         self._controller_task = None
         self._task = None
@@ -266,12 +286,17 @@ class PairedNode:
 
     def remote_client(self, member, token):
         try:
-            host, port = self.pairing._link().dial(member.listen_public_key, member.derp_home_region, CONTROL_PORT)
-        except (LinkError, PairingError, OSError):
+            link = self.pairing._link()
+            host, port = link.dial(member.listen_public_key, member.derp_home_region, CONTROL_PORT)
+        except PairingError as exc:
+            if exc.code == DerpUnavailable.code:
+                raise DerpUnavailable() from None
+            raise ControllerUnavailable("LINK_UNAVAILABLE") from None
+        except (LinkError, OSError):
             raise ControllerUnavailable("LINK_UNAVAILABLE") from None
         if host != "127.0.0.1":
             raise ControllerUnavailable("INVALID_LINK_ENDPOINT")
-        return ControllerClient(f"http://{host}:{port}", token=token, allow_http=True, timeout=3)
+        return _LinkedControllerClient(port, token, link, member.derp_home_region)
 
     async def start(self):
         self._task = asyncio.create_task(self._run())
@@ -312,10 +337,13 @@ class PairedNode:
             self.source.client = ControllerClient(f"http://127.0.0.1:{port}", token=self.runtime.local_bearer,
                                                   allow_http=True)
             await asyncio.to_thread(self.pairing.set_job_service, (CONTROL_PORT, port))
-        except (OSError, TimeoutError, PairingError, LinkError, ControllerUnavailable):
+            self.controller_error = None
+        except (OSError, TimeoutError, PairingError, LinkError, ControllerUnavailable) as exc:
             await self._stop_controller()
             listener.close()
-            raise AgentError("CONTROLLER_UNAVAILABLE", status=503) from None
+            self.controller_error = (DerpUnavailable.code if isinstance(exc, PairingError)
+                                     and exc.code == DerpUnavailable.code else "CONTROLLER_UNAVAILABLE")
+            raise AgentError(self.controller_error, status=503) from None
         except BaseException:
             if self._controller is None:
                 listener.close()
@@ -381,8 +409,12 @@ class PairedNode:
                 await agent._stop_job_workers(job_id)
                 await asyncio.to_thread(self.store.close_job, job_id)
                 agent.client.path.unlink(missing_ok=True)
-        except (ControllerUnavailable, OSError, ValueError):
+        except ControllerUnavailable as exc:
             agent.online = False
+            agent.last_error = exc.code
+        except (OSError, ValueError):
+            agent.online = False
+            agent.last_error = "CONTROLLER_UNAVAILABLE"
         else:
             return True
         return False
@@ -397,10 +429,15 @@ class PairedNode:
             response = await asyncio.to_thread(
                 lambda: self.remote_client(pair, token).get("/v1/offers"),
             )
-        except (ControllerError, ControllerUnavailable):
+        except (ControllerError, ControllerUnavailable) as exc:
             self.online_peers[pair.device_id] = None
+            if isinstance(exc, DerpUnavailable):
+                self.derp_blocked_peers.add(pair.device_id)
+            else:
+                self.derp_blocked_peers.discard(pair.device_id)
             return
         self.online_peers[pair.device_id] = True
+        self.derp_blocked_peers.discard(pair.device_id)
         self.offers[pair.device_id] = [offer for offer in response["offers"]
                                      if offer["source_device_id"] == pair.device_id
                                      and is_uuid4(offer["offer_id"]) and is_uuid4(offer["job_id"])]
@@ -509,7 +546,9 @@ class PairedNode:
                         await asyncio.to_thread(agent.client.prepare, job)
                     except ControllerError as exc:
                         raise AgentError(exc.code, exc.message, exc.status) from None
-                    except (ControllerUnavailable, OSError, ValueError):
+                    except ControllerUnavailable as exc:
+                        raise AgentError(exc.code, status=503) from None
+                    except (OSError, ValueError):
                         raise AgentError("CONTROLLER_UNAVAILABLE", status=503) from None
                 return {"offer_id": offer_id, "job_id": job["job_id"], "state": "ACCEPTED"}
             async with agent.consent_lock:
@@ -596,7 +635,8 @@ class PairedNode:
                 })
         return {"mode": self.mode, "device": {
                     "device_id": self.pairing.identity.device_id, "identity_code": self.pairing.identity.identity_code,
-                    "display_name": self.display_name(), "controller": "local", "error": None,
+                    "display_name": self.display_name(), "controller": "local",
+                    "error": DerpUnavailable.code if active & self.derp_blocked_peers else self.controller_error,
                     "rx_slots": 1, "tx_slots": 1, "rx_active": 1 - self.free_slots("RX"),
                     "tx_active": 1 - self.free_slots("TX"), "links": sorted(self.budgets)},
                 "pairs": pair_view["pairs"], "offers": offers, "jobs": views}

@@ -259,6 +259,58 @@ class TransportLifecycle(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_cancel_during_group_preparation_skips_remaining_batches(self):
+        entered, resume = threading.Event(), threading.Event()
+        read_sizes = []
+        read_blocks = self.store._read_blocks
+
+        def gated(incoming, size):
+            read_sizes.append(size)
+            if len(read_sizes) == 1:
+                entered.set()
+                if not resume.wait(WAIT_S):
+                    raise TimeoutError("Test did not resume the first batch")
+            yield from read_blocks(incoming, size)
+
+        async def run():
+            adapter = FakeAdapter()
+            agent = self.make_agent(adapter)
+            job_id = self.source_job()
+            self.store._read_blocks = gated
+            leader = str(uuid4())
+            worker = Worker(leader, "TX", job_id, 0, LINK,
+                            batches=((leader, 0), (str(uuid4()), 1)))
+            agent.workers[leader] = worker
+            agent._update_worker(worker, {"state": "RUNNING", "croc_code": SESSION_CODE,
+                                          "lease_remaining_ms": LEASE_MS}, self.now[0])
+            stopper = None
+            try:
+                self.assertTrue(await asyncio.to_thread(entered.wait, WAIT_S))
+                with self.assertLogs("ratatoss.agent", level="WARNING") as logs:
+                    stopper = asyncio.create_task(agent._stop_job_workers(job_id))
+                    async with asyncio.timeout(WAIT_S):
+                        while not worker.task.cancelling():
+                            await asyncio.sleep(0)
+                    # Let the cancellation handler signal the still-blocked thread.
+                    await asyncio.sleep(0)
+                    resume.set()
+                    await asyncio.wait_for(stopper, WAIT_S)
+                self.assertEqual(read_sizes, [BATCH])
+                self.assertIn("reason=JOB_STOPPED", "\n".join(logs.output))
+                self.assertSafeLogs(logs.output)
+                self.assertEqual(agent.client.failures(), [])
+                self.assertEqual(agent._free("TX"), 1)
+                self.assertEqual(self.store._active_tx, {})
+                self.assertEqual(self.residue(job_id), [])
+                self.assertEqual(self.available(job_id), (0, 1))
+            finally:
+                resume.set()
+                if stopper is not None:
+                    await stopper
+                await agent._stop_job_workers(job_id)
+
+        asyncio.run(run())
+
     def test_lease_withdrawn_during_preparation_releases_store_hold(self):
         gate, started = threading.Event(), threading.Event()
         original = self.store._read_blocks
