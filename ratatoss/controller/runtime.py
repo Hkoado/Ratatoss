@@ -9,7 +9,7 @@ from pathlib import Path
 from threading import Lock
 
 from ..database import open_database
-from ..plars_decision_log import dumps
+from ..plars_decision_log import append_lines, dumps
 from .connections import reconcile
 from .config import ControllerConfig
 from .leases import SessionCodes, reset_connections
@@ -99,8 +99,8 @@ class ControllerRuntime:
                 self._plars.tick += 1
                 if decisions:
                     try:
-                        with self.config.plars.decision_log.open("a", encoding="utf-8") as log:
-                            log.writelines(dumps(record) + "\n" for record in decisions)
+                        append_lines(self.config.plars.decision_log,
+                                     [dumps(record) + "\n" for record in decisions])
                         self._plars.receipt_cursor = receipt_cursor
                         self._decision_log_failed = False
                     except (OSError, ValueError) as error:

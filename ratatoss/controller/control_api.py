@@ -121,6 +121,9 @@ def create_control_app(runtime: ControllerRuntime, *, identify: Identify | None 
                         await run_in_threadpool(runtime.tick)
                     except sqlite3.OperationalError:
                         LOGGER.warning("Controller scheduler could not update SQLite. Retrying on the next tick.")
+                    except Exception as error:
+                        LOGGER.warning("Controller scheduler tick failed (%s). Retrying on the next tick.",
+                                       type(error).__name__)
                 else:
                     return
 

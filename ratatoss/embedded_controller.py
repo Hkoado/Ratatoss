@@ -125,6 +125,7 @@ class EmbeddedRuntime(ControllerRuntime):
         super().__init__(root / "embedded-controller.sqlite3", ControllerConfig(schedule, profiles, plars=plars))
         # A code, never a path or a configured value: why the schedule is fixed although a profile exists.
         self.scheduler_note = note
+        self._roster_cleanup_failed = False
         self.root = root
         self.pairing = pairing
         self.display_name = display_name
@@ -191,9 +192,18 @@ class EmbeddedRuntime(ControllerRuntime):
         with self.transaction() as registry:
             self.sync_pairs(registry)
             record_connections(registry)
+            cleanup_failed = False
             for row in registry.rows("SELECT job_id FROM jobs WHERE state <> 'OPEN'"):
-                with self._authority_lock:
-                    self.authority_path(row["job_id"]).unlink(missing_ok=True)
+                try:
+                    with self._authority_lock:
+                        self.authority_path(row["job_id"]).unlink(missing_ok=True)
+                except OSError as error:
+                    # Cleanup is retried on the next tick; it must never block scheduling.
+                    if not self._roster_cleanup_failed and not cleanup_failed:
+                        LOGGER.warning("Roster cleanup failed (%s); retrying on the next tick",
+                                       type(error).__name__)
+                    cleanup_failed = True
+            self._roster_cleanup_failed = cleanup_failed
         return super().tick()
 
     def job_status(self, registry, device_id, job_id):
