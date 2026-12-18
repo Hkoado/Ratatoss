@@ -193,8 +193,8 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     the tolerance of the earliest finish are ranked by fewer WAN bytes, fewer
     origin bytes, then batch ID and source ID.
 
-    If the winning option must wait for a busy slot, its batch stays for that
-    faster path. Options that start now on a different batch are first kept
+    If the winning option must wait for a busy slot, its batch, or its whole
+    run on a session route, stays for that faster path. Options that start now on a different batch are first kept
     only when granting them leaves the waiting option's finish unchanged, and
     the target takes the best of those. Otherwise the target waits for this
     round. Every
@@ -327,7 +327,7 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
             held = choice
             immediate = [
                 option for option in options
-                if not option.wait_ms and option.batch_id != held.batch_id
+                if not option.wait_ms and not _overlaps(option.batch_ids, held.batch_ids)
                 and not _delays(held, option, target, devices[held.source_id],
                                 sizes, available, rx_slots, tx_slots, limits, link_slots)
             ]
@@ -550,6 +550,11 @@ def _delays(held: _Option, grant: _Option, target: Device, held_source: Device,
                     held.batch_id, sizes[held.batch_id], budget, rx, tx, limits, slots,
                     span=(held.batch_ids, held.size), carries=True)
     return isinstance(after, str) or after.finish_ms > held.finish_ms
+
+
+def _overlaps(first: range, second: range) -> bool:
+    """Tell whether two runs of consecutive batch IDs share a batch."""
+    return max(first.start, second.start) < min(first.stop, second.stop)
 
 
 def _reserve(option: _Option, target_id: str, rx_slots: dict[str, list[int]],
