@@ -223,10 +223,10 @@ def _plars(value: object, entries: list[dict], schedule: FixedSchedule,
     return PlarsConfig(telemetry, paths=MappingProxyType(paths), sample_digest=digest, **settings)
 
 
-def _plars_settings(value, parent: Path, *, allow_samples: bool = True):
+def _plars_settings(value, parent: Path, *, embedded: bool = False):
     _fields(value, {"alpha", "tolerance_ms", "starvation_ms", "cooldown_ms", "min_gain_ms",
                     "min_gain_permille", "decision_log", "mode", "bottlenecks"},
-            {"min_samples", "samples"} if allow_samples else {"min_samples"}, "plars")
+            {"min_samples", "adaptive_sessions"} if embedded else {"min_samples", "samples"}, "plars")
     mode = value["mode"]
     if mode not in ("direct", "gateway", "swarm", "auto"):
         raise ValueError("PLARS mode must be direct, gateway, swarm or auto")
@@ -295,12 +295,21 @@ def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin
     except FileNotFoundError:
         return None
     _fields(config, {"max_sessions", "links", "plars"}, set(), "embedded PLARS")
-    settings, limits = _plars_settings(config["plars"], path.parent, allow_samples=False)
+    settings, limits = _plars_settings(config["plars"], path.parent, embedded=True)
     settings["decision_log"] = _embedded_log(config["plars"]["decision_log"], path.parent)
     if settings["mode"] == "auto":
         # Nothing feeds route samples to the embedded controller, so auto would
         # stay on its initial mode forever. Lock a configured mode instead.
         raise ValueError("Embedded PLARS mode auto needs route samples; use direct, gateway or swarm")
+    # Grouped sessions and measured forwarding match the installer's default.
+    # Measured forwarding moves work from the origin to peers, which a fixed
+    # direct or gateway baseline must not do, so only swarm may enable it.
+    swarm = settings["mode"] == "swarm"
+    adaptive = config["plars"].get("adaptive_sessions", swarm)
+    if type(adaptive) is not bool:
+        raise ValueError("PLARS adaptive_sessions must be true or false")
+    if adaptive and not swarm:
+        raise ValueError("PLARS adaptive_sessions requires mode swarm")
     links = config["links"]
     _fields(links, {"direct"}, {"relay"}, "embedded PLARS links")
     if links.keys() - profiles.keys():
@@ -323,7 +332,8 @@ def load_embedded_plars(path: Path, profiles: Mapping[str, LeaseProfile], origin
 
     telemetry = RouteTelemetry(TelemetryConfig(config["plars"]["alpha"], estimates["direct"]))
     policy = PlarsConfig(telemetry, paths=MappingProxyType({}), sample_digest=None,
-                         path_resolver=path_metadata, link_estimates=MappingProxyType(estimates), **settings)
+                         path_resolver=path_metadata, link_estimates=MappingProxyType(estimates),
+                         adaptive_sessions=adaptive, **settings)
     return _positive(config["max_sessions"], "max_sessions"), MappingProxyType(slots), policy
 
 
