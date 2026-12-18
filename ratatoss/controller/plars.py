@@ -127,15 +127,27 @@ class PlarsScheduler:
                     (job_id,),
                 )
             } if self.policy.adaptive_sessions and result.selections else set()
+            # With several free slots PLARS may pick more than one batch for a
+            # target. A grouped session takes those batches over, so the
+            # receiver gets one Croc session instead of several.
+            pending = {(item.target_id, item.batch_id) for item in result.selections}
+            kept = []
             for selection in result.selections:
                 source, target, link = selection.source_id, selection.target_id, selection.link
+                if (target, selection.batch_id) not in pending:
+                    continue
+                pending.discard((target, selection.batch_id))
+                kept.append(selection)
                 batch_ids = (selection.batch_id,)
                 if (self.policy.adaptive_sessions and (source, target, link) not in staging_limited
                         and registry.slot_report(source).batch_sessions
                         and registry.slot_report(target).batch_sessions):
                     route = route_map[source, target, link]
-                    batch_ids = self.session_batches(snapshot, route, selection, selected, result.selections)
+                    absorbable = {key for key in pending if key[0] == target}
+                    batch_ids = self.session_batches(snapshot, route, selection, selected - absorbable,
+                                                     result.selections)
                     selected |= {(target, batch_id) for batch_id in batch_ids}
+                    pending -= {(target, batch_id) for batch_id in batch_ids}
                 assignment_id = reserve_session(
                     registry, job_id, batch_ids, source, target, link,
                     members[source]["connection_epoch"], members[target]["connection_epoch"],
@@ -152,8 +164,9 @@ class PlarsScheduler:
                 for key in resources:
                     available[key] -= selection.goodput_bps
 
+            logged = replace(result, selections=tuple(kept))
             record = tick_record(job_id=job_id, tick=self.tick + 1, now_ms=monotonic_ms,
-                                 snapshot=snapshot, result=result, cooldown=cooldowns)
+                                 snapshot=snapshot, result=logged, cooldown=cooldowns)
             if grouped:
                 sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
                 for item in record["selections"]:
