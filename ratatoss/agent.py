@@ -199,6 +199,7 @@ class NodeAgent:
         # job snapshot read before a stop is not registered after it.
         self._job_stops: dict[str, int] = {}
         self.reconciled: set[str] = set()
+        self._connection_epoch: int | None = None
         self.rechecking: set[str] = set()
         self.unpublished: dict[str, dict | None] = {}
         self._publication_lock = asyncio.Lock()
@@ -271,6 +272,7 @@ class NodeAgent:
             self._next_heartbeat = now + self.heartbeat_s
             await self._heartbeat()
         if not self.online:
+            self._reap_expired_workers()
             return
         await self._publish_pending()
         await self._flush_outbox()
@@ -329,8 +331,10 @@ class NodeAgent:
             return
         self.online = True
         self.last_error = None
-        if result.get("reconcile_required") or not was_online:
+        epoch = result.get("connection_epoch")
+        if result.get("reconcile_required") or not was_online or epoch != self._connection_epoch:
             await self._reconcile_all()
+            self._connection_epoch = epoch
 
     def active_assignment_ids(self) -> list[str]:
         return list(self.workers)
@@ -441,6 +445,13 @@ class NodeAgent:
         pass
 
     # ---- assignments -----------------------------------------------------
+
+    def _reap_expired_workers(self) -> None:
+        now = self.clock()
+        for assignment_id, worker in list(self.workers.items()):
+            if (worker.task is not None and worker.task.done()
+                    and worker.lease_deadline is not None and worker.lease_deadline <= now):
+                del self.workers[assignment_id]
 
     async def _poll_assignments(self) -> None:
         # Poll while a slot is free or a transfer runs, as the protocol requires.
