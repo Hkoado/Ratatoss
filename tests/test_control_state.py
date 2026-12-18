@@ -8,6 +8,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
@@ -836,6 +837,23 @@ class ControlHttpTests(ControllerFixture):
         self.reconcile_http(job_id, self.target, [0])
         self.request("POST", f"/jobs/{job_id}/receipt", self.target, body=receipt, key=new_id())
         self.assertEqual(self.request("GET", f"/jobs/{job_id}/status", self.source)["state"], "COMPLETE")
+
+    def test_http_ack_retains_one_setup_sample_for_the_measured_direction(self):
+        self.open_job()
+        assignment, = self.runtime.tick()
+        route = f"/assignments/{assignment}"
+        ready = self.request("POST", f"{route}/ready", self.target, key=new_id())
+        self.assertTrue(ready["accepts_setup_measurement"])
+        stamp = datetime.fromtimestamp(self.now / 1000, timezone.utc).isoformat()
+        body = {"batch_sha256": self.manifest.batches[0].sha256, "measurement": {
+            "kind": "lan", "elapsed_ns": 1000, "measured_at": stamp, "setup_ms": 2390,
+        }}
+        self.request("POST", f"{route}/ack", self.target, body=body, key=new_id())
+        body["measurement"]["setup_ms"] = 7200
+        self.request("POST", f"{route}/ack", self.target, body=body, key=new_id())
+        with self.transaction() as registry:
+            sample, = registry.rows("SELECT * FROM route_setup_measurements")
+            self.assertEqual(tuple(sample), (self.source, self.target, "lan", self.now, 2390))
 
     def test_http_ready_cancels_replacement_after_late_ack_before_next_tick(self):
         self.open_job()

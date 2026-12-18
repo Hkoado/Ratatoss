@@ -71,6 +71,10 @@ class _PayloadProgress:
         rb"relay_blocked_packets=([0-9]{1,20}) direct_only=(true|false))?(?=\s|$)"
     )
     _measurement = re.compile(rb"^Ratatoss RX measurement: kind=(lan|wan|relay) elapsed_ns=([0-9]{1,19})$")
+    _transport_ready = re.compile(rb"\bstartup milestone transport-ready elapsed=(\S{1,32})(?=\s|$)")
+    _duration = re.compile(rb"([0-9]+(?:\.[0-9]+)?)(ns|us|\xc2\xb5s|ms|s|m|h)")
+    _duration_units_ms = {b"ns": 1e-6, b"us": 1e-3, b"\xc2\xb5s": 1e-3, b"ms": 1,
+                          b"s": 1000, b"m": 60_000, b"h": 3_600_000}
     _batch_done = re.compile(
         rb"^Ratatoss RX batch: name=(batch-[0-9a-f]{32}\.bin) kind=(lan|wan|relay|unknown) "
         rb"elapsed_ns=([0-9]{1,19}) direct_only=(true|false) derp_data_bytes=([0-9]{1,20})$"
@@ -94,6 +98,7 @@ class _PayloadProgress:
         self.observe_tailcat = observe_tailcat
         self.observe_measurement = observe_measurement
         self.route_sample = None
+        self.setup_ms = None
         self.completed = SimpleQueue() if observe_batches else None
         self.first = None
         self.last = None
@@ -106,6 +111,9 @@ class _PayloadProgress:
         self.rendezvous_unreachable = False
 
     def feed(self, frame: bytes, observed: float, *, complete: bool = True):
+        if self.observe_tailcat and complete and self.setup_ms is None:
+            if ready := self._transport_ready.search(frame):
+                self.setup_ms = self._duration_ms(ready[1])
         if complete and self.rendezvous_marker and self.rendezvous_marker in frame:
             # Croc can also report authentication/protocol errors in the same
             # wrapper. Only a network dial failure supports this diagnosis.
@@ -155,6 +163,14 @@ class _PayloadProgress:
         elif percent == 100 and self.first is not None and self.last is None:
             if observed > self.first:
                 self.last = observed
+
+    @classmethod
+    def _duration_ms(cls, duration: bytes) -> int | None:
+        fields = tuple(cls._duration.finditer(duration))
+        if b"".join(field[0] for field in fields) != duration:
+            return None
+        elapsed = math.ceil(sum(float(field[1]) * cls._duration_units_ms[field[2]] for field in fields))
+        return elapsed if 0 < elapsed < 2**31 else None
 
     def drain(self, read_fd):
         # Discard all child output after inspecting a bounded frame in memory.
@@ -260,6 +276,7 @@ class ProcessRun:
     first_progress_percent: int | None = None
     tailcat_summary: TailcatSummary | None = None
     route_sample: RouteSample | None = None
+    setup_ms: int | None = None
 
 
 class CrocError(RuntimeError):
@@ -820,6 +837,7 @@ class CrocAdapter:
             first_progress_percent=output.first_percent,
             tailcat_summary=output.tailcat,
             route_sample=output.route_sample,
+            setup_ms=output.setup_ms,
         )
         if self.relay.direct_only:
             error = self._direct_only_outcome(error, output)

@@ -196,4 +196,16 @@ CREATE TABLE route_measurements (
     CHECK (source_device_id <> target_device_id)
 ) STRICT;
 
+-- Latest verified Croc setup measurement, independently aged from payload throughput.
+CREATE TABLE route_setup_measurements (
+    source_device_id TEXT NOT NULL,
+    target_device_id TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    measured_at_ms INTEGER NOT NULL CHECK (measured_at_ms >= 0),
+    setup_ms INTEGER NOT NULL CHECK (setup_ms BETWEEN 1 AND 2147483647),
+    PRIMARY KEY (source_device_id, target_device_id, kind),
+    FOREIGN KEY (source_device_id, target_device_id, kind)
+        REFERENCES route_measurements(source_device_id, target_device_id, kind)
+) STRICT;
+
 COMMIT;

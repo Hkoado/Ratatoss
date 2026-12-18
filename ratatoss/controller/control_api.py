@@ -81,7 +81,12 @@ def _digest(value: object) -> str:
 def _route_measurement(value: object) -> leases.RouteMeasurement:
     if not isinstance(value, dict):
         raise RegistryError(400)
-    _keys(value, "kind", "elapsed_ns", "measured_at")
+    required = {"kind", "elapsed_ns", "measured_at"}
+    if value.keys() not in (required, required | {"setup_ms"}):
+        raise RegistryError(400)
+    setup_ms = _count(value["setup_ms"]) if "setup_ms" in value else None
+    if setup_ms is not None and not 0 < setup_ms < 2**31:
+        raise RegistryError(400)
     kind, elapsed_ns, stamp = value["kind"], _count(value["elapsed_ns"]), value["measured_at"]
     if (kind not in ("lan", "wan", "relay") or not elapsed_ns
             or not isinstance(stamp, str) or not UTC_TIMESTAMP.fullmatch(stamp)):
@@ -92,7 +97,7 @@ def _route_measurement(value: object) -> leases.RouteMeasurement:
         raise RegistryError(400) from exc
     if elapsed.days < 0:
         raise RegistryError(400)
-    return leases.RouteMeasurement(kind, elapsed_ns, elapsed // timedelta(milliseconds=1))
+    return leases.RouteMeasurement(kind, elapsed_ns, elapsed // timedelta(milliseconds=1), setup_ms)
 
 
 def create_control_app(runtime: ControllerRuntime, *, identify: Identify | None = None,
@@ -303,6 +308,7 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify | No
             result = leases.ready(registry, device_id, assignment_id, runtime.codes,
                                   runtime.config.lease_profiles, replay=replay)
             result["accepts_measurement"] = True
+            result["accepts_setup_measurement"] = True
             return result
 
         return await run(

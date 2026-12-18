@@ -79,8 +79,9 @@ class Route:
     verify_ms: int | None = None
     lease_budget_ms: int | None = None
     lease_margin_ms: int = 0
-    lease_setup_ms: int = 0
+    lease_setup_ms: int | None = None
     eligible_batches: frozenset[int] | None = None
+    lease_goodput_bps: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,13 +417,13 @@ def _option(target: Device, source: Device, route: Route, batch_id: int, size: i
         return NO_CANDIDATE
     if route.link and link_slots[route.link] <= 0:
         return WAIT_FOR_SLOT
-    goodput = _usable_goodput(route, available)
+    goodput, budget_rate = route_rates(route, available)
     if goodput <= 0:
         return NO_BANDWIDTH
     work_ms = route.setup_ms + _transfer_ms(size, goodput)
     budget_ms, margin_ms = limits
     verify_ms = target.verify_ms if route.verify_ms is None else route.verify_ms
-    if not route_fits(route, size, goodput, verify_ms):
+    if not route_fits(route, size, budget_rate, verify_ms):
         return LEASE_BUDGET
     if budget_ms is not None and work_ms + verify_ms + margin_ms > budget_ms:
         return LEASE_BUDGET
@@ -434,7 +435,7 @@ def _option(target: Device, source: Device, route: Route, batch_id: int, size: i
         wait_ms=wait,
         transfer_end_ms=transfer_end,
         finish_ms=transfer_end + verify_ms,
-        goodput_bps=goodput,
+        goodput_bps=max(goodput, budget_rate),
         wan_bytes=size if route.wan else 0,
         origin_bytes=size if source.is_origin else 0,
         route=route,
@@ -447,7 +448,7 @@ def route_fits(route: Route, size: int, goodput: int, verify_ms: int = 0) -> boo
     return evaluate_lease_budget(
         batch_bytes=size, min_goodput_bps=goodput,
         remaining_lease_ms=route.lease_budget_ms, remaining_adapter_ms=route.lease_budget_ms,
-        remaining_setup_ms=max(route.setup_ms, route.lease_setup_ms),
+        remaining_setup_ms=route.setup_ms if route.lease_setup_ms is None else route.lease_setup_ms,
         verify_commit_ms=verify_ms if route.verify_ms is None else route.verify_ms,
         margin_ms=route.lease_margin_ms,
     ).fits
@@ -491,9 +492,12 @@ def _reserve_slot(slots: list[int], busy_until_ms: int) -> None:
     slots[slots.index(min(slots))] = busy_until_ms
 
 
-def _usable_goodput(route: Route, available: dict[str, int]) -> int:
-    """Return the route goodput capped by what its shared resources have left."""
-    return min([route.goodput_bps, *(available[key] for key in route.resources)])
+def route_rates(route: Route, available: dict[str, int]) -> tuple[int, int]:
+    """Return the ETA and lease rates under the same remaining resource limits."""
+    budget_rate = route.lease_goodput_bps or route.goodput_bps
+    capacity = min((available[key] for key in route.resources),
+                   default=max(route.goodput_bps, budget_rate))
+    return min(route.goodput_bps, capacity), min(budget_rate, capacity)
 
 
 def _transfer_ms(size: int, goodput_bps: int) -> int:
@@ -572,6 +576,8 @@ def _validate(snapshot: Snapshot) -> None:
             raise ValueError(f"Duplicate route {route.source_id} -> {route.target_id}")
         route_keys.add(route_key)
         _integer("goodput_bps", route.goodput_bps, 1)
+        if route.lease_goodput_bps is not None:
+            _integer("lease_goodput_bps", route.lease_goodput_bps, 1)
         _integer("setup_ms", route.setup_ms, 0)
         if type(route.wan) is not bool:
             raise ValueError("wan must be a boolean")

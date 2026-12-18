@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from typing import Iterable
 
-from ..plars_selection import SharedResource, Snapshot, route_fits, select_assignments
+from ..plars_selection import SharedResource, Snapshot, route_fits, route_rates, select_assignments
 
 # Bound optional counterfactual work performed in the writer transaction.
 MAX_FORECAST_WORK = 250_000
@@ -61,7 +61,7 @@ def paths_for_mode(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str], 
             sender = devices[route.source_id]
             if route.link in relay_links or not link_slots[route.link] or 0 not in sender.tx_slot_free_in_ms:
                 continue
-            rate = min([route.goodput_bps, *(available[key] for key in route.resources)])
+            _, rate = route_rates(route, available)
             if rate:
                 dispatchable[route.target_id].update(
                     batch for batch in route.eligible_batches & sender.verified_batches

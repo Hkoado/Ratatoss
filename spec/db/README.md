@@ -20,6 +20,7 @@
 | `receipts` | PK `(job_id, target_device_id)`, FK offer. Ghi thời điểm controller xác nhận file cuối. Hash và kích thước có sẵn trong job bất biến mà request đã đối chiếu. |
 | `idempotency` | PK `(device_id, method, route, request_key)`. Hash payload, trạng thái HTTP và JSON kết quả đã lọc. FK phạm vi job hoặc pair khi có. |
 | `relay_consents` | PK `(offer_id, relay_profile)`, FK offer. Đích xác nhận link relay được chở phần còn thiếu của offer, theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#xác-nhận-khi-chuyển-qua-relay). Lịch chỉ dùng hàng của offer còn `ACCEPTED`. Schema controller 2 thêm bảng này, DB phiên bản 1 được nâng cấp khi mở. |
+| `route_measurements`, `route_setup_measurements` | PK `(source_device_id, target_device_id, kind)`. Lưu goodput và từ schema controller 5, thời gian thiết lập phiên Croc theo hướng và loại đường của mẫu xác minh. Hai mốc thời gian được đối chiếu riêng để ACK từ thiết bị cũ không làm mới tuổi của mẫu setup. [Hợp đồng ACK](../api/README.md#mô-đun-ghi-danh-và-ghép-cặp-của-controller) |
 | `audit` | PK `event_id`. FK job, batch, hai thiết bị và assignment khi tương ứng. Chỉ ghi mã kết quả và thời điểm cùng định danh cần thiết. |
 
 ```mermaid

@@ -15,8 +15,20 @@ from uuid import uuid4
 from ratatoss._croc_process import JobCleanup, PosixChild, WindowsChild
 from ratatoss.transport import (
     DARWIN_ARM64_SHA256, DIRECT_ONLY_DARWIN_ARM64_SHA256, WINDOWS_X64_SHA256,
-    Batch, CrocAdapter, CrocError, RelayProfile,
+    Batch, CrocAdapter, CrocError, RelayProfile, _PayloadProgress,
 )
+
+
+class CrocStartupTests(unittest.TestCase):
+    def test_first_complete_transport_ready_milestone_records_setup_duration(self):
+        output = _PayloadProgress(observe_tailcat=True)
+        output.feed(b"startup milestone recipient-ready elapsed=1ms", 0)
+        output.feed(b"startup milestone transport-ready elapsed=1.2ms", 0, complete=False)
+        output.feed(b"startup milestone transport-ready elapsed=8.5bogus", 0)
+        self.assertIsNone(output.setup_ms)
+        output.feed(b"startup milestone transport-ready elapsed=1m8.521ms", 0)
+        output.feed(b"startup milestone transport-ready elapsed=12s", 0)
+        self.assertEqual(output.setup_ms, 60_009)
 
 
 class FakeChild:
