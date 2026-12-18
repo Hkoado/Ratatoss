@@ -77,6 +77,33 @@ class PairedNodeRecoveryTests(ControllerFixture):
 
         asyncio.run(run())
 
+    def test_offline_controller_does_not_hold_an_offered_forward_past_lease(self):
+        with self.transaction() as registry:
+            job = self.save_consent(self.create(registry, self.target), forward=True)
+        job_id = job["job_id"]
+
+        async def run():
+            now = 100.0
+            agent = self.node.target(self.source, job_id)
+            agent.clock = lambda: now
+            agent.online = True
+            # The controller offered a forward; it went offline before the receiver was ready.
+            worker = Worker(new_id(), "TX", job_id, 0, "direct")
+            agent.workers[worker.assignment_id] = worker
+            agent._update_worker(worker, {"state": "OFFERED", "lease_remaining_ms": 30_000}, now)
+            self.assertIsNone(worker.task)
+
+            with patch.object(agent.client, "prepare", side_effect=ControllerUnavailable):
+                now = 129.0
+                await self.node._run_target(job)
+                self.assertEqual(self.node.source._free("TX"), 0)
+                now = 130.0
+                await self.node._run_target(job)
+                self.assertEqual(self.node.source._free("TX"), 1)
+                self.assertNotIn(worker.assignment_id, agent.workers)
+
+        asyncio.run(run())
+
     def test_every_target_job_reconciles_after_shared_heartbeat_expires(self):
         with self.transaction() as registry:
             jobs = [self.prepare(registry), self.prepare(registry)]

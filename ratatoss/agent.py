@@ -449,7 +449,7 @@ class NodeAgent:
     def _reap_expired_workers(self) -> None:
         now = self.clock()
         for assignment_id, worker in list(self.workers.items()):
-            if (worker.task is not None and worker.task.done()
+            if ((worker.task is None or worker.task.done())
                     and worker.lease_deadline is not None and worker.lease_deadline <= now):
                 del self.workers[assignment_id]
 
@@ -551,6 +551,9 @@ class NodeAgent:
             return
         code = assignment.get("croc_code")
         remaining = assignment.get("lease_remaining_ms")
+        if assignment.get("state") == "OFFERED" and type(remaining) is int:
+            # Track the offered lease so the reserved slot is freed if the controller goes away.
+            worker.lease_deadline = sent_at + remaining / 1000
         if assignment.get("state") != "RUNNING" or not isinstance(code, str) or type(remaining) is not int:
             return
         worker.croc_code = code
