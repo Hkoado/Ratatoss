@@ -68,26 +68,30 @@ class PlarsScheduler:
         measured = self.measurements(registry) if self.policy.adaptive_sessions else {}
         issued, records, modes = [], [], {}
         receipt_cursor = registry.row("SELECT coalesce(max(rowid), 0) AS cursor FROM receipts")["cursor"]
-        # The job served least recently goes first, so a grant released at a
-        # batch boundary can reach another job's waiting receiver.
+        # The job that waited longest since its last grant, or since it was
+        # created, goes first. A grant released at a batch boundary can then
+        # reach another job's receiver, and new jobs cannot starve older ones.
         jobs = registry.rows(
             "SELECT job_id, source_device_id, state FROM jobs j WHERE state = 'OPEN' OR EXISTS "
             "(SELECT 1 FROM receipts r WHERE r.job_id = j.job_id AND r.rowid > ?) "
-            "ORDER BY coalesce((SELECT max(a.created_at_ms) FROM assignments a WHERE a.job_id = j.job_id), -1), "
-            "created_at_ms, j.rowid", (self.receipt_cursor,),
+            "ORDER BY coalesce((SELECT max(a.created_at_ms) FROM assignments a WHERE a.job_id = j.job_id), "
+            "created_at_ms), created_at_ms, j.rowid", (self.receipt_cursor,),
         )
-        demand = {}
-        for job in jobs:
-            if self.policy.adaptive_sessions and job["state"] == "OPEN":
-                demand[job["job_id"]] = self.job_view(
-                    registry, chooser, job, live_by_job[job["job_id"]], busy_rx, busy_tx, measured,
-                )
+        demand = {job["job_id"]: self.job_view(registry, chooser, job, live_by_job[job["job_id"]],
+                                               busy_rx, busy_tx, measured)
+                  for job in jobs if self.policy.adaptive_sessions and job["state"] == "OPEN"}
+        granted_this_tick = defaultdict(set)
         for job in jobs:
             job_id, origin = job["job_id"], job["source_device_id"]
             live = live_by_job[job_id]
-            members, devices, batches, leased, routes, rejected, samples = self.job_view(
-                registry, chooser, job, live, busy_rx, busy_tx, measured,
-            )
+            if job_id in demand:
+                # Routes do not depend on slots. Only grants made this tick changed.
+                members, devices, batches, leased, routes, rejected, samples = demand[job_id]
+                devices = self.current_slots(registry, job_id, devices, busy_rx, busy_tx)
+            else:
+                members, devices, batches, leased, routes, rejected, samples = self.job_view(
+                    registry, chooser, job, live, busy_rx, busy_tx, measured,
+                )
             deadlines = {(row["target_device_id"], row["batch_id"]): row["expires_at_ms"] - registry.now_ms
                          for row in live}
             snapshot = Snapshot(
@@ -124,7 +128,8 @@ class PlarsScheduler:
             selected = snapshot.leased | {(item.target_id, batch_id) for item in result.selections
                                           for batch_id in item.batch_ids or (item.batch_id,)}
             route_map = {(route.source_id, route.target_id, route.link): route for route in snapshot.routes}
-            external = self.external_demand(job_id, demand, busy_rx, busy_tx) if any(
+            external = self.external_demand(registry, job_id, demand, busy_rx, busy_tx,
+                                            granted_this_tick) if any(
                 route_map[item.source_id, item.target_id, item.link].session_runs for item in result.selections
             ) else ()
             granted_runs = {}
@@ -149,6 +154,7 @@ class PlarsScheduler:
                     selected |= {(target, batch_id) for batch_id in batch_ids}
                     for key in [key for key in pending if key[0] == target and key[1] in batch_ids]:
                         del pending[key]
+                granted_this_tick[job_id].update((target, batch_id) for batch_id in batch_ids)
                 assignment_id = reserve_session(
                     registry, job_id, batch_ids, source, target, link,
                     members[source]["connection_epoch"], members[target]["connection_epoch"],
@@ -256,27 +262,40 @@ class PlarsScheduler:
             )
         return members, devices, batches, leased, routes, rejected, samples
 
-    def external_demand(self, job_id, demand, busy_rx, busy_tx):
+    def current_slots(self, registry, job_id, devices, busy_rx, busy_tx):
+        """Return the devices with slots that count the grants made so far this tick.
+
+        ``reserve_session`` takes free slots off the device rows, so read them again.
+        """
+        free = {row["device_id"]: row for row in registry.rows(
+            "SELECT d.device_id, d.rx_free, d.tx_free FROM job_members m JOIN devices d USING (device_id) "
+            "WHERE m.job_id = ?", (job_id,),
+        )}
+        return tuple(replace(
+            device,
+            rx_slot_free_in_ms=self.slots(free[device.device_id]["rx_free"], busy_rx[device.device_id]),
+            tx_slot_free_in_ms=self.slots(free[device.device_id]["tx_free"], busy_tx[device.device_id]),
+        ) for device in devices)
+
+    def external_demand(self, registry, job_id, demand, busy_rx, busy_tx, granted_this_tick):
         """List routes of other open jobs whose receivers still miss batches.
 
-        Slots are read again, so grants already made this tick count. Routes
-        are taken before mode and forwarding preferences, which can only make
-        a session yield more often than it has to.
+        Slots and batches granted earlier this tick are taken into account.
+        Routes are taken before mode and forwarding preferences, which can
+        only make a session yield more often than it has to.
         """
         found = []
         for other_job, (members, devices, batches, leased, routes, _, _) in demand.items():
             if other_job == job_id:
                 continue
-            current = {device.device_id: replace(
-                device,
-                rx_slot_free_in_ms=self.slots(members[device.device_id]["rx_free"], busy_rx[device.device_id]),
-                tx_slot_free_in_ms=self.slots(members[device.device_id]["tx_free"], busy_tx[device.device_id]),
-            ) for device in devices}
+            current = {device.device_id: device
+                       for device in self.current_slots(registry, other_job, devices, busy_rx, busy_tx)}
             sizes = {batch.batch_id: batch.size for batch in batches}
+            taken = leased | granted_this_tick[other_job]
             for route in routes:
                 sender, receiver = current[route.source_id], current[route.target_id]
                 missing = ((route.eligible_batches & sender.verified_batches) - receiver.verified_batches
-                           - {batch for device, batch in leased if device == receiver.device_id})
+                           - {batch for device, batch in taken if device == receiver.device_id})
                 if missing:
                     found.append((sender, receiver, route, frozenset(missing), sizes))
         return tuple(found)
