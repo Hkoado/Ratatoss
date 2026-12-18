@@ -4,6 +4,8 @@ import concurrent.futures
 import contextlib
 import http.client
 import json
+import logging
+import logging.handlers
 import os
 import re
 import socket
@@ -364,6 +366,59 @@ class LauncherTests(unittest.TestCase):
         self.assertFalse(watcher.is_alive())
         self.assertTrue(server.should_exit)
         self.assertFalse(ipc.request_stop())
+
+
+class NodeFileLogTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.data_dir = Path(temporary.name)
+        logger = logging.getLogger("ratatoss")
+        handlers, level = list(logger.handlers), logger.level
+
+        def restore():
+            for handler in logger.handlers[:]:
+                if handler not in handlers:
+                    logger.removeHandler(handler)
+                    handler.close()
+            logger.setLevel(level)
+        self.addCleanup(restore)
+
+    def read_log(self):
+        for handler in logging.getLogger("ratatoss").handlers:
+            handler.flush()
+        return (self.data_dir / "logs" / "node.log").read_text(encoding="utf-8")
+
+    def test_node_writes_app_logs_to_a_file_in_the_data_directory(self):
+        launcher.configure_file_log(self.data_dir)
+        logging.getLogger("ratatoss.agent").warning("TX batch %d stopped: reason=%s", 3, "TRANSPORT_TIMEOUT")
+        logging.getLogger("ratatoss.agent").info("RX batch %d stopped: reason=%s", 4, "AGENT_STOPPING")
+        text = self.read_log()
+        self.assertIn("WARNING ratatoss.agent TX batch 3 stopped: reason=TRANSPORT_TIMEOUT", text)
+        self.assertIn("INFO ratatoss.agent RX batch 4 stopped: reason=AGENT_STOPPING", text)
+
+    def test_exception_records_keep_location_but_not_message_text(self):
+        launcher.configure_file_log(self.data_dir)
+        try:
+            raise OSError(r"C:\Users\someone\private\report.pdf code=7-alpha-beta-gamma")
+        except OSError:
+            logging.getLogger("ratatoss.agent").exception("Node agent tick failed")
+        text = self.read_log()
+        self.assertIn("Node agent tick failed", text)
+        self.assertIn("OSError", text)
+        self.assertIn("test_launcher.py", text)
+        self.assertNotIn("report.pdf", text)
+        self.assertNotIn("7-alpha-beta-gamma", text)
+
+    def test_repeated_setup_writes_each_record_once_and_rotates(self):
+        launcher.configure_file_log(self.data_dir)
+        launcher.configure_file_log(self.data_dir)
+        logging.getLogger("ratatoss.store").warning("once")
+        self.assertEqual(self.read_log().count("once"), 1)
+        handler, = [item for item in logging.getLogger("ratatoss").handlers
+                    if isinstance(item, logging.handlers.RotatingFileHandler)]
+        self.assertGreater(handler.maxBytes, 0)
+        self.assertGreater(handler.backupCount, 0)
 
 
 @unittest.skipUnless(INSTALL, "Set RATATOSS_TEST_WINDOWS_APP to an installed starter to run this smoke.")

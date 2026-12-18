@@ -3,6 +3,8 @@
 import ctypes
 import errno
 import http.client
+import logging
+import logging.handlers
 import os
 import socket
 import sqlite3
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
 import pywintypes
@@ -35,6 +38,9 @@ DATA_PERMISSION_ERROR = (
 )
 EXIT_DATA_PERMISSION = 3
 EXECUTABLE = "Ratatoss.exe"
+# Bounded so a long test run cannot fill the disk: about 20 MiB in all.
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUPS = 3
 
 
 class NodeStartupTimeout(TimeoutError):
@@ -89,6 +95,38 @@ def publish_when_ready(ipc, pipe, server, port, stop):
     server.should_exit = True
 
 
+class LocationOnlyFormatter(logging.Formatter):
+    """Write an exception's type and code locations, never its message text.
+
+    Exception messages can carry file paths or values from the user.
+    """
+
+    def formatException(self, ei):
+        kind, _value, tb = ei
+        frames = [f"  at {Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+                  for frame in traceback.extract_tb(tb)]
+        return "\n".join((f"{kind.__module__}.{kind.__qualname__}", *frames))
+
+
+def configure_file_log(data_dir):
+    """Keep Ratatoss log records in the protected data directory.
+
+    The packaged Node has no console, so its stop reasons would otherwise be lost.
+    Ratatoss loggers record fixed codes and numbers, never session codes or tokens.
+    """
+    logger = logging.getLogger("ratatoss")
+    path = Path(data_dir) / "logs" / "node.log"
+    for handler in logger.handlers:
+        if isinstance(handler, logging.handlers.RotatingFileHandler) and Path(handler.baseFilename) == path:
+            return
+    path.parent.mkdir(exist_ok=True)
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS,
+                                                   encoding="utf-8", delay=True)
+    handler.setFormatter(LocationOnlyFormatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+
+
 def run_node(ipc):
     with ipc.claim_node() as claimed:
         if not claimed:
@@ -96,6 +134,7 @@ def run_node(ipc):
 
         settings = NodeSettings.load()
         ipc.create_data_dir(settings.data_dir, NODE_DATABASE_NAME)
+        configure_file_log(settings.data_dir)
         with (socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener, ipc.create_pipe() as pipe,
               ipc.create_stop_event() as stop_event):
             port = bind_loopback(listener, settings.port)
