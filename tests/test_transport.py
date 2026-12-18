@@ -243,8 +243,9 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
             def poll():
                 if now == 6:
                     endpoint = self.profile.endpoint
-                    diagnostics.write(f"could not connect to {endpoint}: dial tcp {endpoint}: connection refused\n"
-                                      .encode("ascii"))
+                    diagnostics.write(
+                        f"could not connect to {endpoint}: dial tcp {endpoint}: connection refused\n".encode("ascii")
+                    )
                     process.exit_code = 1
                 return process.exit_code
 
@@ -256,7 +257,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
             process.stop = stop
             return process
 
-        with patch("ratatoss.transport.time", SimpleNamespace(monotonic=lambda: now)), \
+        with patch("ratatoss.transport.time", SimpleNamespace(monotonic=lambda: now, sleep=time.sleep)), \
              patch("ratatoss.transport.asyncio.sleep", advance_clock), \
              patch("ratatoss.transport.start_croc_child", side_effect=child):
             with self.assertRaises(CrocError) as failure:
@@ -271,13 +272,18 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(all(not path.exists() for _, path in items))
         self.assertEqual(list((self.attempts / self.batch.attempt_id.hex / "rx").iterdir()), [])
 
-    async def test_group_receive_timeout_uses_deadline_until_a_checkpoint(self):
-        for lease, checkpoint_at, stopped_at in ((8, None, 8), (12, None, 10), (12, 2, 7)):
-            with self.subTest(lease=lease, checkpoint_at=checkpoint_at):
+    async def test_group_receive_timeout_before_and_after_checkpoint(self):
+        for batch_count, timeout, lease, checkpoint_at, stopped_at in (
+            (2, 10, 8, None, 8),
+            (2, 10, 12, None, 10),
+            (2, 10, 12, 2, 7),
+            (3, 15, 20, None, 10),
+        ):
+            with self.subTest(batch_count=batch_count, timeout=timeout, lease=lease, checkpoint_at=checkpoint_at):
                 now = 0
-                first, second = self.new_batch(), self.new_batch()
-                destination = self.root / first.filename
-                missing = self.root / second.filename
+                assignments = [self.new_batch() for _ in range(batch_count)]
+                items = tuple((batch, self.root / batch.filename) for batch in assignments)
+                first, destination = items[0]
                 received = AsyncMock()
                 process = FakeChild(None)
                 output = _PayloadProgress(observe_batches=True)
@@ -307,13 +313,15 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                      patch("ratatoss.transport.start_croc_child", side_effect=child):
                     with self.assertRaisesRegex(CrocError, "^TRANSPORT_TIMEOUT$") as failure:
                         await self.adapter().receive_batches(
-                            ((first, destination), (second, missing)), "test-session-code",
-                            timeout=10, lease_deadline=lease, on_received=received,
+                            items, "test-session-code", timeout=timeout,
+                            lease_deadline=lease, on_received=received,
                         )
 
                 self.assertEqual(failure.exception.process.stopped_monotonic, stopped_at)
                 self.assertTrue(process.stopped)
-                self.assertFalse(missing.exists())
+                self.assertEqual(list((self.attempts / first.attempt_id.hex / "rx").iterdir()), [])
+                for _, missing in items[1:]:
+                    self.assertFalse(missing.exists())
                 if checkpoint_at is None:
                     received.assert_not_called()
                     self.assertFalse(destination.exists())
