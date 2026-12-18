@@ -346,6 +346,47 @@ class TransportLifecycle(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_withdrawal_during_assignment_poll_leaves_no_tx_worker(self):
+        # A withdrawn target's agent is not polled again, so a TX worker registered
+        # from the job snapshot read before the withdrawal would hold the Node's
+        # only TX slot until restart.
+        gate, entered = threading.Event(), threading.Event()
+        original = self.store.local_job
+
+        async def run():
+            agent = self.make_agent(FakeAdapter())
+            job_id = self.forwarding_target()
+            agent.reconciled.add(job_id)
+
+            def stale_read(requested):
+                job = original(requested)
+                if requested == job_id and not entered.is_set():
+                    entered.set()
+                    gate.wait(WAIT_S)
+                return job
+
+            self.store.local_job = stale_read
+            assignment = {
+                "assignment_id": str(uuid4()), "role": "TX", "job_id": job_id, "batch_id": 0,
+                "relay_profile": LINK, "state": "OFFERED",
+                "manifest_sha256": self.manifest.manifest_sha256(),
+            }
+            accepting = asyncio.create_task(agent._accept_assignment(assignment, self.now[0]))
+            self.assertTrue(await asyncio.to_thread(entered.wait, WAIT_S))
+
+            # Same order as PairedNode._send_withdrawal under the consent lock.
+            await asyncio.to_thread(self.store.withdraw_target, job_id)
+            await agent._stop_job_workers(job_id)
+            gate.set()
+            await asyncio.wait_for(accepting, WAIT_S)
+
+            self.assertEqual(agent.workers, {}, "a withdrawn job's TX worker still holds a slot")
+            node = SimpleNamespace(agents=lambda: (agent,))
+            self.assertEqual(PairedNode.free_slots(node, "TX"), 1)
+            self.assertIn("NO_SLOT", agent.client.failures())
+
+        asyncio.run(run())
+
     # (3) -----------------------------------------------------------------
 
     def test_tx_failure_logs_detail_and_reported_code(self):

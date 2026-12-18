@@ -195,6 +195,9 @@ class NodeAgent:
         self.online = False
         self.last_error: str | None = None
         self.workers: dict[str, Worker] = {}
+        # Counts _stop_job_workers calls per job, so an assignment accepted from a
+        # job snapshot read before a stop is not registered after it.
+        self._job_stops: dict[str, int] = {}
         self.reconciled: set[str] = set()
         self.rechecking: set[str] = set()
         self.unpublished: dict[str, dict | None] = {}
@@ -480,6 +483,7 @@ class NodeAgent:
             return
         if role == "RX" and assignment.get("state") != "OFFERED":
             return
+        stops = self._job_stops.get(job_id, 0)
         job = await asyncio.to_thread(self.store.local_job, job_id)
         if job is not None and self._active(job) and job_id not in self.reconciled:
             return  # Wait until this job's reconcile snapshot reached the controller.
@@ -496,6 +500,11 @@ class NodeAgent:
                 return
         reason = None
         if job is None or not self.owns_job(job) or not self._active(job):
+            reason = "NO_SLOT"
+        elif self._job_stops.get(job_id, 0) != stops:
+            # The job was stopped (withdrawn, canceled or closed) while it was read.
+            # A paired target is not polled again, so a worker registered now would
+            # keep its slot until restart.
             reason = "NO_SLOT"
         elif job["manifest"].manifest_sha256() != assignment.get("manifest_sha256"):
             reason = "NO_SLOT"
@@ -1098,6 +1107,7 @@ class NodeAgent:
         A stopped job is not polled again (a paired target's agent stops ticking), so its
         workers cannot wait for the lease to leave the controller's snapshot.
         """
+        self._job_stops[job_id] = self._job_stops.get(job_id, 0) + 1
         current = asyncio.current_task()
         tasks = []
         for worker in list(self.workers.values()):
