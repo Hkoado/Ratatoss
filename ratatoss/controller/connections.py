@@ -4,7 +4,7 @@ from .registry import Registry, RegistryError, SlotReport, online, utc
 
 
 def heartbeat(registry: Registry, device_id: str, boot_id: str, free_rx: int,
-              free_tx: int, active_ids: list[str]) -> dict:
+              free_tx: int, active_ids: list[str], *, batch_sessions: bool = False) -> dict:
     device = registry.row("SELECT * FROM devices WHERE device_id = ?", (device_id,))
     new_epoch = boot_id != device["boot_id"] or not online(device, registry.now_ms)
     reported = set()
@@ -13,7 +13,7 @@ def heartbeat(registry: Registry, device_id: str, boot_id: str, free_rx: int,
     else:
         active = set(active_ids)
         live = registry.rows(
-            "SELECT assignment_id, source_device_id FROM assignments "
+            "SELECT DISTINCT coalesce(session_id, assignment_id) AS assignment_id, source_device_id FROM assignments "
             "WHERE state IN ('OFFERED', 'RUNNING') AND expires_at_ms > ? "
             "AND (source_device_id = ? OR target_device_id = ?)",
             (registry.now_ms, device_id, device_id),
@@ -31,11 +31,12 @@ def heartbeat(registry: Registry, device_id: str, boot_id: str, free_rx: int,
         (boot_id, registry.now_ms, new_epoch, max(0, free_rx), max(0, free_tx), device_id),
     )
     registry.pending_slot_reports[device_id] = SlotReport(
-        frozenset(reported), max(0, -free_rx), max(0, -free_tx),
+        frozenset(reported), max(0, -free_rx), max(0, -free_tx), batch_sessions,
     )
     # A new connection epoch blocks assignments and ACKs until the Node reconciles.
     return {"server_time": utc(registry.now_ms), "connection": "ONLINE",
-            "reconcile_required": bool(new_epoch)}
+            "reconcile_required": bool(new_epoch),
+            "connection_epoch": device["connection_epoch"] + new_epoch}
 
 
 def reconcile(registry: Registry, device_id: str, job_id: str, boot_id: str,

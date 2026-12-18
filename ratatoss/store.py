@@ -1,12 +1,15 @@
 """Durable Node storage for manifests, verified batches, and delivery."""
 
 from contextlib import closing, contextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
+import errno
 import json
+import logging
 import os
 from pathlib import Path
 import shutil
 import sqlite3
+from tempfile import TemporaryDirectory
 from threading import Event, Lock, RLock
 from time import time_ns
 from uuid import UUID, uuid4
@@ -22,8 +25,20 @@ from .manifest import (
 from .settings import local_absolute_path
 
 
+LOGGER = logging.getLogger(__name__)
+BROWSER_UPLOAD_PREFIX = ".upload-"
+
+
 class StoreError(RuntimeError):
     """A storage failure with a code usable by the Node agent."""
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class StagedUpload:
+    """A temporary file created by this store for the local upload endpoint."""
+
+    path: Path
+    size: int
 
 
 def _now() -> int:
@@ -72,6 +87,8 @@ class NodeStore:
         self._locks = WeakValueDictionary()
         self._locks_guard = Lock()
         self._active_tx: dict[tuple[str, int], dict[Path, Event]] = {}
+        self._receive_holds: dict[str, tuple[str, int, Path]] = {}
+        self._staged_uploads: set[StagedUpload] = set()
         self._deferred_deliveries: set[str] = set()
         lock_path = self.root / "store.lock"
         if os.path.lexists(lock_path):
@@ -188,12 +205,28 @@ class NodeStore:
                 self._set_delivery(db, job_id, destination, "PLANNED")
         return manifest
 
-    def import_source(self, job_id: str, source_device_id: str, source: Path, *,
+    @contextmanager
+    def stage_upload(self, name: str, size: int):
+        if name in ("", ".", "..") or any(char in name for char in "/\\:\x00"):
+            raise ValueError("Expected an upload filename")
+        check_path(self.jobs, directory=True)
+        with TemporaryDirectory(prefix=BROWSER_UPLOAD_PREFIX, dir=self.jobs) as directory:
+            upload = StagedUpload(Path(directory) / name, size)
+            self._staged_uploads.add(upload)
+            try:
+                yield upload
+            finally:
+                self._staged_uploads.remove(upload)
+
+    def import_source(self, job_id: str, source_device_id: str, source: Path | StagedUpload, *,
                       max_bytes: int, piece_size: int = DEFAULT_PIECE_SIZE,
                       batch_size: int = DEFAULT_BATCH_SIZE) -> Manifest:
-        """Copy a selected file into an immutable source snapshot before registering it."""
+        """Publish an immutable source snapshot before registering it."""
         job_id, source_device_id = map(_uuid, (job_id, source_device_id))
-        source = Path(source)
+        upload = source if isinstance(source, StagedUpload) else None
+        if upload is not None and upload not in self._staged_uploads:
+            raise StoreError("SOURCE_NOT_AVAILABLE")
+        source = upload.path if upload is not None else Path(source)
         if type(max_bytes) is not int or max_bytes < 0:
             raise ValueError("Invalid source size limit")
         with self._job_lock(job_id):
@@ -208,22 +241,23 @@ class NodeStore:
             before = check_path(source)
             if before.st_size > max_bytes:
                 raise StoreError("SOURCE_TOO_LARGE")
-            if shutil.disk_usage(directory).free < before.st_size:
-                raise StoreError("NO_SPACE")
             snapshot = directory / "source.bin"
             temporary = directory / "source.part"
-            temporary.unlink(missing_ok=True)
+            if upload is None:
+                if shutil.disk_usage(directory).free < before.st_size:
+                    raise StoreError("NO_SPACE")
+                temporary.unlink(missing_ok=True)
+            else:
+                if before.st_size != upload.size or before.st_nlink != 1:
+                    raise StoreError("SOURCE_CHANGED")
+                temporary = source
             try:
-                with source.open("rb") as incoming, temporary.open("xb") as outgoing:
-                    if not os.path.samestat(before, os.fstat(incoming.fileno())):
-                        raise StoreError("SOURCE_CHANGED")
-                    for block in self._read_blocks(incoming, before.st_size):
-                        outgoing.write(block)
-                    after = os.fstat(incoming.fileno())
-                    if incoming.read(1) or after.st_mtime_ns != before.st_mtime_ns:
-                        raise StoreError("SOURCE_CHANGED")
-                    outgoing.flush()
-                    os.fsync(outgoing.fileno())
+                if upload is None:
+                    self._copy_source(source, temporary, before)
+                else:
+                    with temporary.open("r+b") as stream:
+                        self._check_upload(before, os.fstat(stream.fileno()))
+                        os.fsync(stream.fileno())
                 manifest = replace(build_manifest(temporary, piece_size=piece_size, batch_size=batch_size),
                                    name=source.name)
                 canonical = manifest.canonical_bytes()
@@ -234,8 +268,12 @@ class NodeStore:
                 if state == "UNREADABLE":
                     raise StoreError("SOURCE_NOT_AVAILABLE")
                 if state != "AVAILABLE":
+                    if upload is not None:
+                        self._check_upload(before, check_path(temporary))
                     snapshot.unlink(missing_ok=True)
                     publish(temporary, snapshot)
+                    if upload is not None:
+                        sync_directory(temporary.parent)
                 sync_directory(directory)
                 with self._db(write=True) as db:
                     if existing is None:
@@ -250,7 +288,26 @@ class NodeStore:
                         self._set_batch(db, job_id, segment.index, snapshot, "AVAILABLE")
                 return manifest
             finally:
-                temporary.unlink(missing_ok=True)
+                if upload is None:
+                    temporary.unlink(missing_ok=True)
+
+    def _copy_source(self, source, temporary, before):
+        with source.open("rb") as incoming, temporary.open("xb") as outgoing:
+            if not os.path.samestat(before, os.fstat(incoming.fileno())):
+                raise StoreError("SOURCE_CHANGED")
+            for block in self._read_blocks(incoming, before.st_size):
+                outgoing.write(block)
+            after = os.fstat(incoming.fileno())
+            if incoming.read(1) or after.st_mtime_ns != before.st_mtime_ns:
+                raise StoreError("SOURCE_CHANGED")
+            outgoing.flush()
+            os.fsync(outgoing.fileno())
+
+    @staticmethod
+    def _check_upload(before, after):
+        if (after.st_nlink != 1 or not os.path.samestat(before, after)
+                or (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)):
+            raise StoreError("SOURCE_CHANGED")
 
     @staticmethod
     def _read_blocks(incoming, size):
@@ -277,23 +334,56 @@ class NodeStore:
                     if (attempt["job_id"], attempt["batch_id"], attempt["boot_id"], attempt["role"],
                         attempt["state"]) != (job_id, batch_id, self.boot_id, "RX", "ASSIGNED"):
                         raise StoreError("ASSIGNMENT_CONFLICT")
-                    return staging
-                db.execute(
-                    """INSERT INTO local_batches (job_id, batch_id, state, updated_at_ms)
-                       VALUES (?, ?, 'MISSING', ?) ON CONFLICT(job_id, batch_id) DO NOTHING""",
-                    (job_id, batch_id, _now()),
-                )
-                db.execute(
-                    """INSERT INTO local_attempts
-                       (assignment_id, job_id, batch_id, boot_id, role, staging_path, state, created_at_ms)
-                       VALUES (?, ?, ?, ?, 'RX', ?, 'ASSIGNED', ?)""",
-                    (assignment_id, job_id, batch_id, self.boot_id, str(staging), _now()),
-                )
+                else:
+                    db.execute(
+                        """INSERT INTO local_batches (job_id, batch_id, state, updated_at_ms)
+                           VALUES (?, ?, 'MISSING', ?) ON CONFLICT(job_id, batch_id) DO NOTHING""",
+                        (job_id, batch_id, _now()),
+                    )
+                    db.execute(
+                        """INSERT INTO local_attempts
+                           (assignment_id, job_id, batch_id, boot_id, role, staging_path, state, created_at_ms)
+                           VALUES (?, ?, ?, ?, 'RX', ?, 'ASSIGNED', ?)""",
+                        (assignment_id, job_id, batch_id, self.boot_id, str(staging), _now()),
+                    )
+            # Hold only after the transaction committed: a failed COMMIT must not leak a hold.
+            self._hold_receive(job_id, batch_id, staging, assignment_id)
         return staging
 
-    def commit_receive(self, assignment_id: str) -> Path:
+    def _hold_receive(self, job_id, batch_id, staging, assignment_id):
+        """Register a live RX like a TX so a cache cleanup never treats its staging as reclaimable.
+
+        close_job() closes the attempt row at once, but the transport process may still be
+        writing. The hold lasts until commit_receive or abort_receive, which the agent calls
+        only after the transport has stopped. Callers hold the job lock.
+        """
+        self._active_tx.setdefault((job_id, batch_id), {})[staging] = Event()
+        self._receive_holds[assignment_id] = (job_id, batch_id, staging)
+
+    def _release_receive(self, job_id, batch_id, staging):
+        with self._job_lock(job_id):
+            active = self._active_tx.get((job_id, batch_id))
+            if active is None:
+                return
+            active.pop(staging, None)
+            if not active:
+                del self._active_tx[(job_id, batch_id)]
+
+    def commit_receive(self, assignment_id: str, *, measurement: dict | None = None) -> Path:
         """Verify after the RX worker stops, publish, then commit availability and ACK."""
         assignment_id = _uuid(assignment_id)
+        try:
+            return self._commit_receive(assignment_id, measurement)
+        finally:
+            self._release_attempt(assignment_id)
+
+    def _release_attempt(self, assignment_id):
+        # In-memory only: it must not fail, or it would hide the error of the caller's finally.
+        held = self._receive_holds.pop(assignment_id, None)
+        if held is not None:
+            self._release_receive(*held)
+
+    def _commit_receive(self, assignment_id: str, measurement: dict | None) -> Path:
         with self._db() as db:
             attempt = db.execute("SELECT * FROM local_attempts WHERE assignment_id = ?", (assignment_id,)).fetchone()
         if attempt is None or attempt["role"] != "RX" or attempt["boot_id"] != self.boot_id:
@@ -351,8 +441,10 @@ class NodeStore:
             with self._db(write=True) as db:
                 self._set_batch(db, job_id, batch_id, path, "AVAILABLE")
                 self._finish_attempt(db, assignment_id, "FINISHED")
-                self._enqueue(db, job_id, "ACK", {"batch_sha256": manifest.batches[batch_id].sha256},
-                              batch_id=batch_id, assignment_id=assignment_id)
+                ack = {"batch_sha256": manifest.batches[batch_id].sha256}
+                if measurement is not None:
+                    ack["measurement"] = measurement
+                self._enqueue(db, job_id, "ACK", ack, batch_id=batch_id, assignment_id=assignment_id)
             staging.unlink(missing_ok=True)
             return path
 
@@ -455,10 +547,9 @@ class NodeStore:
         registered = False
         try:
             with self._job_lock(job_id):
-                self._prepare_tx(job_id, batch_id, path)
-                if cancel_event is not None:
-                    self._active_tx.setdefault((job_id, batch_id), {})[path] = cancel_event
-                    registered = True
+                self._prepare_tx(job_id, batch_id, path, cancel_event)
+                self._active_tx.setdefault((job_id, batch_id), {})[path] = cancel_event or Event()
+                registered = True
             yield path
         finally:
             if registered:
@@ -469,7 +560,7 @@ class NodeStore:
                         del self._active_tx[(job_id, batch_id)]
             path.unlink(missing_ok=True)
 
-    def _prepare_tx(self, job_id, batch_id, path):
+    def _prepare_tx(self, job_id, batch_id, path, cancel_event=None):
         with self._db() as db:
             job = self._job(db, job_id)
             available = batch_id in self._inventory(db, job_id)
@@ -495,6 +586,10 @@ class NodeStore:
         with closing(self._read_source_batch(job_id, snapshot, segment)) as blocks, path.open("xb") as outgoing:
             for block in blocks:
                 outgoing.write(block)
+                # Stop reading once the worker is cancelled. The verified batch is untouched;
+                # tx_batch() discards the partial copy.
+                if cancel_event is not None and cancel_event.is_set():
+                    raise StoreError("TX_CANCELED")
         if self._batch_state(path, manifest, batch_id) != "AVAILABLE":
             with self._db(write=True) as db:
                 self._invalidate(db, job_id, batch_id, "CORRUPT")
@@ -566,6 +661,21 @@ class NodeStore:
         self._set_delivery(db, job_id, destination, "PUBLISHED")
         self._enqueue(db, job_id, "RECEIPT", receipt)
 
+    def recover_delivery(self, job_id: str) -> None:
+        """Finish or roll back an interrupted publication without assembling anything.
+
+        This commits a verified output already in place, or returns the delivery to
+        PLANNED and reclaims its staging, so free space can be judged afterwards.
+        """
+        job_id = _uuid(job_id)
+        with self._job_lock(job_id, delivery=True):
+            with self._job_lock(job_id), self._db() as db:
+                job = self._job(db, job_id)
+                self._target(job)
+                delivery = self._delivery(db, job_id)
+            if delivery["state"] == "PUBLISHING" or job_id in self._deferred_deliveries:
+                self._recover_delivery(job_id, self._stored_manifest(job), delivery)
+
     def publish_delivery(self, job_id: str, *, destination: Path | None = None) -> Path:
         """Assemble and publish a verified file on the user's volume."""
         job_id = _uuid(job_id)
@@ -604,7 +714,9 @@ class NodeStore:
                 stage.mkdir(mode=0o700)
                 sync_directory(stage.parent)
                 for batch_id, path in batches.items():
-                    state = self._batch_state(path, manifest, batch_id)
+                    # Metadata-only check; content (piece, batch, full SHA-256) is
+                    # verified once, in-stream, by assemble_batches.
+                    state = _file_state(path, manifest.batches[batch_id].size, lambda: True)
                     if state != "AVAILABLE":
                         with self._job_lock(job_id), self._db(write=True) as db:
                             self._invalidate(db, job_id, batch_id, state)
@@ -632,6 +744,11 @@ class NodeStore:
                     self._recover_delivery(job_id, manifest, {
                         "intended_path": str(destination), "state": "PUBLISHING",
                     })
+                if isinstance(exc, OSError) and (
+                    exc.errno == errno.ENOSPC or getattr(exc, "winerror", None) == 112
+                ):
+                    # Batches stay in the inventory; delivery is retryable.
+                    raise StoreError("NO_SPACE") from exc
                 raise
             receipt = self._receipt(manifest)
             with self._db(write=True) as db:
@@ -800,11 +917,38 @@ class NodeStore:
                 return None
             return self._job_view(db, job)
 
-    def list_jobs(self, *, limit: int = 50) -> tuple[dict, ...]:
-        """List local jobs, open ones first and then the most recent."""
+    def local_job_for_offer(self, offer_id: str) -> dict | None:
+        """Look up a stored target job by its unique offer ID."""
         with self._db() as db:
+            job = db.execute("SELECT * FROM local_jobs WHERE offer_id = ?", (offer_id,)).fetchone()
+            return self._job_view(db, job) if job is not None else None
+
+    def list_open_jobs(self, *, source_device_id: str | None = None) -> tuple[dict, ...]:
+        """List all open jobs, or just those owned by the given sender."""
+        query = "SELECT * FROM local_jobs WHERE closed_at_ms IS NULL"
+        params = ()
+        if source_device_id is not None:
+            query += " AND role = 'SOURCE' AND source_device_id = ?"
+            params = (source_device_id,)
+        with self._db() as db:
+            rows = db.execute(query + " ORDER BY created_at_ms DESC", params).fetchall()
+            return tuple(self._job_view(db, job) for job in rows)
+
+    def list_jobs(self, *, limit: int = 50, include_all_open: bool = False) -> tuple[dict, ...]:
+        """List local jobs, newest first within open and closed groups.
+
+        With include_all_open, the limit budgets space for history after open
+        jobs. Open jobs can exceed that budget, leaving no room for history.
+        """
+        with self._db() as db:
+            if include_all_open and limit >= 0:
+                # Read the count and the ordered rows in the same statement.
+                limit_sql = "max(?, (SELECT count(*) FROM local_jobs WHERE closed_at_ms IS NULL))"
+            else:
+                limit_sql = "?"
             rows = db.execute(
-                "SELECT * FROM local_jobs ORDER BY closed_at_ms IS NOT NULL, created_at_ms DESC LIMIT ?",
+                "SELECT * FROM local_jobs ORDER BY closed_at_ms IS NOT NULL, created_at_ms DESC LIMIT "
+                + limit_sql,
                 (limit,),
             ).fetchall()
             return tuple(self._job_view(db, job) for job in rows)
@@ -854,9 +998,9 @@ class NodeStore:
                     (_now(), job_id),
                 )
                 db.execute("DELETE FROM outbox WHERE job_id = ?", (job_id,))
-            for (active_job, _), events in self._active_tx.items():
+            for (active_job, _), events in list(self._active_tx.items()):
                 if active_job == job_id:
-                    for event in events.values():
+                    for event in list(events.values()):
                         event.set()
 
     def abort_receive(self, assignment_id: str, *, state: str = "FAILED") -> None:
@@ -864,6 +1008,12 @@ class NodeStore:
         assignment_id = _uuid(assignment_id)
         if state not in ("FAILED", "CANCELED"):
             raise ValueError("Expected FAILED or CANCELED")
+        try:
+            self._abort_receive(assignment_id, state)
+        finally:
+            self._release_attempt(assignment_id)
+
+    def _abort_receive(self, assignment_id, state):
         with self._db() as db:
             attempt = db.execute("SELECT * FROM local_attempts WHERE assignment_id = ?",
                                  (assignment_id,)).fetchone()
@@ -871,12 +1021,17 @@ class NodeStore:
             return
         with self._job_lock(attempt["job_id"]):
             with self._db(write=True) as db:
+                # Read the state under the lock: close_job() may have closed the row since the read above.
+                current = db.execute("SELECT state FROM local_attempts WHERE assignment_id = ?",
+                                     (assignment_id,)).fetchone()
                 closed = db.execute(
                     """UPDATE local_attempts SET state = ?, closed_at_ms = max(created_at_ms, ?)
                        WHERE assignment_id = ? AND closed_at_ms IS NULL""",
                     (state, _now(), assignment_id),
                 ).rowcount
-            if closed:
+            # close_job() may already have closed the row while the transport was still running.
+            # The caller stops the transport before aborting, so the staging is ours to discard.
+            if closed or (current is not None and current["state"] in ("CANCELED", "FAILED")):
                 discard_staging(self._receive_path(attempt["job_id"], assignment_id))
 
     def _scan_batches(self, job_id, manifest, source):
@@ -928,6 +1083,17 @@ class NodeStore:
             sync_directory(directory)
 
     def _recover(self):
+        # Startup owns the store lock, so no upload can still be writing here.
+        # Older Nodes stage under root, while staged snapshots live under jobs.
+        for parent in (self.root, self.jobs):
+            for directory in parent.glob(f"{BROWSER_UPLOAD_PREFIX}*"):
+                try:
+                    check_path(directory, directory=True)
+                    discard_staging(directory)
+                except (FileNotFoundError, ValueError):
+                    continue
+                except OSError:
+                    LOGGER.warning("Could not remove interrupted browser upload during startup")
         with self._db() as db:
             jobs = db.execute("SELECT * FROM local_jobs").fetchall()
         self._discard_unregistered_sources({job["job_id"] for job in jobs})

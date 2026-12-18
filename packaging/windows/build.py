@@ -45,6 +45,14 @@ def powershell(path, expression):
     ).strip()
 
 
+def check_no_samples(distribution):
+    """Demo scenarios in static/preview/ are checkout-only and must not reach the installer."""
+    shipped = sorted(path.relative_to(distribution).as_posix()
+                     for path in distribution.rglob("static/preview/*"))
+    if shipped:
+        raise ValueError("Bundle contains demo files from static/preview/: " + ", ".join(shipped))
+
+
 def check_tools():
     if sys.platform != "win32" or platform.machine() != "AMD64" or struct.calcsize("P") != 8:
         raise ValueError("Build requires x64 Windows and x64 Python.")
@@ -149,6 +157,7 @@ def build(iscc, croc_archive, croc_direct, ratatoss_link):
          "--workpath", work, WINDOWS / "Ratatoss.spec"], cwd=ROOT, check=True,
     )
     distribution = output / "Ratatoss"
+    check_no_samples(distribution)
     licenses = distribution / "licenses"
     licenses.mkdir()
     copy_python_notices(licenses, versions, iscc)

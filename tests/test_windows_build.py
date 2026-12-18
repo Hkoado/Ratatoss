@@ -106,3 +106,29 @@ class LinkSidecarBundleTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DemoDataExcludedTests(unittest.TestCase):
+    """Demo scenarios in ratatoss/static/preview/ stay in the checkout, as in the wheel."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.distribution = Path(directory.name) / "Ratatoss"
+        self.static = self.distribution / "_internal" / "ratatoss" / "static"
+        self.static.mkdir(parents=True)
+        (self.static / "transfer-flow.js").write_text("export {}", encoding="utf-8")
+
+    def test_accepts_a_bundle_without_demo_data(self):
+        build.check_no_samples(self.distribution)
+
+    def test_rejects_a_bundle_with_demo_data(self):
+        (self.static / "preview").mkdir()
+        (self.static / "preview" / "transfer-flow-demo.js").write_text("export {}", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "transfer-flow-demo.js"):
+            build.check_no_samples(self.distribution)
+
+    def test_spec_skips_the_preview_directory(self):
+        spec = BUILD.with_name("Ratatoss.spec").read_text(encoding="utf-8")
+        self.assertNotIn('(str(root / "ratatoss" / "static"), "ratatoss/static")', spec)
+        self.assertIn('parts[0] != "preview"', spec)

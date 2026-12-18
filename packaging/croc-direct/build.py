@@ -2,7 +2,7 @@
 
 Steps: clone Croc at the pinned commit, apply the Croc patch, vendor the Go
 modules, apply the magicsock patch to the vendored Tailscale tree, vet and test
-the patched packages, then build reproducible Windows and Linux binaries.
+the patched packages, then build reproducible Windows, Linux and macOS binaries.
 
 The same tree then builds the ratatoss-link control-channel sidecar (#98,
 ADR 0004 §2): its sources are copied to cmd/ratatoss-link and its Tailcat
@@ -31,17 +31,19 @@ CROC_REPOSITORY = "https://github.com/schollz/croc.git"
 CROC_TAG = "v11.6.5"
 CROC_COMMIT = "b97d50e03ed0afd54226052365fe9f5d4f96f5ad"
 GO_VERSION = "go1.27.3"
-VERSION = "11.6.5-ratatoss.direct.1"
+VERSION = "11.6.5-ratatoss.direct.4"
 TAILSCALE_MODULE = "tailscale.com"
 PATCHES = HERE / "patches"
 TARGETS = {
     "windows-amd64": ("windows", "amd64", "croc.exe"),
     "linux-amd64": ("linux", "amd64", "croc"),
+    "darwin-arm64": ("darwin", "arm64", "croc"),
 }
 # Digests of the reproducible build, first produced by CI for PR #92.
 PINNED_SHA256 = {
-    "windows-amd64": "cf97a2c0d4ad54aef53edddee703d2ffa43435e1aae693ae826d35d4c27f8944",
-    "linux-amd64": "be440f6d2fbd25003b1f0260ebc00a010fd6387e3bb80f36ea9b7681d1977060",
+    "windows-amd64": "96f2b923e502a5a78b661c02f9e4e9345a3a7a5618c08b1d9afc9432982a99fb",
+    "linux-amd64": "f0c5265e660fabe4e2f229cd03c2280e9c6fe50bc29fb13c4f7c56c83ad67e1f",
+    "darwin-arm64": "ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5",
 }
 LINK_SOURCE = HERE / "ratatoss-link"
 LINK_VERSION = "1.0.0-ratatoss.1"
@@ -52,13 +54,14 @@ LINK_TARGETS = {
 }
 # Reproducible ratatoss-link digests, first produced for #98 PR 2.
 PINNED_LINK_SHA256 = {
-    "windows-amd64": "52467015b9da8ca49fd6939af95afa517cde438c5705148bfd1a4b018540cb58",
-    "linux-amd64": "4d918b15a46aa5c6e114216e38ba5a21fc68c04de3d8187ecb4d1359042d904f",
-    "darwin-arm64": "21346a3034665a2305cc60228e2cee76ad08e463f7ae166d6f56996e7a8a3174",
+    "windows-amd64": "3da1b27523e1c1df4f5b999b9298637a5f1ae478d4a683e4b04e48f03a94ad66",
+    "linux-amd64": "97e386da1b5b1cdac3336f63172ae5d565cf9528efac85329f758528f9f367a1",
+    "darwin-arm64": "fd72dd1fd98ac0f969b9692a09c58e669b59432dd067f1cfede3c7a1982b4622",
 }
 # Packages the patches touch. vet compiles their tests too.
 PATCHED_PACKAGES = ("./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")
-TESTS = (("./src/pakekey", "TestRatatoss"), ("./src/tailcattransport", "TestDirectPathLost"))
+TESTS = (("./src/pakekey", "TestRatatoss"), ("./src/tailcattransport", "TestDirectPathLost"),
+         ("tailscale.com/wgengine/magicsock", "TestRatatossRXRoute"))
 BUILD_FLAGS = ("-mod=vendor", "-buildvcs=false", "-trimpath", "-tags", "netgo,osusergo",
                "-ldflags=-s -w -buildid=")
 

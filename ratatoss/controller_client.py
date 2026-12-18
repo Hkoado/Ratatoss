@@ -2,17 +2,60 @@
 
 import http.client
 import json
+import math
 import ssl
+import time
 from dataclasses import dataclass
+from datetime import timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from urllib.parse import urlsplit
 
 MAX_RESPONSE_BYTES = 16 * 1024**2
 DEFAULT_TIMEOUT_S = 10.0
+# Proposed, not measured: no server hint may park a job longer than 5 minutes.
+MAX_RETRY_AFTER_S = 300
+
+
+def parse_retry_after(value: str | None) -> int | None:
+    """Seconds to wait from a Retry-After header, bounded to 0..MAX_RETRY_AFTER_S, or None.
+
+    Accepts ASCII delta-seconds or an HTTP-date. Anything else (negative, signs, decimals,
+    non-ASCII digits, garbage) is ignored so the caller falls back to its own jitter.
+    """
+    if not value:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        digits = value.lstrip("0") or "0"
+        return min(int(digits), MAX_RETRY_AFTER_S) if len(digits) <= 12 else MAX_RETRY_AFTER_S
+    try:
+        when = parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)  # RFC 9110: asctime dates are GMT.
+    try:
+        delay = when.timestamp() - time.time()
+    except (OverflowError, OSError, ValueError):
+        return None
+    return max(0, min(math.ceil(delay), MAX_RETRY_AFTER_S))
 
 
 class ControllerUnavailable(RuntimeError):
     """The controller could not be reached or returned an unreadable response."""
+
+    code = "CONTROLLER_UNAVAILABLE"
+
+
+class ControllerConnectionUnavailable(ControllerUnavailable):
+    """The HTTP connection failed before a complete response arrived."""
+
+
+class DerpUnavailable(ControllerUnavailable):
+    """The pinned DERP region could not be reached during a control failure."""
+
+    code = "DERP_UNREACHABLE"
 
 
 class ControllerError(RuntimeError):
@@ -85,6 +128,8 @@ class ControllerClient:
     def request(self, method: str, path: str, *, body: object = None, key: str | None = None,
                 auth: bool = True, job_scope: str | None = None) -> Response:
         headers = {"Accept": "application/json"}
+        if path == "/v1/devices/me/heartbeat":
+            headers["X-Ratatoss-Batch-Sessions"] = "1"
         if job_scope is not None:
             headers["X-Ratatoss-Job"] = job_scope
         if auth:
@@ -108,7 +153,7 @@ class ControllerClient:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
             retry_after = response.getheader("Retry-After")
         except (OSError, http.client.HTTPException) as exc:
-            raise ControllerUnavailable(type(exc).__name__) from None
+            raise ControllerConnectionUnavailable(type(exc).__name__) from None
         finally:
             connection.close()
         if len(raw) > MAX_RESPONSE_BYTES:
@@ -125,7 +170,7 @@ class ControllerClient:
         raise ControllerError(
             response.status, code if isinstance(code, str) else "HTTP_ERROR",
             message if isinstance(message, str) else "",
-            int(retry_after) if retry_after and retry_after.isdigit() else None,
+            parse_retry_after(retry_after),
         )
 
     def get(self, path: str) -> object:

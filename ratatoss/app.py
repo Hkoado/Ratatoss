@@ -1,14 +1,17 @@
 """Loopback HTTP surface for the Node: static UI, read-only state and guarded actions."""
 
+import asyncio
 import errno
 import hashlib
 import hmac
 import json
+import logging
+import os
 import secrets
 import shutil
-import tempfile
+import sqlite3
 from collections import OrderedDict
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from urllib.parse import unquote
 
@@ -17,8 +20,11 @@ from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
+from .cache_cleanup import cache_retention_days, close_grace_ms, scan_cache
 from .settings import DEFAULT_NODE_PORT, LOOPBACK
+from .store import StoreError
 
+LOGGER = logging.getLogger(__name__)
 STATIC = Path(__file__).with_name("static")
 SESSION_COOKIE = "ratatoss_session"
 CSRF_HEADER = "x-ratatoss-csrf"
@@ -31,6 +37,8 @@ ASSETS = {
     "/transfer-ui.css": ("transfer-ui.css", "text/css; charset=utf-8"),
     "/transfer-ui.js": ("transfer-ui.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/transfer-flow.js": ("transfer-flow.js", "text/javascript; charset=utf-8"),
+    "/transfer-flow.css": ("transfer-flow.css", "text/css; charset=utf-8"),
     "/theme-init.js": ("theme-init.js", "text/javascript; charset=utf-8"),
     "/ratatoss-logo.webp": ("ratatoss-logo.webp", "image/webp"),
     "/ratatoss-favicon.png": ("ratatoss-favicon.png", "image/png"),
@@ -72,18 +80,59 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
     authorities = {authority, LOOPBACK} if port == 80 else {authority}
     loopback_origins = {f"http://{host}" for host in authorities}
     sessions = LocalSessions()
+    cache_store = getattr(agent, "store", None)
+    try:
+        retention_days = cache_retention_days(os.environ.get("RATATOSS_CACHE_RETENTION_DAYS"))
+    except ValueError:
+        # A malformed value must not start deletion or block startup: automatic cleanup stays off.
+        LOGGER.warning("Ignoring invalid RATATOSS_CACHE_RETENTION_DAYS; automatic cache cleanup is off")
+        retention_days = None
+        cache_config_error = "INVALID_RETENTION_DAYS"
+    else:
+        cache_config_error = None
+    cache_grace_ms = close_grace_ms(os.environ.get("RATATOSS_CACHE_CLOSE_GRACE_SECONDS"))
+
+    def cache_busy(job_id):
+        # Read live under the job lock; a worker is listed until its process has really stopped.
+        nodes = agent.agents() if paired else (agent,)
+        return any(worker.job_id == job_id for node in nodes for worker in list(node.workers.values()))
+
+    async def cache_scan(*, remove: bool = False):
+        if cache_store is None:
+            return 0, 0, 0
+        return await run_in_threadpool(scan_cache, cache_store, retention_days, cache_busy,
+                                       remove=remove, grace_ms=cache_grace_ms)
+
+    async def maintain_cache(stopping):
+        while not stopping.is_set():
+            try:
+                await cache_scan(remove=True)
+            except (OSError, sqlite3.Error, StoreError):
+                LOGGER.warning("Automatic cache cleanup could not complete")
+            try:
+                await asyncio.wait_for(stopping.wait(), timeout=3_600)
+            except TimeoutError:
+                pass
 
     @asynccontextmanager
     async def lifespan(_app):
         if agent is not None:
             await agent.start()
+        stopping = asyncio.Event()
+        maintenance = (asyncio.create_task(maintain_cache(stopping))
+                       if cache_store is not None and retention_days is not None else None)
         try:
             yield
         finally:
-            if agent is not None:
-                await agent.stop()
-            if pairing is not None:
-                await run_in_threadpool(pairing.close)
+            try:
+                if maintenance is not None:
+                    stopping.set()
+                    await maintenance
+            finally:
+                if agent is not None:
+                    await agent.stop()
+                if pairing is not None:
+                    await run_in_threadpool(pairing.close)
 
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
 
@@ -144,6 +193,37 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
         if agent is None:
             return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
         return await agent.snapshot()
+
+    @app.get("/api/cache")
+    async def cache_usage():
+        if agent is None:
+            return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
+        try:
+            total, reclaimable, _ = await cache_scan()
+        except (OSError, sqlite3.Error, StoreError):
+            return _error(503, "CACHE_UNAVAILABLE", "Chưa đọc được bộ nhớ đệm của Node.")
+        usage = {"total_bytes": total, "reclaimable_bytes": reclaimable, "retention_days": retention_days}
+        if cache_config_error:
+            usage["config_error"] = cache_config_error
+        return usage
+
+    @app.post("/api/cache/cleanup")
+    async def cache_cleanup(request: Request):
+        if agent is None:
+            return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
+        if request.query_params:
+            return _error(400, "INVALID_REQUEST", "Yêu cầu dọn bộ nhớ đệm không nhận tham số.")
+        try:
+            async for chunk in request.stream():
+                if chunk:
+                    return _error(400, "INVALID_REQUEST", "Yêu cầu dọn bộ nhớ đệm không nhận nội dung.")
+        except ClientDisconnect:
+            return _error(400, "INVALID_REQUEST", "Yêu cầu dọn bộ nhớ đệm bị ngắt.")
+        try:
+            _, _, removed = await cache_scan(remove=True)
+        except (OSError, sqlite3.Error, StoreError):
+            return _error(503, "CACHE_UNAVAILABLE", "Chưa dọn được bộ nhớ đệm của Node.")
+        return {"freed_bytes": removed}
 
     async def body_of(request: Request, fields: dict[str, type]) -> dict:
         content_types = request.headers.getlist("content-type")
@@ -211,9 +291,12 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
                     or request.headers.getlist("content-type") != ["application/octet-stream"]
                     or not lengths[0].isascii() or not lengths[0].isdecimal()):
                 raise _BadRequest()
-            name = unquote(names[0], encoding="utf-8", errors="strict")
-            targets = json.loads(target_headers[0])
-            size = int(lengths[0])
+            try:
+                name = unquote(names[0], encoding="utf-8", errors="strict")
+                targets = json.loads(target_headers[0])
+                size = int(lengths[0])
+            except ValueError:
+                raise _BadRequest() from None
             if (name in ("", ".", "..") or any(char in name for char in ("/", "\\", "\x00"))
                     or not isinstance(targets, list) or not targets
                     or not all(is_uuid4(target) for target in targets)
@@ -222,14 +305,11 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
             if size > agent.max_source_bytes:
                 return _error(413, "SOURCE_TOO_LARGE", "Tệp vượt quá giới hạn dung lượng của Node.")
 
-            root = agent.store.root
-            # The upload and its immutable source snapshot overlap during import.
-            if shutil.disk_usage(root).free < 2 * size:
+            if shutil.disk_usage(agent.store.jobs).free < size:
                 return _error(507, "NO_SPACE", "Không đủ chỗ để nhập tệp.")
-            with tempfile.TemporaryDirectory(prefix=".upload-", dir=root) as directory:
-                path = Path(directory) / safe_file_name(name)
+            with agent.store.stage_upload(safe_file_name(name), size) as upload:
                 received = 0
-                with path.open("xb") as stream:
+                with upload.path.open("xb") as stream:
                     async for chunk in request.stream():
                         received += len(chunk)
                         if received > size:
@@ -237,8 +317,18 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
                         stream.write(chunk)
                 if received != size:
                     raise _BadRequest()
-                return JSONResponse(await agent.create_job(path, targets))
-        except (_BadRequest, ClientDisconnect, ValueError):
+                creating = asyncio.create_task(agent.create_job(upload, targets))
+                try:
+                    return JSONResponse(await asyncio.shield(creating))
+                except asyncio.CancelledError:
+                    # Keep the temporary file available until the import thread closes it.
+                    while not creating.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.wait({creating})
+                    if not creating.cancelled():
+                        creating.exception()
+                    raise
+        except (_BadRequest, ClientDisconnect):
             return _error(400, "INVALID_REQUEST")
         except AgentError as exc:
             return _error(exc.status, exc.code, exc.message)
@@ -305,6 +395,8 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
     action("/api/jobs", {"path": str, "target_device_ids": list}, create_job)
     action("/api/jobs/{job_id}/cancel", None,
            lambda params, _b: agent.cancel_job(uuid_param(params, "job_id")))
+    action("/api/jobs/{job_id}/retry-delivery", {"file_name": str},
+           lambda params, body: agent.retry_delivery(uuid_param(params, "job_id"), body["file_name"]))
     action("/api/offers/{offer_id}/decision", {"decision": str, "allow_forward": bool}, decide_offer)
     action("/api/offers/{offer_id}/relay", {"relay_profile": str},
            lambda params, body: agent.confirm_relay(uuid_param(params, "offer_id"), body["relay_profile"]))

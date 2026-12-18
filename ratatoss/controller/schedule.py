@@ -3,7 +3,7 @@
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from itertools import groupby
+from itertools import groupby, takewhile
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -12,10 +12,9 @@ from .plars_policy import fixed_gateway, may_forward
 from .registry import HEARTBEAT_TIMEOUT_MS, Registry, RegistryError, online, utc
 
 PREPARE_LEASE_MS = 30_000
-# After this many consecutive direct failures on a route, pause direct attempts
-# for DIRECT_RETRY_MS and offer the target a relay if one is configured.
 DIRECT_ATTEMPTS = 3
 DIRECT_RETRY_MS = 60_000
+DIRECT_PATH_RETRY_MS = (5_000, 15_000, DIRECT_RETRY_MS)
 DIRECT_FAILURES = {"DIRECT_PATH_UNAVAILABLE", "TRANSPORT_TIMEOUT", "LEASE_EXPIRED"}
 
 
@@ -60,13 +59,17 @@ class FixedSchedule:
                     batch_id: int) -> tuple[str, ...]:
         return self.sources(origin, target, batch_id)
 
+    def route_budget(self, source: str, target: str, link: str, profile: LeaseProfile) -> LeaseProfile:
+        return self.plars_route_budgets.get((source, target, link), profile)
+
 def issue_assignments(registry: Registry, schedule: FixedSchedule,
                       profiles: Mapping[str, LeaseProfile]) -> list[str]:
     """Reserve available slots and create leases in the caller's write transaction."""
     registry.expire_offers()
     maintain_dispatchable_leases(registry)
     live = registry.rows(
-        "SELECT relay_profile FROM assignments WHERE state IN ('OFFERED', 'RUNNING')"
+        "SELECT DISTINCT coalesce(session_id, assignment_id), relay_profile FROM assignments "
+        "WHERE state IN ('OFFERED', 'RUNNING')"
     )
     remaining = schedule.max_sessions - len(live)
     if remaining <= 0:
@@ -138,13 +141,23 @@ def issue_assignments(registry: Registry, schedule: FixedSchedule,
 
 def reserve_assignment(registry: Registry, job_id: str, batch_id: int, source: str, target: str,
                        link: str, source_epoch: int, target_epoch: int) -> str:
-    assignment_id = str(uuid4())
-    registry.db.execute(
+    return reserve_session(registry, job_id, (batch_id,), source, target, link, source_epoch, target_epoch)
+
+
+def reserve_session(registry: Registry, job_id: str, batch_ids: tuple[int, ...], source: str,
+                    target: str, link: str, source_epoch: int, target_epoch: int) -> str:
+    # Croc walks the staging directory in filename order. Files are named
+    # after their assignments, so assign the UUIDs in the same order as batches.
+    assignment_ids = sorted(str(uuid4()) for _ in batch_ids)
+    assignment_id = assignment_ids[0]
+    session_id = assignment_id if len(batch_ids) > 1 else None
+    registry.db.executemany(
         "INSERT INTO assignments (assignment_id, job_id, batch_id, source_device_id, "
         "target_device_id, source_epoch, target_epoch, relay_profile, created_at_ms, "
-        "expires_at_ms, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OFFERED')",
-        (assignment_id, job_id, batch_id, source, target, source_epoch, target_epoch, link,
-         registry.now_ms, registry.now_ms + PREPARE_LEASE_MS),
+        "expires_at_ms, session_id, state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'OFFERED')",
+        ((member_id, job_id, batch_id, source, target, source_epoch, target_epoch, link,
+          registry.now_ms, registry.now_ms + PREPARE_LEASE_MS, session_id)
+         for member_id, batch_id in zip(assignment_ids, batch_ids, strict=True)),
     )
     registry.db.execute("UPDATE devices SET rx_free = rx_free - 1 WHERE device_id = ?", (target,))
     registry.db.execute("UPDATE devices SET tx_free = tx_free - 1 WHERE device_id = ?", (source,))
@@ -166,35 +179,51 @@ class _RouteChooser:
         self.registry = registry
         self.schedule = schedule
         self.profiles = profiles
-        self._pauses: dict[tuple[str, str, str, str], str | None] = {}
+        self._failures: dict[tuple[str, str, str, str], tuple[int, str, int] | None] = {}
 
     def fits(self, source: str, target: str, link: str | None, batch_bytes: int) -> bool:
         if link is None or not self.schedule.link_slots.get(link, 0):
             return False
-        profile = self.schedule.plars_route_budgets.get((source, target, link), self.profiles.get(link))
-        return profile is not None and profile.fits(batch_bytes)
+        profile = self.profiles.get(link)
+        return profile is not None and self.schedule.route_budget(source, target, link, profile).fits(batch_bytes)
 
-    def pause_reason(self, job_id: str, source: str, target: str, link: str) -> str | None:
+    def pause_reason(self, job_id: str, source: str, target: str, link: str, *,
+                     for_relay: bool = False) -> str | None:
         key = (job_id, source, target, link)
-        if key not in self._pauses:
+        if key not in self._failures:
             rows = self.registry.rows(
-                "SELECT a.closed_at_ms, CASE WHEN a.ack_processed_at_ms IS NOT NULL THEN 'ACKED' "
+                "WITH attempts AS (SELECT a.closed_at_ms, a.rowid AS sequence, "
+                "max(a.closed_at_ms, coalesce(a.ack_processed_at_ms, 0)) AS last_activity, "
+                "row_number() OVER (PARTITION BY coalesce(a.session_id, a.assignment_id) "
+                "ORDER BY max(a.closed_at_ms, coalesce(a.ack_processed_at_ms, 0)) DESC, a.rowid DESC) AS member, "
+                "CASE WHEN a.ack_processed_at_ms IS NOT NULL THEN 'ACKED' "
                 "WHEN a.state = 'EXPIRED' THEN 'LEASE_EXPIRED' ELSE "
                 "(SELECT u.result_code FROM audit u WHERE u.assignment_id = a.assignment_id "
                 "ORDER BY u.event_id DESC LIMIT 1) END AS code "
-                "FROM assignments a WHERE a.job_id = ? AND a.source_device_id = ? "
+                "FROM assignments a JOIN devices s ON s.device_id = a.source_device_id "
+                "JOIN devices t ON t.device_id = a.target_device_id "
+                "WHERE a.job_id = ? AND a.source_device_id = ? "
                 "AND a.target_device_id = ? AND a.relay_profile = ? "
-                "AND a.state IN ('ACKED', 'FAILED', 'EXPIRED') "
-                "ORDER BY max(a.closed_at_ms, coalesce(a.ack_processed_at_ms, 0)) DESC, a.rowid DESC LIMIT ?",
+                "AND a.source_epoch = s.connection_epoch AND a.target_epoch = t.connection_epoch "
+                "AND a.state IN ('ACKED', 'FAILED', 'EXPIRED')) "
+                "SELECT closed_at_ms, code FROM attempts WHERE member=1 "
+                "ORDER BY last_activity DESC, sequence DESC LIMIT ?",
                 (*key, DIRECT_ATTEMPTS),
             )
-            reason = None
-            if (len(rows) == DIRECT_ATTEMPTS
-                    and self.registry.now_ms - rows[0]["closed_at_ms"] < DIRECT_RETRY_MS
-                    and all(row["code"] in DIRECT_FAILURES for row in rows)):
-                reason = rows[0]["code"]
-            self._pauses[key] = reason
-        return self._pauses[key]
+            count = sum(1 for _ in takewhile(lambda row: row["code"] in DIRECT_FAILURES, rows))
+            self._failures[key] = (rows[0]["closed_at_ms"], rows[0]["code"], count) if count else None
+        failure = self._failures[key]
+        if failure is None:
+            return None
+        closed_at, code, count = failure
+        delay = DIRECT_RETRY_MS
+        if code == "DIRECT_PATH_UNAVAILABLE":
+            # Let direct retry earlier while keeping time for the recipient to decide about relay.
+            if not for_relay:
+                delay = DIRECT_PATH_RETRY_MS[count - 1]
+        elif count < DIRECT_ATTEMPTS:
+            return None
+        return code if self.registry.now_ms - closed_at < delay else None
 
     def choose(self, job_id: str, source: str, target: str, batch_bytes: int) -> str | None:
         direct = self.schedule.direct_link(source, target)
@@ -258,7 +287,7 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
     """Return the relay offer shown only to an affected target, or None.
 
     A target sees it when it still misses batches, a relay link can reach it
-    and no direct path is usable or the latest direct attempts all failed.
+    and its direct paths are unavailable or have recent path failures.
     """
     offer = registry.row(
         "SELECT o.offer_id, o.state, j.state AS job_state FROM offers o JOIN jobs j USING (job_id) "
@@ -288,7 +317,7 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
                 continue
             direct = schedule.direct_link(source, target)
             if chooser.fits(source, target, direct, row["size_bytes"]):
-                reason = chooser.pause_reason(job_id, source, target, direct)
+                reason = chooser.pause_reason(job_id, source, target, direct, for_relay=True)
                 if reason is None:
                     break
             relay = schedule.relay_link(source, target)

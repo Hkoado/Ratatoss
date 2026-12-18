@@ -54,6 +54,7 @@ class RelayLink:
     # Every other link may carry file data through a relay, so RX on it needs
     # the target's own confirmation (ADR 0003).
     direct_only: bool = False
+    public_relay: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -166,7 +167,7 @@ class NodeConfig:
     def relay_links(self) -> frozenset[str]:
         return frozenset(name for name, link in self.links.items() if not link.direct_only)
 
-    def croc_adapters(self, work_root: Path) -> Callable[[str], object | None]:
+    def croc_adapters(self, work_root: Path, *, measure_routes=False) -> Callable[[str], object | None]:
         """Build a lazy factory that returns one verified CrocAdapter per link."""
         from .transport import CrocAdapter, RelayProfile
 
@@ -179,7 +180,7 @@ class NodeConfig:
             if link is None:
                 return None
             executable = self.croc_executable
-            if link.direct_only and self.direct_only_executable is not None:
+            if (link.direct_only or measure_routes) and self.direct_only_executable is not None:
                 executable = self.direct_only_executable
             if executable is None:
                 return None
@@ -188,9 +189,10 @@ class NodeConfig:
             budget = link.budget
             profile = RelayProfile(link.endpoint, password, budget.min_goodput_bps, budget.setup_ms,
                                    budget.verify_commit_ms, budget.margin_ms,
-                                   transport=link.transport, direct_only=link.direct_only)
+                                   transport=link.transport, direct_only=link.direct_only,
+                                   public_relay=link.public_relay)
             work_root.mkdir(mode=0o700, parents=True, exist_ok=True)
-            cache[link_name] = CrocAdapter(executable, work_root, profile)
+            cache[link_name] = CrocAdapter(executable, work_root, profile, measure_route=measure_routes)
             return cache[link_name]
 
         return adapter
