@@ -1,11 +1,13 @@
 """The sender's loopback controller and paired-mode authorization."""
 
 import json
+import logging
 import os
 import secrets
 import tempfile
 import threading
 from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
 from uuid import uuid4
 
@@ -15,7 +17,7 @@ from starlette.concurrency import run_in_threadpool
 from ._store_files import check_path, sync_directory
 from .controller.api import respond
 from .controller.common import HEARTBEAT_TIMEOUT_MS, Reply, error
-from .controller.config import ControllerConfig
+from .controller.config import ControllerConfig, PlarsConfig, default_embedded_plars, load_embedded_plars
 from .controller.control_api import create_control_app
 from .controller.leases import LeaseProfile
 from .controller.registry import Registry, RegistryError, is_uuid4
@@ -28,6 +30,8 @@ from .pair_store import list_pairs, pair_for_token
 from .transfer_flow import record_connections, record_event, transfer_flow
 
 CONTROL_PORT = 7101
+PLARS_PROFILE = "embedded-plars.toml"
+LOGGER = logging.getLogger(__name__)
 RECEIPT_REQUEST = ("POST", "/v1/jobs/{job_id}/receipt")
 PAIR_REQUESTS = {
     ("GET", "/v1/offers"),
@@ -67,14 +71,24 @@ def write_private_json(path: Path, value: dict) -> None:
         temporary.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
 class PairedSchedule(FixedSchedule):
     """Croc negotiates its own direct path between connected job members."""
 
+    plars: PlarsConfig | None = None
+
     def direct_link(self, source: str, target: str) -> str | None:
-        return "direct" if source != target else None
+        return "direct" if source != target and "direct" in self.link_slots else None
 
     def relay_link(self, source: str, target: str) -> str | None:
         return "relay" if source != target and "relay" in self.relay_links else None
+
+    def route_budget(self, source, target, link, profile):
+        if self.plars is None:
+            return profile
+        _, resources = self.plars.path_resolver(source, target, link)
+        rate = min([profile.min_goodput_bps, *(self.plars.bottlenecks[name] for name in resources)])
+        return replace(profile, min_goodput_bps=rate)
 
     def job_sources(self, registry, job_id, origin, target, batch_id):
         peers = registry.rows(
@@ -87,16 +101,37 @@ class PairedSchedule(FixedSchedule):
 
 class EmbeddedRuntime(ControllerRuntime):
     def __init__(self, root, pairing, display_name, profiles):
-        slots = {name: 4 for name in profiles}
-        schedule = PairedSchedule(routes={}, link_slots=slots, max_sessions=4,
-                                  relay_links=frozenset(slots) - {"direct"})
-        super().__init__(root / "embedded-controller.sqlite3", ControllerConfig(schedule, profiles))
+        note = None
+        try:
+            configured = load_embedded_plars(root / PLARS_PROFILE, profiles, pairing.identity.device_id)
+            if configured is None:
+                configured = default_embedded_plars(root, profiles)
+            if configured is not None:
+                # The loader keeps the log inside the data directory; create its folder once.
+                configured[2].decision_log.parent.mkdir(parents=True, exist_ok=True)
+        except ValueError as error:
+            # Our own and tomllib's messages name fields and positions, never values or paths.
+            LOGGER.warning("Embedded PLARS profile ignored (%s: %s); using the fixed schedule",
+                           type(error).__name__, error)
+            configured, note = None, "PLARS_CONFIG_INVALID"
+        except OSError as error:
+            LOGGER.warning("Embedded PLARS profile unreadable (%s); using the fixed schedule",
+                           type(error).__name__)
+            configured, note = None, "PLARS_CONFIG_UNREADABLE"
+        max_sessions, slots, plars = configured or (4, {name: 4 for name in profiles}, None)
+        schedule = PairedSchedule(routes={}, link_slots=slots, max_sessions=max_sessions,
+                                  relay_links=frozenset(slots) - {"direct"},
+                                  plars_mode=plars.mode if plars is not None else None, plars=plars)
+        super().__init__(root / "embedded-controller.sqlite3", ControllerConfig(schedule, profiles, plars=plars))
+        # A code, never a path or a configured value: why the schedule is fixed although a profile exists.
+        self.scheduler_note = note
+        self._roster_cleanup_failed = False
         self.root = root
         self.pairing = pairing
         self.display_name = display_name
         self.local_bearer = secrets.token_hex(32)
-        # Creating a job's authority happens once; concurrent first reads must not
-        # each mint their own cancel commitment.
+        # Windows requires reader handles to close before replacing or removing these files.
+        # The same lock makes concurrent first reads mint only one cancel commitment.
         self._authority_lock = threading.Lock()
 
     def _node_pairs(self):
@@ -157,12 +192,24 @@ class EmbeddedRuntime(ControllerRuntime):
         with self.transaction() as registry:
             self.sync_pairs(registry)
             record_connections(registry)
+            cleanup_failed = False
             for row in registry.rows("SELECT job_id FROM jobs WHERE state <> 'OPEN'"):
-                self.authority_path(row["job_id"]).unlink(missing_ok=True)
+                try:
+                    with self._authority_lock:
+                        self.authority_path(row["job_id"]).unlink(missing_ok=True)
+                except OSError as error:
+                    # Cleanup is retried on the next tick; it must never block scheduling.
+                    if not self._roster_cleanup_failed and not cleanup_failed:
+                        LOGGER.warning("Roster cleanup failed (%s); retrying on the next tick",
+                                       type(error).__name__)
+                    cleanup_failed = True
+            self._roster_cleanup_failed = cleanup_failed
         return super().tick()
 
     def job_status(self, registry, device_id, job_id):
         status = super().job_status(registry, device_id, job_id)
+        if self.scheduler_note is not None:
+            status["scheduler_note"] = self.scheduler_note
         member_ids = set()
         if status["view"] == "TARGET":
             authority = self.authority(registry, job_id)
@@ -185,23 +232,24 @@ class EmbeddedRuntime(ControllerRuntime):
         receipt = super().receipt(registry, device_id, job_id, payload)
         member = self._receipt_member(job_id, device_id)
         if member is not None:
-            write_private_json(self._receipt_member_path(job_id, device_id), member)
+            self._write_authority_json(self._receipt_member_path(job_id, device_id), member)
         return receipt
 
     def _receipt_member_path(self, job_id, device_id):
         return self.root / "embedded-receipts" / job_id / f"{device_id}.json"
 
     def _receipt_member(self, job_id, device_id):
-        try:
-            return json.loads(self._receipt_member_path(job_id, device_id).read_text(encoding="utf-8"))
-        except FileNotFoundError:
+        with self._authority_lock:
             try:
-                authority = json.loads(self.authority_path(job_id).read_text(encoding="utf-8"))
+                return json.loads(self._receipt_member_path(job_id, device_id).read_text(encoding="utf-8"))
             except FileNotFoundError:
-                return None
-            for member in Roster.parse(authority["published"]).members:
-                if member.device_id == device_id:
-                    return {"token_sha256": member.token_sha256, "dial_public_key": member.dial_public_key}
+                try:
+                    authority = json.loads(self.authority_path(job_id).read_text(encoding="utf-8"))
+                except FileNotFoundError:
+                    return None
+        for member in Roster.parse(authority["published"]).members:
+            if member.device_id == device_id:
+                return {"token_sha256": member.token_sha256, "dial_public_key": member.dial_public_key}
         return None
 
     def _receipt_replay_device(self, registry, job_id, token, keys):
@@ -219,14 +267,26 @@ class EmbeddedRuntime(ControllerRuntime):
                 return row["device_id"]
         return None
 
+    @staticmethod
+    def _recent_receipts(registry):
+        return registry.db.execute(
+            "SELECT job_id, target_device_id FROM receipts WHERE verified_at_ms >= ?",
+            (registry.now_ms - HEARTBEAT_TIMEOUT_MS,),
+        )
+
+    def has_recent_receipts(self):
+        if not self.database.is_file():
+            return False
+        with self.transaction(write=False) as registry:
+            return self._recent_receipts(registry).fetchone() is not None
+
     def dial_keys(self):
         with self.transaction(write=False) as registry:
             keys = set()
             for row in registry.rows("SELECT job_id FROM jobs WHERE state = 'OPEN'"):
-                path = self.authority_path(row["job_id"])
-                if not path.is_file():
+                authority = self.authority(registry, row["job_id"], create=False)
+                if authority is None:
                     continue
-                authority = self.authority(registry, row["job_id"])
                 roster = Roster.parse(authority["published"])
                 allowed = {target["target_device_id"] for target in registry.rows(
                     "SELECT target_device_id FROM offers WHERE job_id = ? "
@@ -238,11 +298,8 @@ class EmbeddedRuntime(ControllerRuntime):
                             for device, data in authority["pending"].items() if device in allowed)
             # A recently verified peer may already have unpaired. Keep its path
             # available briefly for the receipt response, even after the job closes.
-            for receipt in registry.rows(
-                "SELECT job_id, target_device_id FROM receipts WHERE verified_at_ms >= ?",
-                (registry.now_ms - HEARTBEAT_TIMEOUT_MS,),
-            ):
-                member = self._receipt_member(receipt["job_id"], receipt["target_device_id"])
+            for job_id, target_id in self._recent_receipts(registry):
+                member = self._receipt_member(job_id, target_id)
                 if member is not None:
                     keys.add(member["dial_public_key"])
             return keys
@@ -308,7 +365,11 @@ class EmbeddedRuntime(ControllerRuntime):
     def authority_path(self, job_id):
         return self.root / "embedded-rosters" / f"{job_id}.json"
 
-    def authority(self, registry, job_id):
+    def _write_authority_json(self, path, value):
+        with self._authority_lock:
+            write_private_json(path, value)
+
+    def authority(self, registry, job_id, *, create=True):
         if not is_uuid4(job_id):
             raise RegistryError(404)
         job = registry.row("SELECT state, manifest_sha256 FROM jobs WHERE job_id = ?", (job_id,))
@@ -316,10 +377,13 @@ class EmbeddedRuntime(ControllerRuntime):
             raise RegistryError(404)
         path = self.authority_path(job_id)
         with self._authority_lock:
+            if not create and not path.is_file():
+                return None
             try:
                 return json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
-                pass
+                if not create:
+                    return None
             # The source's cancel commitment covers the whole job (ADR 0004 §5), so it is
             # minted and stored once, on first use, and every later read returns the same one.
             own = self.pairing.identity
@@ -350,7 +414,7 @@ class EmbeddedRuntime(ControllerRuntime):
                             pair.derp_home_region, secret_digest(token))
             package = CredentialPackage(token, key, Roster.parse(authority["published"]), member)
             authority["pending"][pair.device_id] = package.to_dict()
-            write_private_json(self.authority_path(job_id), authority)
+            self._write_authority_json(self.authority_path(job_id), authority)
         return authority["pending"][pair.device_id]
 
     def acknowledge_package(self, registry, job_id, headers):
@@ -376,7 +440,7 @@ class EmbeddedRuntime(ControllerRuntime):
             authority["keys"][device] = package.roster_key
             authority["published"] = roster.to_dict()
             del authority["pending"][device]
-            write_private_json(self.authority_path(job_id), authority)
+            self._write_authority_json(self.authority_path(job_id), authority)
             return roster.tagged(authority["keys"])
         raise RegistryError(401)
 

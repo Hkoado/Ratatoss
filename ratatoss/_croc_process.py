@@ -1,4 +1,4 @@
-"""Run Croc in a Windows Job Object with noninteractive standard handles."""
+"""Supervise Croc with noninteractive standard handles."""
 
 import os
 import subprocess
@@ -165,3 +165,32 @@ class WindowsChild:
         finally:
             _winapi.CloseHandle(self._job)
             _winapi.CloseHandle(self._process)
+
+
+class PosixChild:
+    def __init__(self, argv, *, cwd, env, stdout=None, stderr=None):
+        # Transfer commands run one pinned Go process with updates and clipboard disabled.
+        self._process = subprocess.Popen(
+            argv, cwd=cwd, env=env, start_new_session=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL if stdout is None else stdout,
+            stderr=subprocess.DEVNULL if stderr is None else stderr,
+        )
+        self.pid = self._process.pid
+
+    def poll(self):
+        return self._process.poll()
+
+    def stop(self):
+        active = self.poll() is None
+        if active:
+            self._process.kill()
+        try:
+            exit_code = self._process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            raise OSError("Croc process did not exit before cleanup deadline") from None
+        return JobCleanup(int(active), 0, 1, exit_code)
+
+
+def start_croc_child(argv, **kwargs):
+    supervisor = WindowsChild if os.name == "nt" else PosixChild
+    return supervisor(argv, **kwargs)

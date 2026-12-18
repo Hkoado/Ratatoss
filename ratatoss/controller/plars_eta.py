@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from heapq import heapify, heapreplace
 
-from ..plars_selection import Device, Route, Snapshot, route_fits
+from ..plars_selection import Device, Route, Snapshot, route_fits, route_rates
 
 
 @dataclass(frozen=True, slots=True)
@@ -16,7 +16,7 @@ class Hold:
 
 
 def _route_windows(route: Route, sender: Device, link_slots: int, session_slots: int,
-                   available: dict[str, int], holds: list[Hold]) -> tuple[tuple[int, int], ...]:
+                   available: dict[str, int], holds: list[Hold]) -> tuple[tuple[int, int, int], ...]:
     if not sender.tx_slot_free_in_ms:
         return ()
     first = min(sender.tx_slot_free_in_ms)
@@ -33,9 +33,9 @@ def _route_windows(route: Route, sender: Device, link_slots: int, session_slots:
             for key in hold.resources:
                 if key in rates:
                     rates[key] += hold.rate_bps
-        rate = min([route.goodput_bps, *rates.values()])
+        rate, budget_rate = route_rates(route, rates)
         if session_slots and link_slots and rate > 0:
-            windows.append((start, rate))
+            windows.append((start, rate, budget_rate))
     return tuple(windows)
 
 
@@ -72,7 +72,7 @@ def target_etas(snapshot: Snapshot, holds: list[Hold],
                 for route, windows in routes[target.device_id]
                 if first is not None and batch.batch_id in route.eligible_batches
                 and batch.batch_id in senders[route.source_id].verified_batches
-                for start, rate in windows if route_fits(route, batch.size, rate)
+                for start, rate, budget_rate in windows if route_fits(route, batch.size, budget_rate)
             )
             finish = min(candidates, default=None)
             if finish is None:

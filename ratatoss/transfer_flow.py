@@ -80,6 +80,24 @@ def transfer_flow(registry, status, viewer, member_ids):
             "forwarding_batches": sorted(set(forwarding[device])) if view_progress else None, "error": None,
         })
 
+    links = []
+    measured_pairs = set()
+    for row in registry.rows(
+        "SELECT r.* FROM route_measurements r "
+        "JOIN job_members s ON s.job_id = ? AND s.device_id = r.source_device_id "
+        "JOIN job_members t ON t.job_id = s.job_id AND t.device_id = r.target_device_id "
+        "ORDER BY r.source_device_id, r.target_device_id, r.measured_at_ms DESC, r.kind",
+        (job_id,),
+    ):
+        sender, receiver = row["source_device_id"], row["target_device_id"]
+        if (sender not in connections or receiver not in connections
+                or not source_view and viewer not in (sender, receiver)
+                or (sender, receiver) in measured_pairs):
+            continue
+        measured_pairs.add((sender, receiver))
+        links.append({"from": sender, "to": receiver, "kind": row["kind"],
+                      "measured_at": utc(row["measured_at_ms"]), "goodput_bps": row["goodput_bps"]})
+
     events = []
     kinds = ("NODE_ONLINE", "NODE_OFFLINE", "INVENTORY_RECONCILED", "BATCH_INVALIDATED",
              "ACKED", "LATE_ACKNOWLEDGED")
@@ -105,4 +123,4 @@ def transfer_flow(registry, status, viewer, member_ids):
                                       "batch_index": None, "code": None}))
     events.sort(key=lambda item: item[0], reverse=True)
     return {"as_of": utc(registry.now_ms), "strategy": "fixed", "nodes": nodes, "assignments": assignments,
-            "links": [], "events": [event for _, event in events[:50]]}
+            "links": links, "events": [event for _, event in events[:50]]}

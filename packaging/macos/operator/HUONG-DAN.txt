@@ -1,0 +1,58 @@
+Ratatoss Full cho macOS Apple Silicon
+
+Cài và gửi tệp
+
+Kéo Ratatoss.app vào Applications rồi mở app. Trong mục Thiết bị, ghép với
+máy kia và đối chiếu sáu chữ số. Vào Gửi tệp để chọn tệp và thiết bị nhận.
+Máy nhận cần chấp nhận lượt nhận. Nếu Ratatoss đề nghị relay, máy nhận
+xác nhận thêm trước khi dữ liệu đi qua relay.
+
+Lệnh trong Terminal
+
+Đổi APP nếu bạn cài Ratatoss ở vị trí khác.
+
+    APP="/Applications/Ratatoss.app"
+    BIN="$APP/Contents/MacOS/Ratatoss"
+    FILES="$APP/Contents/Resources/Operator"
+    "$BIN" --cli --help
+    "$BIN" --status
+
+Tạo và kiểm tra manifest SHA-256
+
+    "$BIN" --cli manifest /duong/dan/tep.bin -o /duong/dan/tep.manifest.json
+    "$BIN" --cli verify /duong/dan/tep.bin /duong/dan/tep.manifest.json
+
+Dùng verify --batch N để kiểm tra một batch đã tách. Chỉ số N bắt đầu từ 0.
+
+Chạy controller HTTPS dùng chung trên cùng máy để thử ghi danh
+
+Mở Terminal, đặt lại BIN và FILES như trên, rồi chuẩn bị dữ liệu riêng.
+Chứng thư và khóa dưới đây được tạo tại chỗ cho địa chỉ 127.0.0.1.
+
+    umask 077
+    LAB="$(mktemp -d "$HOME/ratatoss-controller.XXXXXX")"
+    cd "$LAB"
+    pwd
+    cp "$FILES/controller.toml.example" controller.toml
+    cp "$FILES/node.toml.example" node.toml
+    /usr/bin/openssl rand -hex 32 > pair-key.hex
+    /usr/bin/openssl req -x509 -newkey rsa:2048 -nodes -days 7 \
+      -config "$FILES/tls-loopback.cnf" -keyout controller-key.pem -out controller.pem
+    "$BIN" --cli init controller --db "$PWD/controller.sqlite3"
+    "$BIN" --cli controller serve --db "$PWD/controller.sqlite3" \
+      --config controller.toml --pair-key-file pair-key.hex \
+      --ssl-certfile controller.pem --ssl-keyfile controller-key.pem
+
+Trong Terminal thứ hai, đặt lại BIN, chuyển tới thư mục LAB đã in bằng pwd,
+rồi cấp mã và mở Node ở cổng riêng.
+
+    "$BIN" --cli controller issue-enrollment --db "$PWD/controller.sqlite3"
+    "$BIN" --cli serve --port 8878 --data-dir "$PWD/node" --config node.toml
+
+Mở http://127.0.0.1:8878/#thiet-bi để nhập mã ghi danh. Controller cần khai
+tuyến theo UUID đã ghi danh trước khi điều phối truyền tệp. Lấy UUID từ
+device.device_id trong /api/state của từng Node, điền tuyến theo mẫu trong
+controller.toml rồi khởi động lại controller.
+
+Khi chạy controller cho nhiều máy, dùng chứng thư có tên phù hợp với địa
+chỉ controller, cấu hình CA trên các Node, và khai các tuyến thực tế.

@@ -113,6 +113,8 @@ def tick_record(*, job_id: str, tick: int, now_ms: int, snapshot: Snapshot,
                         "lease_budget_ms": route.lease_budget_ms,
                         "lease_margin_ms": route.lease_margin_ms,
                         "lease_setup_ms": route.lease_setup_ms,
+                        **({"lease_goodput_bps": route.lease_goodput_bps}
+                           if route.lease_goodput_bps is not None else {}),
                         "eligible_batches": sorted(route.eligible_batches)
                         if route.eligible_batches is not None else None,
                     } if route.link else {}),
@@ -160,3 +162,24 @@ def tick_record(*, job_id: str, tick: int, now_ms: int, snapshot: Snapshot,
 def dumps(record: Mapping[str, Any]) -> str:
     """Serialize a record as one canonical JSON line."""
     return json.dumps(record, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUPS = 3
+
+
+def append_lines(path, lines, *, max_bytes: int = LOG_MAX_BYTES, backups: int = LOG_BACKUPS) -> None:
+    """Append whole JSONL lines, rotating before the file would exceed max_bytes."""
+    data = "".join(lines).encode("utf-8")
+    try:
+        size = path.stat().st_size
+    except FileNotFoundError:
+        size = 0
+    if size and size + len(data) > max_bytes:
+        for index in range(backups, 0, -1):
+            older = path.with_name(f"{path.name}.{index}")
+            newer = path if index == 1 else path.with_name(f"{path.name}.{index - 1}")
+            if newer.exists():
+                newer.replace(older)
+    with path.open("ab") as log:
+        log.write(data)

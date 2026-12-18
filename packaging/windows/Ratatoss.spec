@@ -3,11 +3,18 @@ from pathlib import Path
 
 windows = Path(SPECPATH)
 root = windows.parent.parent
+static = root / "ratatoss" / "static"
+# Demo data under static/preview/ stays in the checkout, as in the wheel; build.py rejects a bundle with it.
+static_files = [
+    (str(path), (Path("ratatoss/static") / path.parent.relative_to(static)).as_posix())
+    for path in sorted(static.rglob("*"))
+    if path.is_file() and path.relative_to(static).parts[0] != "preview"
+]
 analysis = Analysis(
     [str(windows / "launcher.py")],
     pathex=[str(root)],
     datas=[
-        (str(root / "ratatoss" / "static"), "ratatoss/static"),
+        *static_files,
         (str(root / "spec" / "db" / "node.sql"), "ratatoss/_sql"),
         (str(root / "spec" / "db" / "controller.sql"), "ratatoss/_sql"),
     ],

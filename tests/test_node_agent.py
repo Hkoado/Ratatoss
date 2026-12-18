@@ -875,7 +875,10 @@ class RelayDialogTests(unittest.TestCase):
                 page.goto(f"http://127.0.0.1:{server.port}/")
                 expect(page.get_by_role("heading", name="Tổng quan", exact=True)).to_be_visible()
                 expect(page.locator("#luot-truyen-dang-mo")).to_have_text("2")
-                page.get_by_role("navigation").get_by_role("link", name="Tiến độ").click()
+                # Progress is the second tab of the "Luồng truyền" sidebar entry.
+                page.get_by_role("navigation", name="Điều hướng chính").get_by_role(
+                    "link", name="Luồng truyền", exact=True).click()
+                page.locator("#luong-truyen").get_by_role("link", name="Tiến độ", exact=True).click()
                 page.get_by_role("button", name="Chuyển đường truyền").click()
                 confirm = page.get_by_role("button", name="Xác nhận chuyển")
                 expect(confirm).to_be_focused()
@@ -1033,7 +1036,7 @@ class RelayConfirmationTests(EnrolledLab):
                          ("127.0.0.1:9009", "relay", False))
         self.assertEqual(config.read_text(encoding="utf-8"), legacy)
 
-    def test_failed_direct_attempts_offer_relay_only_to_the_affected_target(self):
+    def test_one_direct_path_failure_offers_relay_only_to_the_affected_target(self):
         async def scenario():
             factories = {
                 "b": lambda link: _NoDirectPath() if link == LINK else self.croc.node("b"),
@@ -1055,7 +1058,7 @@ class RelayConfirmationTests(EnrolledLab):
             await drive([a, b, c], lambda: c.store.local_job(job_id)["delivery_state"] == "PUBLISHED")
             self.assertIsNone(self.status(c, job_id)["target"]["relay_proposal"])
             self.assertEqual(self.row("SELECT count(*) FROM assignments WHERE target_device_id = ? "
-                                      "AND state = 'FAILED'", (ids["b"],))[0], 3)
+                                      "AND state = 'FAILED'", (ids["b"],))[0], 1)
             self.assertIsNone(self.row("SELECT 1 FROM assignments WHERE relay_profile = ?", (RELAY,)))
             self.assertEqual(self.croc.spawns["b", "RX"], 0)
 
@@ -1068,16 +1071,22 @@ class RelayConfirmationTests(EnrolledLab):
 
         asyncio.run(scenario())
 
-    def test_controller_schema_one_gains_the_relay_consent_table(self):
+    def test_controller_schema_one_gains_relay_consents_and_route_measurements(self):
         path = self.root / "old-controller.sqlite3"
         with closing(open_database(path, "controller")) as db:
+            db.execute("DROP INDEX assignments_session")
+            db.execute("ALTER TABLE assignments DROP COLUMN session_id")
+            db.execute("DROP TABLE route_setup_measurements")
+            db.execute("DROP TABLE route_measurements")
             db.execute("DROP TABLE relay_consents")
             db.execute("PRAGMA user_version = 1")
             db.commit()
         with closing(open_database(path, "controller")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (2,))
-            self.assertIsNotNone(db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE name = 'relay_consents'").fetchone())
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (5,))
+            self.assertEqual(db.execute(
+                "SELECT name FROM sqlite_schema WHERE name IN "
+                "('relay_consents', 'route_measurements', 'route_setup_measurements') ORDER BY name"
+            ).fetchall(), [("relay_consents",), ("route_measurements",), ("route_setup_measurements",)])
 
 
 class HelperTests(unittest.TestCase):

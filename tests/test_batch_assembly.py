@@ -194,6 +194,63 @@ class TestBatchAssembly(unittest.TestCase):
         temp_files = [f for f in self.temp_dir.iterdir() if f.name.endswith(".tmp")]
         self.assertEqual(temp_files, [])
 
+    def test_piece_digest_mismatch_with_valid_batch_digest_is_rejected(self):
+        from dataclasses import replace
+        from ratatoss.batch_assembly import BatchInputError
+        data = os.urandom(60)
+        manifest, batch_map = self._create_batches_from_source(data, piece_size=10, batch_size=20)
+        bad = replace(manifest.pieces[3], sha256=sha256(b"other").hexdigest())
+        pieces = manifest.pieces[:3] + (bad,) + manifest.pieces[4:]
+        tampered = replace(manifest, pieces=type(manifest.pieces)(pieces))
+        with self.assertRaises(BatchInputError) as ctx:
+            assemble_batches(tampered, batch_map, self.temp_dir)
+        self.assertEqual(ctx.exception.batch_id, 1)
+        self.assertIn("Piece SHA-256 digest mismatch", str(ctx.exception))
+        self.assertEqual([f for f in self.temp_dir.iterdir()], [])
+
+    def test_unreadable_batch_reports_identified_batch_and_cleans_temp(self):
+        from ratatoss.batch_assembly import BatchInputError
+        data = os.urandom(50)
+        manifest, batch_map = self._create_batches_from_source(data, piece_size=10, batch_size=20)
+        real_open = Path.open
+
+        def locked(path, mode="r", *args, **kwargs):
+            if path == batch_map[1]:
+                raise PermissionError(13, "locked by another process")
+            return real_open(path, mode, *args, **kwargs)
+
+        with patch.object(Path, "open", locked):
+            with self.assertRaises(BatchInputError) as ctx:
+                assemble_batches(manifest, batch_map, self.temp_dir)
+        self.assertEqual((ctx.exception.batch_id, ctx.exception.state), (1, "UNREADABLE"))
+        self.assertEqual([f for f in self.temp_dir.iterdir()], [])
+
+    def test_oserror_during_write_cleans_temp_and_propagates(self):
+        import errno
+        data = os.urandom(60)
+        manifest, batch_map = self._create_batches_from_source(data, piece_size=10, batch_size=20)
+        calls = []
+        real_fsync = os.fsync
+
+        def full_disk(fd):
+            calls.append(fd)
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        with patch("os.fsync", side_effect=full_disk):
+            with self.assertRaises(OSError) as ctx:
+                assemble_batches(manifest, batch_map, self.temp_dir, read_size=7)
+        self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual([f for f in self.temp_dir.iterdir()], [])
+
+    def test_success_fsyncs_temp_file_once(self):
+        data = os.urandom(60)
+        manifest, batch_map = self._create_batches_from_source(data, piece_size=10, batch_size=20)
+        with patch("os.fsync", wraps=os.fsync) as spy:
+            out = assemble_batches(manifest, batch_map, self.temp_dir, read_size=7)
+        self.assertEqual(spy.call_count, 1)
+        self.assertEqual(out.read_bytes(), data)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,8 +13,9 @@
   --rt-font-md: 13px;
   --rt-font-lg: 14px;
   --rt-font-xl: 16px;
-  --rt-font-3xl: 20px;
-  --rt-font-page: 28px;
+  --rt-font-3xl: 18px;
+  --rt-font-page-min: 24px;
+  --rt-font-page-max: 33px;
   --rt-font-5xl: 23px;
   --rt-font-kpi: 26px;
   --rt-line-tight: 1.24;
@@ -30,8 +31,14 @@
   --rt-card-radius: 12px;
   --rt-panel-padding: 18px;
   --rt-sidebar-width: 244px;
-  --rt-content-max: 1480px;
-  --rt-logo-size: 56px;
+  --rt-content-max: 1640px;
+  --rt-logo-size: 52px;
+  --rt-light-0: #ffffff;
+  --rt-switch-width: 38px;
+  --rt-switch-height: 22px;
+  --rt-switch-knob: 16px;
+  --rt-motion-normal: 180ms;
+  --rt-easing-standard: ease;
   --rt-logo-mobile: 40px;
   --rt-icon-stroke: 1.85;
   --rt-checkbox-size: 18px;

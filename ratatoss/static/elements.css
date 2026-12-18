@@ -169,6 +169,62 @@ h2 { font-size: var(--rt-font-xl); }
   cursor: default;
 }
 
+/* Toggle switch from UI Kit v1.2 (.switch, 38×22, knob 16). The visual track
+   sits inside a labelled button with role="switch" that keeps the touch target. */
+.rt-switch-control {
+  display: inline-flex;
+  flex: none;
+  min-height: var(--rt-control-touch-target);
+  gap: var(--rt-space-2);
+  align-items: center;
+  padding: 0 var(--rt-space-2);
+  border: 0;
+  border-radius: var(--rt-radius-md);
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: var(--rt-font-md);
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rt-switch-control:hover,
+.rt-switch-control[aria-checked="true"] { color: var(--text); }
+
+.rt-switch {
+  display: flex;
+  flex: none;
+  align-items: center;
+  width: var(--rt-switch-width);
+  height: var(--rt-switch-height);
+  padding: 3px;
+  border-radius: var(--rt-radius-pill);
+  background: var(--stroke-strong);
+  transition: background var(--rt-motion-normal) var(--rt-easing-standard);
+}
+
+.rt-switch::after {
+  content: "";
+  display: block;
+  width: var(--rt-switch-knob);
+  height: var(--rt-switch-knob);
+  border-radius: 50%;
+  background: var(--rt-light-0);
+  transition: transform var(--rt-motion-normal) var(--rt-easing-standard);
+}
+
+[aria-checked="true"] > .rt-switch { background: var(--rt-brand-500); }
+
+[aria-checked="true"] > .rt-switch::after {
+  transform: translateX(calc(var(--rt-switch-width) - var(--rt-switch-knob) - 6px));
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rt-switch,
+  .rt-switch::after { transition: none; }
+}
+
 .rt-hint {
   color: var(--muted);
   font-size: var(--rt-font-lg);
@@ -232,3 +288,42 @@ h2 { font-size: var(--rt-font-xl); }
 
 .rt-dialog::backdrop { background: var(--rt-dialog-backdrop); }
 .rt-dialog:not([open]) { display: none; }
+
+/* Tabs: a tablist of buttons (ARIA tabs) or a group of hash links (aria-current). */
+.rt-tabs {
+  display: flex;
+  gap: var(--rt-space-1);
+  /* Narrow screens scroll the tabs sideways; no scrollbar is drawn (owner review). */
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: none;
+  border-bottom: var(--rt-border-width) solid var(--stroke);
+}
+
+.rt-tabs::-webkit-scrollbar { display: none; }
+
+.rt-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--rt-space-2);
+  min-height: var(--rt-control-touch-target);
+  padding: var(--rt-space-2) var(--rt-space-4);
+  border: 0;
+  border-bottom: 2px solid transparent;
+  margin-bottom: -1px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-weight: 600;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.rt-tab:hover { color: var(--text); background: var(--hover); }
+.rt-tab[aria-selected="true"],
+.rt-tab[aria-current="page"] { color: var(--rt-accent-on-surface); border-bottom-color: var(--rt-brand-500); }
+.rt-tab:focus-visible { outline-offset: calc(-1 * var(--rt-focus-width)); }
+
+.rt-tabpanel { display: grid; gap: var(--rt-grid-gap); min-width: 0; }
+.rt-tabpanel[hidden] { display: none; }

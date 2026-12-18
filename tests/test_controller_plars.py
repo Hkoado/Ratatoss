@@ -273,7 +273,7 @@ budget = {{ min_goodput_bps = 4000000, setup_budget_ms = 50, verify_commit_ms = 
             with runtime.transaction() as registry:
                 row = registry.row("SELECT source_device_id FROM assignments WHERE assignment_id = ?", (assignment,))
                 self.assertEqual(row["source_device_id"], self.source)
-                leases.fail(registry, self.target, assignment, "DIRECT_PATH_UNAVAILABLE")
+                leases.fail(registry, self.target, assignment, "TRANSPORT_TIMEOUT")
             self.now += 1
         replacement, = runtime.tick()
         with runtime.transaction() as registry:
@@ -282,6 +282,27 @@ budget = {{ min_goodput_bps = 4000000, setup_budget_ms = 50, verify_commit_ms = 
         trace = self.trace()[-1]
         self.assertTrue(any(item["reason"] == "DIRECT_RETRY_COOLDOWN" for item in trace["rejected"]))
         self.assertEqual(trace["cooldown"][0]["reason"], "SESSION_FAILED")
+
+    def test_peer_takes_over_after_one_direct_path_unavailable_failure(self):
+        runtime = self.runtime_with_routes([
+            (self.source, self.target, "lan", []),
+            (self.peer, self.target, "wan", ["uplink"]),
+        ])
+        with runtime.transaction() as registry:
+            self.add_job(registry, (self.target, self.peer), forwarding=(self.peer,), have_batch=(self.peer,))
+
+        assignment, = runtime.tick()
+        with runtime.transaction() as registry:
+            row = registry.row("SELECT source_device_id FROM assignments WHERE assignment_id = ?", (assignment,))
+            self.assertEqual(row["source_device_id"], self.source)
+            leases.fail(registry, self.target, assignment, "DIRECT_PATH_UNAVAILABLE")
+
+        self.now += 1
+        replacement, = runtime.tick()
+        with runtime.transaction() as registry:
+            row = registry.row("SELECT source_device_id FROM assignments WHERE assignment_id = ?", (replacement,))
+            self.assertEqual(row["source_device_id"], self.peer)
+        self.assertTrue(any(item["reason"] == "DIRECT_RETRY_COOLDOWN" for item in self.trace()[-1]["rejected"]))
 
     def test_independent_links_dispatch_while_shared_wan_is_saturated(self):
         runtime = self.runtime_with_routes([

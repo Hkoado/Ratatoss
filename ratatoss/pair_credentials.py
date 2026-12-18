@@ -10,14 +10,47 @@ import json
 import os
 import re
 import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
+
+from ._store_files import check_path
+
+if os.name == "nt":
+    from ._windows_credentials import restrict_to_current_user
 
 CREDENTIALS_NAME = "pair-credentials.json"
 FORMAT = 1
 _TOKEN = re.compile(r"[0-9a-f]{64}")
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 _PUBLIC = re.compile(r"nodekey:[0-9a-f]{64}")
+
+# Windows reports a file another handle holds open as WinError 32 (sharing
+# violation) or 5 (access denied during a pending delete). Both clear within
+# milliseconds when the holder is a sibling writer, a scanner or an indexer.
+_SHARING_WINERRORS = (5, 32)
+_RETRY_ATTEMPTS = 40
+_RETRY_DELAY_S = 0.05
+_LOCKS: dict[str, threading.RLock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+def _path_lock(path: Path) -> threading.RLock:
+    """One lock per credentials file for the whole process, whatever the instance."""
+    key = os.path.normcase(os.path.abspath(path))
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(key, threading.RLock())
+
+
+def _retry_sharing(action):
+    """Run a file operation again, a bounded number of times, on a sharing violation."""
+    for attempt in range(_RETRY_ATTEMPTS):
+        try:
+            return action()
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in _SHARING_WINERRORS or attempt == _RETRY_ATTEMPTS - 1:
+                raise
+            time.sleep(_RETRY_DELAY_S)
 
 
 @dataclass(frozen=True)
@@ -31,11 +64,25 @@ class PendingRevocation:
 class PairCredentials:
     def __init__(self, data_dir: Path):
         self.path = Path(data_dir) / CREDENTIALS_NAME
-        self._lock = threading.Lock()
+        self._lock = _path_lock(self.path)
+        if os.name == "nt":
+            with self._lock:
+                for path in (self.path, self.path.with_suffix(".part")):
+                    try:
+                        _retry_sharing(lambda: self._restrict(path))
+                    except FileNotFoundError:
+                        pass
+
+    @staticmethod
+    def _restrict(path: Path) -> None:
+        path = path.absolute()
+        if check_path(path).st_nlink != 1:
+            raise OSError("Pair credentials must be a private file without additional links")
+        restrict_to_current_user(path)
 
     def _load(self) -> dict:
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
+            raw = json.loads(_retry_sharing(lambda: self.path.read_text(encoding="utf-8")))
         except FileNotFoundError:
             return {"format": FORMAT, "bearers": {}, "pending_revocations": {}}
         if (not isinstance(raw, dict) or raw.get("format") != FORMAT
@@ -55,13 +102,20 @@ class PairCredentials:
 
     def _save(self, data: dict) -> None:
         temporary = self.path.with_suffix(".part")
-        temporary.unlink(missing_ok=True)
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            json.dump(data, stream, sort_keys=True)
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(temporary, self.path)
+
+        def write() -> None:
+            temporary.unlink(missing_ok=True)
+            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+                # Windows ignores 0600 here. Apply the DACL before writing secret bytes.
+                if os.name == "nt":
+                    self._restrict(temporary)
+                json.dump(data, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+
+        _retry_sharing(write)
+        _retry_sharing(lambda: os.replace(temporary, self.path))
 
     def bearer(self, device_id: str) -> str | None:
         with self._lock:
