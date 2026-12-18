@@ -75,7 +75,8 @@ class PlarsScheduler:
             "SELECT job_id, source_device_id, state FROM jobs j WHERE state = 'OPEN' OR EXISTS "
             "(SELECT 1 FROM receipts r WHERE r.job_id = j.job_id AND r.rowid > ?) "
             "ORDER BY coalesce((SELECT max(a.created_at_ms) FROM assignments a WHERE a.job_id = j.job_id), "
-            "created_at_ms), created_at_ms, j.rowid", (self.receipt_cursor,),
+            "created_at_ms), EXISTS (SELECT 1 FROM assignments a WHERE a.job_id = j.job_id), "
+            "created_at_ms, j.rowid", (self.receipt_cursor,),
         )
         demand = {job["job_id"]: self.job_view(registry, chooser, job, live_by_job[job["job_id"]],
                                                busy_rx, busy_tx, measured)
@@ -129,7 +130,7 @@ class PlarsScheduler:
                                           for batch_id in item.batch_ids or (item.batch_id,)}
             route_map = {(route.source_id, route.target_id, route.link): route for route in snapshot.routes}
             external = self.external_demand(registry, job_id, demand, busy_rx, busy_tx,
-                                            granted_this_tick) if any(
+                                            granted_this_tick) if len(demand) > 1 and any(
                 route_map[item.source_id, item.target_id, item.link].session_runs for item in result.selections
             ) else ()
             granted_runs = {}
@@ -143,6 +144,9 @@ class PlarsScheduler:
                 if (target, selection.batch_id) not in pending:
                     continue
                 del pending[target, selection.batch_id]
+                if (target, selection.batch_id) in granted_this_tick[job_id]:
+                    # An earlier session of this tick already carries it.
+                    continue
                 kept.append(selection)
                 batch_ids = (selection.batch_id,)
                 route = route_map[source, target, link]
@@ -150,7 +154,8 @@ class PlarsScheduler:
                     absorbable = {(target, batch_id) for (device, _), item in pending.items() if device == target
                                   for batch_id in item.batch_ids or (item.batch_id,)}
                     batch_ids = self.session_batches(snapshot, route, selection, selected - absorbable,
-                                                     result.selections, external)
+                                                     result.selections, external,
+                                                     granted=granted_this_tick[job_id])
                     selected |= {(target, batch_id) for batch_id in batch_ids}
                     for key in [key for key in pending if key[0] == target and key[1] in batch_ids]:
                         del pending[key]
@@ -542,7 +547,7 @@ class PlarsScheduler:
             preferred.append(route)
         return tuple(preferred)
 
-    def session_batches(self, snapshot, route, selection, reserved, selections, external=()):
+    def session_batches(self, snapshot, route, selection, reserved, selections, external=(), granted=frozenset()):
         """Extend a grant to contiguous missing batches without taking another slot."""
         devices = {device.device_id: device for device in snapshot.devices}
         source = devices[selection.source_id]
@@ -555,6 +560,9 @@ class PlarsScheduler:
             eligible &= run
         # A seeding grant names one batch and may still take its free neighbors.
         eligible -= {batch for device, batch in reserved if device == target.device_id} - run
+        # Runs of two grants can overlap. A batch already granted this tick
+        # never goes out twice, even inside this grant's own run.
+        eligible -= {batch for device, batch in granted if device == target.device_id}
         sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
         first = last = selection.batch_id
         if self.session_contended(snapshot, route, selection, selections, devices, sizes, reserved, external):
