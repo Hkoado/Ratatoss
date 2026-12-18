@@ -20,7 +20,7 @@ with ``starvation_ms``. Every threshold stays caller supplied.
 from dataclasses import dataclass
 from typing import Iterable
 
-from .lease_profile import evaluate_lease_budget
+from .lease_profile import MAX_SESSION_BATCHES, evaluate_lease_budget
 
 WAIT_FOR_SLOT = "WAIT_FOR_SLOT"
 NO_CANDIDATE = "NO_CANDIDATE"
@@ -82,6 +82,9 @@ class Route:
     lease_setup_ms: int | None = None
     eligible_batches: frozenset[int] | None = None
     lease_goodput_bps: int | None = None
+    # The controller can carry the contiguous missing run in one session on
+    # this route. Options then rank, and grants reserve, the whole run.
+    session_runs: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +134,11 @@ class Selection:
     wan_bytes: int
     origin_bytes: int
     link: str = ""
+    # The run that finish_in_ms and the byte totals describe, first batch
+    # first. A single batch unless the route carries session runs.
+    batch_ids: tuple[int, ...] = ()
+    # The ETA goodput behind finish_in_ms, for re-estimating a shorter run.
+    rate_bps: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,6 +174,11 @@ class _Option:
     wan_bytes: int
     origin_bytes: int
     route: Route
+    batch_ids: range
+    size: int
+    rate_bps: int
+    # Finish, WAN bytes and origin bytes compared when choosing.
+    rank: tuple[int, int, int]
 
 
 def select_assignments(snapshot: Snapshot) -> SelectionRound:
@@ -205,6 +218,15 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     regular passes then share what capacity is left, including origin routes
     to targets that cannot forward.
 
+    On a route with ``session_runs`` an option covers the contiguous run of
+    missing batches the source can send around its batch. Its finish and byte
+    totals use the whole run, and a grant reserves the whole run for that
+    target, so one receiver is not split across sessions. For a target with
+    such a route, the other routes still grant one batch but are ranked as one
+    session per batch of the same run, so options compare the same data.
+    Seeding still offers single batches, so the origin spreads distinct
+    batches to forwarders.
+
     Routes that offered a target no option when last considered are listed
     in ``rejected`` with NO_BANDWIDTH or LEASE_BUDGET. A target without any
     option waits with LEASE_BUDGET when the lease budget ruled out one of its
@@ -222,6 +244,7 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     reserved = set(snapshot.leased)
     link_slots = dict(snapshot.link_slots)
     limits = (snapshot.lease_budget_ms, snapshot.lease_margin_ms)
+    session_targets = {route.target_id for route in snapshot.routes if route.session_runs}
     sign = 1 if snapshot.target_order == SHORTEST_ETA_FIRST else -1
     starvation = snapshot.starvation_ms
 
@@ -257,7 +280,7 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
 
     def grant(choice: _Option, target: Device) -> None:
         _reserve(choice, target.device_id, rx_slots, tx_slots, available, link_slots)
-        reserved.add((target.device_id, choice.batch_id))
+        reserved.update((target.device_id, batch_id) for batch_id in choice.batch_ids)
         granted.add(target.device_id)
         selections.append(Selection(
             source_id=choice.source_id,
@@ -268,6 +291,8 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
             wan_bytes=choice.wan_bytes,
             origin_bytes=choice.origin_bytes,
             link=choice.route.link,
+            batch_ids=tuple(choice.batch_ids),
+            rate_bps=choice.rate_bps,
         ))
 
     def has_capacity() -> bool:
@@ -287,7 +312,8 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
             waiting[target.device_id] = WAIT_FOR_SLOT
             return False
         options = list(_options(target, missing, sources, sizes, routes, available,
-                                rx_slots, tx_slots, limits, link_slots, rejected))
+                                rx_slots, tx_slots, limits, link_slots, rejected,
+                                runs=target.device_id in session_targets))
         if not options:
             if target.device_id not in granted:
                 reasons = {reason for (_, target_id), reason in rejected.items()
@@ -382,19 +408,25 @@ def _options(target: Device, missing: list[int], sources: list[Device], sizes: d
              routes: dict[tuple[str, str], list[Route]], available: dict[str, int],
              rx_slots: dict[str, list[int]], tx_slots: dict[str, list[int]],
              limits: tuple[int | None, int], link_slots: dict[str, int],
-             rejected: dict[tuple[str, str], str] | None) -> Iterable[_Option]:
-    """Yield the usable options and record, per route, why none was usable."""
+             rejected: dict[tuple[str, str], str] | None, *, runs: bool = False) -> Iterable[_Option]:
+    """Yield the usable options and record, per route, why none was usable.
+
+    With ``runs`` the target has a route that carries session runs, so every
+    route to it is ranked on the contiguous run its source could send.
+    """
     for source in sources:
         if source.device_id == target.device_id:
             continue
         reason = None
         found = False
         for route in routes.get((source.device_id, target.device_id), ()):
+            spans = _spans(missing, source, route, sizes) if runs else {}
             for batch_id in missing:
                 if batch_id not in source.verified_batches:
                     continue
                 option = _option(target, source, route, batch_id, sizes[batch_id],
-                                 available, rx_slots, tx_slots, limits, link_slots)
+                                 available, rx_slots, tx_slots, limits, link_slots,
+                                 span=spans.get(batch_id), carries=route.session_runs)
                 if isinstance(option, str):
                     reason = reason or option
                     continue
@@ -408,11 +440,52 @@ def _options(target: Device, missing: list[int], sources: list[Device], sizes: d
                 rejected[key] = reason
 
 
+def _spans(missing: list[int], source: Device, route: Route,
+           sizes: dict[int, int]) -> dict[int, tuple[range, int]]:
+    """Map each batch the route can carry to its contiguous run and payload.
+
+    ``missing`` is sorted. One pass with running totals keeps this linear in
+    the batch count, and batches of one run share its range.
+    """
+    carried = [batch_id for batch_id in missing if batch_id in source.verified_batches and (
+        route.eligible_batches is None or batch_id in route.eligible_batches
+    )]
+    spans: dict[int, tuple[range, int]] = {}
+    start = 0
+    while start < len(carried):
+        end = start
+        while end + 1 < len(carried) and carried[end + 1] == carried[end] + 1:
+            end += 1
+        block = carried[start:end + 1]
+        totals = [0]
+        for batch_id in block:
+            totals.append(totals[-1] + sizes[batch_id])
+        if len(block) <= MAX_SESSION_BATCHES:
+            span = (range(block[0], block[-1] + 1), totals[-1])
+            spans.update(dict.fromkeys(block, span))
+        else:
+            # Same window as the controller: back toward the start, then on.
+            for index, batch_id in enumerate(block):
+                first = max(0, index - MAX_SESSION_BATCHES + 1)
+                last = min(len(block) - 1, first + MAX_SESSION_BATCHES - 1)
+                spans[batch_id] = (range(block[first], block[last] + 1), totals[last + 1] - totals[first])
+        start = end + 1
+    return spans
+
+
 def _option(target: Device, source: Device, route: Route, batch_id: int, size: int,
             available: dict[str, int], rx_slots: dict[str, list[int]],
             tx_slots: dict[str, list[int]], limits: tuple[int | None, int],
-            link_slots: dict[str, int]) -> _Option | str:
-    """Return the option, or the reason it is not usable."""
+            link_slots: dict[str, int], *, span: tuple[range, int] | None = None,
+            carries: bool = False) -> _Option | str:
+    """Return the option, or the reason it is not usable.
+
+    Every batch must fit the lease on its own, since a session lease scales
+    with the batch count. ``span`` is the run around the batch. A route that
+    ``carries`` it grants and times the whole run. Another route grants the
+    batch alone but ranks as one session per batch of the same run, so a
+    short batch cannot rank a route for data it would move slowly.
+    """
     if route.eligible_batches is not None and batch_id not in route.eligible_batches:
         return NO_CANDIDATE
     if route.link and link_slots[route.link] <= 0:
@@ -427,18 +500,27 @@ def _option(target: Device, source: Device, route: Route, batch_id: int, size: i
         return LEASE_BUDGET
     if budget_ms is not None and work_ms + verify_ms + margin_ms > budget_ms:
         return LEASE_BUDGET
+    run, run_size = span if span is not None else (range(batch_id, batch_id + 1), size)
+    granted, payload = (run, run_size) if carries else (range(batch_id, batch_id + 1), size)
     wait = max(min(rx_slots[target.device_id]), min(tx_slots[source.device_id]))
-    transfer_end = wait + work_ms
+    transfer_end = wait + route.setup_ms + _transfer_ms(payload, goodput)
+    finish = transfer_end + verify_ms
+    sessions = 1 if carries else len(run)
+    rank_ms = wait + sessions * route.setup_ms + _transfer_ms(run_size, goodput) + verify_ms
     return _Option(
         source_id=source.device_id,
         batch_id=batch_id,
         wait_ms=wait,
         transfer_end_ms=transfer_end,
-        finish_ms=transfer_end + verify_ms,
+        finish_ms=finish,
         goodput_bps=max(goodput, budget_rate),
-        wan_bytes=size if route.wan else 0,
-        origin_bytes=size if source.is_origin else 0,
+        wan_bytes=payload if route.wan else 0,
+        origin_bytes=payload if source.is_origin else 0,
         route=route,
+        batch_ids=granted,
+        size=payload,
+        rate_bps=goodput,
+        rank=(rank_ms, run_size if route.wan else 0, run_size if source.is_origin else 0),
     )
 
 
@@ -465,7 +547,8 @@ def _delays(held: _Option, grant: _Option, target: Device, held_source: Device,
     slots = dict(link_slots)
     _reserve(grant, target.device_id, rx, tx, budget, slots)
     after = _option(target, held_source, held.route,
-                    held.batch_id, sizes[held.batch_id], budget, rx, tx, limits, slots)
+                    held.batch_id, sizes[held.batch_id], budget, rx, tx, limits, slots,
+                    span=(held.batch_ids, held.size), carries=True)
     return isinstance(after, str) or after.finish_ms > held.finish_ms
 
 
@@ -481,10 +564,10 @@ def _reserve(option: _Option, target_id: str, rx_slots: dict[str, list[int]],
 
 
 def _choose(options: list[_Option], tolerance_ms: int) -> _Option:
-    earliest = min(option.finish_ms for option in options)
-    tied = (option for option in options if option.finish_ms <= earliest + tolerance_ms)
+    earliest = min(option.rank[0] for option in options)
+    tied = (option for option in options if option.rank[0] <= earliest + tolerance_ms)
     return min(tied, key=lambda option: (
-        option.wan_bytes, option.origin_bytes, option.batch_id, option.source_id, option.route.link,
+        option.rank[1], option.rank[2], option.batch_id, option.source_id, option.route.link,
     ))
 
 
@@ -498,6 +581,11 @@ def route_rates(route: Route, available: dict[str, int]) -> tuple[int, int]:
     capacity = min((available[key] for key in route.resources),
                    default=max(route.goodput_bps, budget_rate))
     return min(route.goodput_bps, capacity), min(budget_rate, capacity)
+
+
+def transfer_ms(size: int, goodput_bps: int) -> int:
+    """Return the ceiling of the time to move size bytes at goodput_bps."""
+    return _transfer_ms(size, goodput_bps)
 
 
 def _transfer_ms(size: int, goodput_bps: int) -> int:
@@ -581,6 +669,8 @@ def _validate(snapshot: Snapshot) -> None:
         _integer("setup_ms", route.setup_ms, 0)
         if type(route.wan) is not bool:
             raise ValueError("wan must be a boolean")
+        if type(route.session_runs) is not bool:
+            raise ValueError("session_runs must be a boolean")
         if not isinstance(route.resources, tuple) or not set(route.resources) <= resource_ids:
             raise ValueError(f"Route {route.source_id} -> {route.target_id} uses an unknown resource")
         if len(set(route.resources)) != len(route.resources):

@@ -29,11 +29,12 @@ class PairedBatchSessionTests(fixtures.Fixture):
     accept = fixtures.EmbeddedPlarsTests.accept
     touch = fixtures.EmbeddedPlarsTests.touch
     assignments = staticmethod(fixtures.EmbeddedPlarsTests.assignments)
+    write_profile = fixtures.EmbeddedPlarsTests.write_profile
 
-    def sized_job(self, sender, targets, size_mib):
-        file = self.root / "scheduler.bin"
+    def sized_job(self, sender, targets, size_mib, *, tail_bytes=0, name="scheduler.bin"):
+        file = self.root / name
         with file.open("wb") as stream:
-            stream.truncate(size_mib * 1024**2)
+            stream.truncate(size_mib * 1024**2 + tail_bytes)
         manifest = build_manifest(file, piece_size=1024**2, batch_size=8 * 1024**2)
         job = sender.post("/v1/jobs", key=str(uuid4()), body={
             "manifest": json.loads(manifest.to_json()),
@@ -53,8 +54,42 @@ class PairedBatchSessionTests(fixtures.Fixture):
         self.assertEqual(offered["batch_id"], 0)
         self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1, 2])
         self.assertEqual(len({item["assignment_id"] for item in offered["batch_assignments"]}), 3)
+        record = next(item for item in reversed(fixtures.EmbeddedPlarsTests.trace(self)) if item["selections"])
+        selection, = record["selections"]
+        route, = [item for item in record["inputs"]["routes"]
+                  if (item["source_id"], item["target_id"]) == (selection["source_id"], selection["target_id"])]
+        payload = 17 * 1024**2
+        self.assertEqual(selection["batch_ids"], [0, 1, 2])
+        self.assertEqual(selection["finish_in_ms"], route["setup_ms"] + route["verify_ms"]
+                         + (payload * 8000 + route["goodput_bps"] - 1) // route["goodput_bps"])
         self._ack_session(receiver, job_id, offered, manifest)
         self.assertEqual(self.assignments(receiver, job_id), [])
+
+    def test_short_tail_does_not_pull_the_session_to_a_slower_peer(self):
+        third, fourth = self.node("C", 13), self.node("D", 14)
+        for target in (self.b, third, fourth):
+            self.pair_managers(target)
+        runtime, sender = self.loopback()
+        job, _ = self.sized_job(sender, [self.b, third, fourth], 16, tail_bytes=1024)
+        job_id = job["job_id"]
+        lan, _ = self.accept(sender, job, self.b, forward=True)
+        receiver, _ = self.accept(sender, job, third, forward=False)
+        wan, _ = self.accept(sender, job, fourth, forward=True)
+        with runtime.transaction() as registry:
+            registry.db.executemany(
+                "INSERT INTO route_measurements VALUES (?, ?, ?, ?, ?)",
+                ((peer.identity.device_id, third.identity.device_id, kind, registry.now_ms, rate)
+                 for peer, kind, rate in ((self.a, "wan", 10_000_000), (self.b, "lan", 20_000_000),
+                                          (fourth, "wan", 100_000_000))),
+            )
+        self.touch(lan, job_id, [0, 1, 2])
+        self.touch(wan, job_id, [0, 1, 2])
+        self.touch(sender, job_id, [0, 1, 2], scoped=False)
+        self.touch(receiver, job_id, [])
+        runtime.tick()
+        offered, = self.assignments(receiver, job_id)
+        self.assertEqual(offered["source_device_id"], fourth.identity.device_id)
+        self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1, 2])
 
     def test_free_slots_keep_one_recipient_in_one_session(self):
         self.pair_managers(self.b)
@@ -72,6 +107,150 @@ class PairedBatchSessionTests(fixtures.Fixture):
         logged = [item for record in records if record["job_id"] == job_id for item in record["selections"]]
         self.assertEqual([item["batch_ids"] for item in logged], [[0, 1, 2]])
 
+    def test_grouping_yields_the_tx_slot_to_another_jobs_ready_receiver(self):
+        third = self.node("C", 13)
+        for target in (self.b, third):
+            self.pair_managers(target)
+        runtime, sender = self.loopback()
+        first_job, first_manifest = self.sized_job(sender, [self.b], 17, name="first.bin")
+        second_job, _ = self.sized_job(sender, [third], 9, name="second.bin")
+        first_id, second_id = first_job["job_id"], second_job["job_id"]
+        first, _ = self.accept(sender, first_job, self.b, forward=False)
+        second, _ = self.accept(sender, second_job, third, forward=False)
+        self.touch(first, first_id, [])
+        self.touch(second, second_id, [])
+        self._touch_jobs(sender, {first_id: [0, 1, 2], second_id: [0, 1]})
+        runtime.tick()
+        granted, = self.assignments(first, first_id)
+        self.assertNotIn("batch_assignments", granted)
+        self.assertEqual(self.assignments(second, second_id), [])
+        # The selection ranked the whole run, but the session carries one batch.
+        self._assert_logged_finish(first_id, [granted["batch_id"]], 8 * 1024**2)
+        self._ack_single(first, first_id, granted, first_manifest)
+        self.touch(first, first_id, [granted["batch_id"]])
+        self.touch(second, second_id, [])
+        self._touch_jobs(sender, {first_id: [0, 1, 2], second_id: [0, 1]})
+        runtime.tick()
+        self.assertEqual(self.assignments(first, first_id), [])
+        self.assertEqual(len(self.assignments(second, second_id)), 1)
+
+    def test_jobs_with_enough_slots_group_in_parallel(self):
+        # Two sessions in all: the first job's only batch must not count as
+        # still waiting once it was granted earlier in the same tick.
+        self.write_profile(fixtures.PROFILE.replace("max_sessions = 4\n\n[plars]", "max_sessions = 2\n\n[plars]")
+                           .replace("uplink = 8000000", "uplink = 1000000000")
+                           .replace("local-ap = 20000000", "local-ap = 1000000000"))
+        third = self.node("C", 13)
+        for target in (self.b, third):
+            self.pair_managers(target)
+        runtime, sender = self.loopback()
+        first_job, _ = self.sized_job(sender, [self.b], 8, name="first.bin")
+        second_job, _ = self.sized_job(sender, [third], 17, name="second.bin")
+        first_id, second_id = first_job["job_id"], second_job["job_id"]
+        first, _ = self.accept(sender, first_job, self.b, forward=False)
+        second, _ = self.accept(sender, second_job, third, forward=False)
+        self.touch(first, first_id, [])
+        self.touch(second, second_id, [])
+        self._touch_jobs(sender, {first_id: [0], second_id: [0, 1, 2]}, tx=2)
+        runtime.tick()
+        self.assertEqual([item["batch_id"] for item in self.assignments(first, first_id)], [0])
+        grouped, = self.assignments(second, second_id)
+        self.assertEqual([item["batch_id"] for item in grouped["batch_assignments"]], [0, 1, 2])
+
+    def test_short_tail_on_a_single_batch_peer_does_not_split_the_file(self):
+        third, fourth = self.node("C", 13), self.node("D", 14)
+        for target in (self.b, third, fourth):
+            self.pair_managers(target)
+        runtime, sender = self.loopback()
+        job, _ = self.sized_job(sender, [self.b, third, fourth], 16, tail_bytes=1024)
+        job_id = job["job_id"]
+        lan, _ = self.accept(sender, job, self.b, forward=True)
+        receiver, _ = self.accept(sender, job, third, forward=False)
+        wan, _ = self.accept(sender, job, fourth, forward=True)
+        with runtime.transaction() as registry:
+            registry.db.executemany(
+                "INSERT INTO route_measurements VALUES (?, ?, ?, ?, ?)",
+                ((peer.identity.device_id, third.identity.device_id, kind, registry.now_ms, rate)
+                 for peer, kind, rate in ((self.a, "wan", 10_000_000), (self.b, "lan", 100_000_000),
+                                          (fourth, "wan", 100_000_000))),
+            )
+        self.touch(lan, job_id, [0, 1, 2])
+        self.touch(wan, job_id, [0, 1, 2])
+        self.touch(sender, job_id, [0, 1, 2], scoped=False)
+        self.touch(receiver, job_id, [])
+        with runtime.transaction() as registry:
+            # A legacy LAN peer can only open one batch per session.
+            lan_id = self.b.identity.device_id
+            registry.pending_slot_reports[lan_id] = replace(registry.slot_report(lan_id), batch_sessions=False)
+        runtime.tick()
+        offered, = self.assignments(receiver, job_id)
+        self.assertEqual(offered["source_device_id"], fourth.identity.device_id)
+        self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1, 2])
+
+    def test_seed_grant_grown_into_a_session_logs_its_whole_finish(self):
+        third = self.node("C", 13)
+        for target in (self.b, third):
+            self.pair_managers(target)
+        runtime, sender = self.loopback()
+        job, _ = self.sized_job(sender, [self.b, third], 16, tail_bytes=1024)
+        job_id = job["job_id"]
+        seed, _ = self.accept(sender, job, self.b, forward=True)
+        receiver, _ = self.accept(sender, job, third, forward=True)
+        with runtime.transaction() as registry:
+            registry.db.execute(
+                "INSERT INTO route_measurements VALUES (?, ?, 'lan', ?, ?)",
+                (self.b.identity.device_id, third.identity.device_id, registry.now_ms, 750_000_000),
+            )
+        self.touch(seed, job_id, [])
+        self.touch(receiver, job_id, [])
+        self.touch(sender, job_id, [0, 1, 2], tx=2, scoped=False)
+        runtime.tick()
+        offered, = self.assignments(seed, job_id)
+        self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1, 2])
+        self.assertEqual(self.assignments(receiver, job_id), [])
+        self._assert_logged_finish(job_id, [0, 1, 2], 16 * 1024**2 + 1024)
+
+    def _assert_logged_finish(self, job_id, batch_ids, payload):
+        record = next(item for item in reversed(fixtures.EmbeddedPlarsTests.trace(self))
+                      if item["job_id"] == job_id and item["selections"])
+        selection, = record["selections"]
+        route, = [item for item in record["inputs"]["routes"]
+                  if (item["source_id"], item["target_id"], item.get("link"))
+                  == (selection["source_id"], selection["target_id"], selection.get("link"))]
+        self.assertEqual(selection.get("batch_ids", [selection["batch_id"]]), batch_ids)
+        self.assertEqual(selection["finish_in_ms"], route["setup_ms"] + route["verify_ms"]
+                         + (payload * 8000 + route["goodput_bps"] - 1) // route["goodput_bps"])
+
+    def test_equal_routes_without_setup_samples_spare_the_origin(self):
+        self.assertEqual(self._source_with_setup(None), "peer")
+
+    def test_learned_setup_changes_the_chosen_source(self):
+        self.assertEqual(self._source_with_setup({"origin": 500, "peer": 30_000}), "origin")
+
+    def _source_with_setup(self, setup):
+        third = self.node("C", 13)
+        for target in (self.b, third):
+            self.pair_managers(target)
+        runtime, sender = self.loopback()
+        job, _ = self.sized_job(sender, [self.b, third], 8)
+        job_id = job["job_id"]
+        peer, _ = self.accept(sender, job, self.b, forward=True)
+        receiver, _ = self.accept(sender, job, third, forward=False)
+        sources = {"origin": self.a.identity.device_id, "peer": self.b.identity.device_id}
+        with runtime.transaction() as registry:
+            for name, device_id in sources.items():
+                registry.db.execute("INSERT INTO route_measurements VALUES (?, ?, 'wan', ?, 100000000)",
+                                    (device_id, third.identity.device_id, registry.now_ms))
+                if setup is not None:
+                    registry.db.execute("INSERT INTO route_setup_measurements VALUES (?, ?, 'wan', ?, ?)",
+                                        (device_id, third.identity.device_id, registry.now_ms, setup[name]))
+        self.touch(peer, job_id, [0])
+        self.touch(sender, job_id, [0], scoped=False)
+        self.touch(receiver, job_id, [])
+        runtime.tick()
+        offered, = self.assignments(receiver, job_id)
+        return next(name for name, device_id in sources.items() if device_id == offered["source_device_id"])
+
     def test_session_does_not_bridge_verified_batch(self):
         self.pair_managers(self.b)
         runtime, sender = self.loopback()
@@ -82,7 +261,7 @@ class PairedBatchSessionTests(fixtures.Fixture):
         self.touch(sender, job_id, [0, 1, 2], scoped=False)
         offered, = wait_for(lambda: self.assignments(receiver, job_id))
         self.assertNotIn("batch_assignments", offered)
-        self._ack_session(receiver, job_id, offered, manifest)
+        self._ack_single(receiver, job_id, offered, manifest)
         next_batch = ({0, 2} - {offered["batch_id"]}).pop()
         self.touch(receiver, job_id, [1, offered["batch_id"]])
         self.touch(sender, job_id, [0, 1, 2], scoped=False)
@@ -354,11 +533,92 @@ class PairedBatchSessionTests(fixtures.Fixture):
         self.assertTrue(any(row["source_device_id"] == self.a.identity.device_id
                             and row["target_device_id"] == fourth.identity.device_id for row in assignments))
 
+    def test_one_origin_tx_seeds_the_lan_group_once_and_serves_the_remote_target(self):
+        self.pair_managers(self.b)
+        third, fourth = self.node("C", 13), self.node("D", 14)
+        self.pair_managers(third)
+        self.pair_managers(fourth)
+        runtime, sender = self.loopback()
+        job, manifest = self.make_job(sender, [self.b, third, fourth])
+        job_id = job["job_id"]
+        clients = {
+            self.b.identity.device_id: self.accept(sender, job, self.b, forward=True)[0],
+            third.identity.device_id: self.accept(sender, job, third, forward=True)[0],
+            fourth.identity.device_id: self.accept(sender, job, fourth, forward=False)[0],
+        }
+        with runtime.transaction() as registry:
+            registry.db.execute(
+                "INSERT INTO route_measurements VALUES (?, ?, 'lan', ?, ?)",
+                (self.b.identity.device_id, third.identity.device_id, registry.now_ms, 750_000_000),
+            )
+        verified = {device_id: set() for device_id in clients}
+        # Keep each boot, as a running Node does. A new boot drops the device
+        # from reconciled state until it reconciles again, and the background
+        # tick could otherwise run in that gap.
+        origin = self.a.identity.device_id
+        boots = {device_id: str(uuid4()) for device_id in (*clients, origin)}
+        grants = []
+        for _ in range(10):
+            for device_id, client in clients.items():
+                self._report(client, job_id, sorted(verified[device_id]), boots[device_id])
+            self._report(sender, job_id, [0, 1], boots[origin], scoped=False)
+            runtime.tick()
+            issued = [(device_id, item) for device_id, client in clients.items()
+                      for item in self.assignments(client, job_id) if item["role"] == "RX"]
+            if not issued:
+                break
+            for device_id, item in issued:
+                batches = [entry["batch_id"] for entry in item.get("batch_assignments", [item])]
+                grants.append((item["source_device_id"], device_id, batches))
+                if "batch_assignments" in item:
+                    self._ack_session(clients[device_id], job_id, item, manifest)
+                else:
+                    self._ack_single(clients[device_id], job_id, item, manifest)
+                verified[device_id].update(batches)
+        self.assertEqual(grants[0][0], origin)
+        self.assertEqual(len(grants[0][2]), 1, "a waiting receiver shares the only origin TX")
+        group = {self.b.identity.device_id, third.identity.device_id}
+        self.assertEqual(sorted(batch for source, target, batches in grants
+                                if source == origin and target in group for batch in batches), [0, 1])
+        self.assertTrue(all(source == self.b.identity.device_id
+                            for source, target, _ in grants if target == third.identity.device_id))
+        self.assertEqual(verified, {device_id: {0, 1} for device_id in clients})
+
+    @staticmethod
+    def _report(client, job_id, verified, boot, *, scoped=True):
+        """Heartbeat and reconcile under a boot that stays the same across calls."""
+        scope = {"job_scope": job_id} if scoped else {}
+        client.request("POST", "/v1/devices/me/heartbeat", body={
+            "boot_id": boot, "free_rx_slots": 1, "free_tx_slots": 1, "active_assignment_ids": [],
+        }, **scope)
+        client.request("POST", f"/v1/jobs/{job_id}/reconcile", key=str(uuid4()), body={
+            "boot_id": boot, "verified_batch_ids": verified,
+        }, **scope)
+
+    @staticmethod
+    def _touch_jobs(client, verified, *, tx=1):
+        """Send one heartbeat, then reconcile every job against that boot."""
+        boot = str(uuid4())
+        client.request("POST", "/v1/devices/me/heartbeat", body={
+            "boot_id": boot, "free_rx_slots": 1, "free_tx_slots": tx, "active_assignment_ids": [],
+        })
+        for job_id, batches in verified.items():
+            client.request("POST", f"/v1/jobs/{job_id}/reconcile", key=str(uuid4()),
+                           body={"boot_id": boot, "verified_batch_ids": batches})
+
+    @staticmethod
+    def _ack_single(client, job_id, granted, manifest):
+        client.request("POST", f"/v1/assignments/{granted['assignment_id']}/ready",
+                       key=str(uuid4()), job_scope=job_id)
+        client.request("POST", f"/v1/assignments/{granted['assignment_id']}/ack",
+                       key=str(uuid4()), job_scope=job_id,
+                       body={"batch_sha256": manifest.batches[granted["batch_id"]].sha256})
+
     @staticmethod
     def _ack_session(seed, job_id, selected, manifest):
         seed.request("POST", f"/v1/assignments/{selected['assignment_id']}/ready",
                      key=str(uuid4()), job_scope=job_id)
-        for item in selected.get("batch_assignments", [selected]):
+        for item in selected["batch_assignments"]:
             seed.request("POST", f"/v1/assignments/{item['assignment_id']}/ack",
                          key=str(uuid4()), job_scope=job_id,
                          body={"batch_sha256": manifest.batches[item["batch_id"]].sha256})
