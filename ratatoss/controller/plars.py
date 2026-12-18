@@ -8,7 +8,7 @@ from ..plars_decision_log import tick_record
 from ..lease_profile import MAX_SESSION_BATCHES, evaluate_lease_budget, session_budget_ms
 from ..plars_selection import (
     LEASE_BUDGET, SHORTEST_ETA_FIRST, Batch, Device, Rejection,
-    SelectionRound, SharedResource, Snapshot, route_fits, route_rates, select_assignments,
+    SelectionRound, SharedResource, Snapshot, route_fits, route_rates, select_assignments, transfer_ms,
 )
 from .config import ControllerConfig
 from .leases import ROUTE_SAMPLE_CLOCK_SKEW_MS, ROUTE_SAMPLE_MAX_AGE_MS, maintain_dispatchable_leases
@@ -68,20 +68,26 @@ class PlarsScheduler:
         measured = self.measurements(registry) if self.policy.adaptive_sessions else {}
         issued, records, modes = [], [], {}
         receipt_cursor = registry.row("SELECT coalesce(max(rowid), 0) AS cursor FROM receipts")["cursor"]
-        for job in registry.rows(
+        # The job served least recently goes first, so a grant released at a
+        # batch boundary can reach another job's waiting receiver.
+        jobs = registry.rows(
             "SELECT job_id, source_device_id, state FROM jobs j WHERE state = 'OPEN' OR EXISTS "
             "(SELECT 1 FROM receipts r WHERE r.job_id = j.job_id AND r.rowid > ?) "
-            "ORDER BY created_at_ms, j.rowid", (self.receipt_cursor,),
-        ):
+            "ORDER BY coalesce((SELECT max(a.created_at_ms) FROM assignments a WHERE a.job_id = j.job_id), -1), "
+            "created_at_ms, j.rowid", (self.receipt_cursor,),
+        )
+        demand = {}
+        for job in jobs:
+            if self.policy.adaptive_sessions and job["state"] == "OPEN":
+                demand[job["job_id"]] = self.job_view(
+                    registry, chooser, job, live_by_job[job["job_id"]], busy_rx, busy_tx, measured,
+                )
+        for job in jobs:
             job_id, origin = job["job_id"], job["source_device_id"]
             live = live_by_job[job_id]
-            members, devices = self.members(registry, job_id, origin, busy_rx, busy_tx)
-            batches = tuple(Batch(row["batch_id"], row["size_bytes"]) for row in registry.rows(
-                "SELECT batch_id, size_bytes FROM job_batches WHERE job_id = ? ORDER BY batch_id",
-                (job_id,),
-            ))
-            leased = frozenset((row["target_device_id"], row["batch_id"]) for row in live)
-            routes, rejected, samples = self.routes(chooser, job_id, devices, batches, leased, measured)
+            members, devices, batches, leased, routes, rejected, samples = self.job_view(
+                registry, chooser, job, live, busy_rx, busy_tx, measured,
+            )
             deadlines = {(row["target_device_id"], row["batch_id"]): row["expires_at_ms"] - registry.now_ms
                          for row in live}
             snapshot = Snapshot(
@@ -115,26 +121,21 @@ class PlarsScheduler:
                 (*result.rejected, *rejected),
             )))
             cooldowns = self.lease_decisions(registry, job_id, live, result)
-            selected = snapshot.leased | {(item.target_id, item.batch_id) for item in result.selections}
+            selected = snapshot.leased | {(item.target_id, batch_id) for item in result.selections
+                                          for batch_id in item.batch_ids or (item.batch_id,)}
             grouped = {}
             route_map = {(route.source_id, route.target_id, route.link): route for route in snapshot.routes}
-            staging_limited = {
-                (row["source_device_id"], row["target_device_id"], row["relay_profile"])
-                for row in registry.rows(
-                    "SELECT DISTINCT a.source_device_id, a.target_device_id, a.relay_profile "
-                    "FROM audit u JOIN assignments a USING (assignment_id) "
-                    "WHERE u.job_id = ? AND u.result_code = 'NO_SPACE' AND a.session_id IS NOT NULL",
-                    (job_id,),
-                )
-            } if self.policy.adaptive_sessions and result.selections else set()
+            external = self.external_demand(job_id, demand, busy_rx, busy_tx) if any(
+                route_map[item.source_id, item.target_id, item.link].session_runs for item in result.selections
+            ) else ()
+            granted_runs = {}
             for selection in result.selections:
                 source, target, link = selection.source_id, selection.target_id, selection.link
                 batch_ids = (selection.batch_id,)
-                if (self.policy.adaptive_sessions and (source, target, link) not in staging_limited
-                        and registry.slot_report(source).batch_sessions
-                        and registry.slot_report(target).batch_sessions):
-                    route = route_map[source, target, link]
-                    batch_ids = self.session_batches(snapshot, route, selection, selected, result.selections)
+                route = route_map[source, target, link]
+                if route.session_runs:
+                    batch_ids = self.session_batches(snapshot, route, selection, selected, result.selections,
+                                                     external)
                     selected |= {(target, batch_id) for batch_id in batch_ids}
                 assignment_id = reserve_session(
                     registry, job_id, batch_ids, source, target, link,
@@ -142,6 +143,7 @@ class PlarsScheduler:
                 )
                 if len(batch_ids) > 1:
                     grouped[(target, selection.batch_id)] = batch_ids
+                granted_runs[(target, selection.batch_id)] = (batch_ids, selection)
                 grants[assignment_id] = selection.goodput_bps
                 issued.append(assignment_id)
                 held_links[link] += 1
@@ -154,17 +156,25 @@ class PlarsScheduler:
 
             record = tick_record(job_id=job_id, tick=self.tick + 1, now_ms=monotonic_ms,
                                  snapshot=snapshot, result=result, cooldown=cooldowns)
-            if grouped:
-                sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
-                for item in record["selections"]:
-                    if batch_ids := grouped.get((item["target_id"], item["batch_id"])):
-                        item["batch_ids"] = list(batch_ids)
-                        extra = sum(sizes[batch_id] for batch_id in batch_ids if batch_id != item["batch_id"])
-                        item["batch_id"] = batch_ids[0]
-                        for field in ("wan_bytes", "origin_bytes"):
-                            if item[field]:
-                                item[field] += extra
-                                record["totals"][field] += extra
+            sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
+            for item in record["selections"]:
+                batch_ids, selection = granted_runs[(item["target_id"], item["batch_id"])]
+                estimated = selection.batch_ids or (selection.batch_id,)
+                if tuple(batch_ids) == tuple(estimated) and len(batch_ids) == 1:
+                    continue
+                # The selection estimated its run. Describe the session granted.
+                payload = sum(sizes[batch_id] for batch_id in batch_ids)
+                estimate = sum(sizes[batch_id] for batch_id in estimated)
+                if len(batch_ids) > 1:
+                    item["batch_ids"] = list(batch_ids)
+                item["batch_id"] = batch_ids[0]
+                if selection.rate_bps:
+                    item["finish_in_ms"] += (transfer_ms(payload, selection.rate_bps)
+                                             - transfer_ms(estimate, selection.rate_bps))
+                for field in ("wan_bytes", "origin_bytes"):
+                    if item[field]:
+                        record["totals"][field] += payload - item[field]
+                        item[field] = payload
             record["controller_wall_time_ms"] = registry.now_ms
             record["job_state"] = job["state"]
             record["policy"]["mode"] = mode.name
@@ -204,6 +214,61 @@ class PlarsScheduler:
             ]
             records.append(record)
         return issued, records, grants, modes, receipt_cursor
+
+    def job_view(self, registry, chooser, job, live, busy_rx, busy_tx, measured):
+        """Read one job's members, batches and usable routes for this tick."""
+        job_id, origin = job["job_id"], job["source_device_id"]
+        members, devices = self.members(registry, job_id, origin, busy_rx, busy_tx)
+        batches = tuple(Batch(row["batch_id"], row["size_bytes"]) for row in registry.rows(
+            "SELECT batch_id, size_bytes FROM job_batches WHERE job_id = ? ORDER BY batch_id",
+            (job_id,),
+        ))
+        leased = frozenset((row["target_device_id"], row["batch_id"]) for row in live)
+        routes, rejected, samples = self.routes(chooser, job_id, devices, batches, leased, measured)
+        if self.policy.adaptive_sessions:
+            # A pair that ran out of staging space for a group falls back to single leases.
+            staging_limited = {
+                (row["source_device_id"], row["target_device_id"], row["relay_profile"])
+                for row in registry.rows(
+                    "SELECT DISTINCT a.source_device_id, a.target_device_id, a.relay_profile "
+                    "FROM audit u JOIN assignments a USING (assignment_id) "
+                    "WHERE u.job_id = ? AND u.result_code = 'NO_SPACE' AND a.session_id IS NOT NULL",
+                    (job_id,),
+                )
+            }
+            routes = tuple(
+                replace(route, session_runs=True)
+                if ((route.source_id, route.target_id, route.link) not in staging_limited
+                    and registry.slot_report(route.source_id).batch_sessions
+                    and registry.slot_report(route.target_id).batch_sessions) else route
+                for route in routes
+            )
+        return members, devices, batches, leased, routes, rejected, samples
+
+    def external_demand(self, job_id, demand, busy_rx, busy_tx):
+        """List routes of other open jobs whose receivers still miss batches.
+
+        Slots are read again, so grants already made this tick count. Routes
+        are taken before mode and forwarding preferences, which can only make
+        a session yield more often than it has to.
+        """
+        found = []
+        for other_job, (members, devices, batches, leased, routes, _, _) in demand.items():
+            if other_job == job_id:
+                continue
+            current = {device.device_id: replace(
+                device,
+                rx_slot_free_in_ms=self.slots(members[device.device_id]["rx_free"], busy_rx[device.device_id]),
+                tx_slot_free_in_ms=self.slots(members[device.device_id]["tx_free"], busy_tx[device.device_id]),
+            ) for device in devices}
+            sizes = {batch.batch_id: batch.size for batch in batches}
+            for route in routes:
+                sender, receiver = current[route.source_id], current[route.target_id]
+                missing = ((route.eligible_batches & sender.verified_batches) - receiver.verified_batches
+                           - {batch for device, batch in leased if device == receiver.device_id})
+                if missing:
+                    found.append((sender, receiver, route, frozenset(missing), sizes))
+        return tuple(found)
 
     def path(self, source: str, target: str, link: str) -> tuple[bool, tuple[str, ...]]:
         if self.policy.path_resolver is not None:
@@ -447,17 +512,22 @@ class PlarsScheduler:
             preferred.append(route)
         return tuple(preferred)
 
-    def session_batches(self, snapshot, route, selection, reserved, selections):
+    def session_batches(self, snapshot, route, selection, reserved, selections, external=()):
         """Extend a grant to contiguous missing batches without taking another slot."""
         devices = {device.device_id: device for device in snapshot.devices}
         source = devices[selection.source_id]
         target = devices[selection.target_id]
         profile = self.config.lease_profiles[route.link]
         eligible = (route.eligible_batches & source.verified_batches) - target.verified_batches
-        eligible -= {batch for device, batch in reserved if device == target.device_id}
+        run = frozenset(selection.batch_ids or (selection.batch_id,))
+        if len(run) > 1:
+            # The selection ranked and reserved this run. Stay within it.
+            eligible &= run
+        # A seeding grant names one batch and may still take its free neighbors.
+        eligible -= {batch for device, batch in reserved if device == target.device_id} - run
         sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
         first = last = selection.batch_id
-        if self.session_contended(snapshot, route, selection, selections, devices, sizes, reserved):
+        if self.session_contended(snapshot, route, selection, selections, devices, sizes, reserved, external):
             return (first,)
 
         def fits(payload, count):
@@ -488,8 +558,15 @@ class PlarsScheduler:
         return tuple(range(first, last + 1))
 
     @staticmethod
-    def session_contended(snapshot, route, selection, selections, devices, sizes, reserved):
-        """Would releasing this grant let another ready receiver use its resources?"""
+    def session_contended(snapshot, route, selection, selections, devices, sizes, reserved, external=()):
+        """Would releasing this grant let another ready receiver use its resources?
+
+        ``external`` lists routes of other open jobs as (sender, receiver,
+        route, missing batches, batch sizes). Their receivers compete for the
+        same TX slots, links, bandwidth and session limit. One of them may be
+        the target of this grant in another job, so its RX slot counts as
+        released as well.
+        """
         tx = Counter(item.source_id for item in selections)
         rx = Counter(item.target_id for item in selections)
         links = Counter(item.link for item in selections)
@@ -503,11 +580,18 @@ class PlarsScheduler:
         released = available.copy()
         for resource in route.resources:
             released[resource] += selection.goodput_bps
-        for other in snapshot.routes:
-            if other.target_id == route.target_id:
-                continue
-            sender, receiver = devices[other.source_id], devices[other.target_id]
-            if receiver.rx_slot_free_in_ms.count(0) <= rx[receiver.device_id]:
+        candidates = [
+            (devices[other.source_id], devices[other.target_id], other,
+             frozenset(batch for batch in (other.eligible_batches & devices[other.source_id].verified_batches)
+                       - devices[other.target_id].verified_batches
+                       if (other.target_id, batch) not in reserved), sizes, False)
+            for other in snapshot.routes if other.target_id != route.target_id
+        ]
+        candidates.extend((*item, True) for item in external)
+        for sender, receiver, other, missing, batch_sizes, foreign in candidates:
+            same_rx = foreign and receiver.device_id == route.target_id
+            free_rx = receiver.rx_slot_free_in_ms.count(0) - rx[receiver.device_id]
+            if free_rx + same_rx <= 0:
                 continue
             same_tx = other.source_id == route.source_id
             same_link = other.link == route.link
@@ -517,11 +601,10 @@ class PlarsScheduler:
                 continue
             _, rate = route_rates(other, available)
             _, released_rate = route_rates(other, released)
-            missing = (other.eligible_batches & sender.verified_batches) - receiver.verified_batches
             if released_rate and any(
-                (receiver.device_id, batch) not in reserved and route_fits(other, sizes[batch], released_rate)
-                and (session_limit_reached or free_tx <= 0 or free_link <= 0
-                     or not rate or not route_fits(other, sizes[batch], rate))
+                route_fits(other, batch_sizes[batch], released_rate)
+                and (session_limit_reached or free_rx <= 0 or free_tx <= 0 or free_link <= 0
+                     or not rate or not route_fits(other, batch_sizes[batch], rate))
                 for batch in missing
             ):
                 return True
