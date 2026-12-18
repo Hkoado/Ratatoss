@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from ratatoss.controller import plars
 from ratatoss.controller.plars import PlarsScheduler
+from ratatoss.controller_client import ControllerClient
 from ratatoss.manifest import build_manifest
 from ratatoss.paired_node import PairedNode
 from ratatoss.plars_selection import (
@@ -121,22 +122,23 @@ class PairedBatchSessionTests(fixtures.Fixture):
         first, _ = self.accept(sender, first_job, self.b, forward=False)
         second, _ = self.accept(sender, second_job, third, forward=False)
         boots = [str(uuid4()) for _ in range(3)]
-        self._beat(first, boots[0], {first_id: []})
-        self._beat(second, boots[1], {second_id: []})
-        self._beat(sender, boots[2], {first_id: [0, 1, 2], second_id: [0, 1]}, scoped=False)
-        runtime.tick()
-        granted, = self.assignments(first, first_id)
-        self.assertNotIn("batch_assignments", granted)
-        self.assertEqual(self.assignments(second, second_id), [])
-        # The selection ranked the whole run, but the session carries one batch.
-        self._assert_logged_finish(first_id, [granted["batch_id"]], 8 * 1024**2)
-        self._ack_single(first, first_id, granted, first_manifest)
-        self._beat(first, boots[0], {first_id: [granted["batch_id"]]})
-        self._beat(second, boots[1], {second_id: []})
-        self._beat(sender, boots[2], {first_id: [0, 1, 2], second_id: [0, 1]}, scoped=False)
-        runtime.tick()
-        self.assertEqual(self.assignments(first, first_id), [])
-        self.assertEqual(len(self.assignments(second, second_id)), 1)
+        with self._ticking(runtime):
+            self._beat(first, boots[0], {first_id: []})
+            self._beat(second, boots[1], {second_id: []})
+            self._beat(sender, boots[2], {first_id: [0, 1, 2], second_id: [0, 1]}, scoped=False)
+            runtime.tick()
+            granted, = self.assignments(first, first_id)
+            self.assertNotIn("batch_assignments", granted)
+            self.assertEqual(self.assignments(second, second_id), [])
+            # The selection ranked the whole run, but the session carries one batch.
+            self._assert_logged_finish(first_id, [granted["batch_id"]], 8 * 1024**2)
+            self._ack_single(first, first_id, granted, first_manifest)
+            self._beat(first, boots[0], {first_id: [granted["batch_id"]]})
+            self._beat(second, boots[1], {second_id: []})
+            self._beat(sender, boots[2], {first_id: [0, 1, 2], second_id: [0, 1]}, scoped=False)
+            runtime.tick()
+            self.assertEqual(self.assignments(first, first_id), [])
+            self.assertEqual(len(self.assignments(second, second_id)), 1)
 
     def test_a_job_granted_its_last_batch_this_tick_does_not_cut_another_session(self):
         # The first receiver keeps a free RX slot, so only the batches granted
@@ -229,41 +231,49 @@ class PairedBatchSessionTests(fixtures.Fixture):
         self.assertEqual(result.selections, ())
         self.assertEqual([(item.target_id, item.reason) for item in result.waiting], [("T", WAIT_FOR_SLOT)])
 
-    def test_a_new_job_does_not_jump_ahead_of_an_older_waiting_job(self):
+    def test_new_jobs_arriving_every_round_do_not_starve_older_jobs(self):
         now = [1_000_000]
-        third, fourth = self.node("C", 13), self.node("D", 14)
-        for target in (self.b, third, fourth):
-            self.pair_managers(target)
+        devices = [self.b, *(self.node(name, region) for name, region in (("C", 13), ("D", 14), ("E", 15), ("F", 16)))]
+        for device in devices:
+            self.pair_managers(device)
         runtime, sender = self.loopback(clock=lambda: now[0])
-        jobs = [self.sized_job(sender, [device], 17, name=f"{name}.bin")
-                for device, name in ((self.b, "first"), (third, "second"))]
-        receivers = [self.accept(sender, job, device, forward=False)[0]
-                     for (job, _), device in zip(jobs, (self.b, third))]
-        boots = {}
+        jobs, receivers, verified, boots = [], [], [], {}
+
+        def add_job():
+            index = len(jobs)
+            job, manifest = self.sized_job(sender, [devices[index]], 17, name=f"job-{index}.bin")
+            jobs.append((job["job_id"], manifest))
+            receivers.append(self.accept(sender, job, devices[index], forward=False)[0])
+            verified.append([])
 
         def serve():
-            """Report every member, tick, ACK the one grant and return its job index."""
-            for index, (receiver, (job, _)) in enumerate(zip(receivers, jobs)):
-                self._beat(receiver, boots.setdefault(index, str(uuid4())), {job["job_id"]: []})
+            """Report every member with its inventory, tick, ACK the one grant and return its job."""
+            for index, receiver in enumerate(receivers):
+                self._beat(receiver, boots.setdefault(index, str(uuid4())), {jobs[index][0]: verified[index]})
             self._beat(sender, boots.setdefault("sender", str(uuid4())),
-                       {job["job_id"]: [0, 1, 2] for job, _ in jobs}, scoped=False)
+                       {job_id: [0, 1, 2] for job_id, _ in jobs}, scoped=False)
             runtime.tick()
-            issued = [(index, item) for index, (receiver, (job, _)) in enumerate(zip(receivers, jobs))
-                      for item in self.assignments(receiver, job["job_id"]) if item["role"] == "RX"]
-            self.assertEqual(len(issued), 1)
+            issued = [(index, item) for index, receiver in enumerate(receivers)
+                      for item in self.assignments(receiver, jobs[index][0]) if item["role"] == "RX"]
+            self.assertEqual(len(issued), 1, issued)
             index, item = issued[0]
-            self._ack_single(receivers[index], jobs[index][0]["job_id"], item, jobs[index][1])
+            self.assertNotIn("batch_assignments", item, "another job is waiting for the same TX")
+            self._ack_single(receivers[index], jobs[index][0], item, jobs[index][1])
+            verified[index].append(item["batch_id"])
             return index
 
-        self.assertEqual(serve(), 0)
-        now[0] += 10_000
-        self.assertEqual(serve(), 1)
-        now[0] += 10_000
-        # A third job arrives after both were served once. The first job has
-        # waited longest since its grant, so it goes before the newcomer.
-        jobs.append(self.sized_job(sender, [fourth], 17, name="third.bin"))
-        receivers.append(self.accept(sender, jobs[-1][0], fourth, forward=False)[0])
-        self.assertEqual(serve(), 0)
+        add_job()
+        add_job()
+        served = []
+        with self._ticking(runtime):
+            for round_ in range(5):
+                if round_ >= 2:
+                    add_job()
+                served.append(serve())
+                now[0] += 10_000
+        # Each round serves the job that waited longest since its last grant,
+        # or since it arrived. A newcomer every round still waits its turn.
+        self.assertEqual(served, [0, 1, 0, 1, 2])
 
     def test_short_tail_on_a_single_batch_peer_does_not_split_the_file(self):
         third, fourth = self.node("C", 13), self.node("D", 14)
@@ -692,20 +702,36 @@ class PairedBatchSessionTests(fixtures.Fixture):
 
     @staticmethod
     def _beat(client, boot, verified, *, rx=1, tx=1, scoped=True):
-        """Heartbeat once, then reconcile each job, under a boot the caller keeps.
+        """Report a device under a boot the caller keeps, as one step for the scheduler.
 
         A running Node keeps its boot. A new one drops the device from the
-        reconciled state until it reconciles again, and the background tick
-        could run in that gap.
+        reconciled state until it reconciles again. The device first reports
+        no free slots, reconciles every job, then reports its slots, so a tick
+        landing between two requests never grants on a half-updated view.
         """
         scope = {"job_scope": next(iter(verified))} if scoped else {}
-        client.request("POST", "/v1/devices/me/heartbeat", body={
-            "boot_id": boot, "free_rx_slots": rx, "free_tx_slots": tx, "active_assignment_ids": [],
-        }, **scope)
-        for job_id, batches in verified.items():
-            client.request("POST", f"/v1/jobs/{job_id}/reconcile", key=str(uuid4()),
-                           body={"boot_id": boot, "verified_batch_ids": batches},
-                           **({"job_scope": job_id} if scoped else {}))
+        for free_rx, free_tx in ((0, 0), (rx, tx)):
+            client.request("POST", "/v1/devices/me/heartbeat", body={
+                "boot_id": boot, "free_rx_slots": free_rx, "free_tx_slots": free_tx, "active_assignment_ids": [],
+            }, **scope)
+            if not free_rx and not free_tx:
+                for job_id, batches in verified.items():
+                    client.request("POST", f"/v1/jobs/{job_id}/reconcile", key=str(uuid4()),
+                                   body={"boot_id": boot, "verified_batch_ids": batches},
+                                   **({"job_scope": job_id} if scoped else {}))
+
+    @contextmanager
+    def _ticking(self, runtime):
+        """Tick after every controller request, so a background tick can land in any gap."""
+        original = ControllerClient.request
+
+        def request(client, *args, **kwargs):
+            response = original(client, *args, **kwargs)
+            runtime.tick()
+            return response
+
+        with patch.object(ControllerClient, "request", request):
+            yield
 
     @staticmethod
     def _ack_single(client, job_id, granted, manifest):
