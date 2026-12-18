@@ -769,10 +769,13 @@ class CrocAdapter:
                                   observe_measurement=observe_measurement, observe_batches=on_complete is not None,
                                   rendezvous=self.relay.endpoint)
 
-        last_checkpoint = started
+        # Allow two intervals for rendezvous and the first verified batch.
+        run_deadline = deadline
+        if on_complete is not None and idle_timeout is not None:
+            run_deadline = min(deadline, started + 2 * idle_timeout)
 
         async def drain_batches():
-            nonlocal last_checkpoint
+            nonlocal run_deadline
             if on_complete is None:
                 return
             if self.relay.direct_only and output.relay_payload_detected:
@@ -784,7 +787,8 @@ class CrocAdapter:
                     return
                 if not self.relay.direct_only or policy_verified:
                     await on_complete(name, sample, observed_at)
-                last_checkpoint = time.monotonic()
+                    if idle_timeout is not None:
+                        run_deadline = min(deadline, time.monotonic() + idle_timeout)
 
         reader = None
         try:
@@ -803,7 +807,7 @@ class CrocAdapter:
         exit_code = None
         error = None
         try:
-            while time.monotonic() < deadline:
+            while time.monotonic() < run_deadline:
                 exit_code = child.poll()
                 if role == "rx":
                     self._check_receive_directory(stage, batch, running=exit_code is None,
@@ -811,9 +815,7 @@ class CrocAdapter:
                 if exit_code is not None:
                     break
                 await drain_batches()
-                if on_complete is not None and idle_timeout is not None and time.monotonic() >= last_checkpoint + idle_timeout:
-                    raise CrocError("TRANSPORT_TIMEOUT")
-                await asyncio.sleep(min(0.025, max(0, deadline - time.monotonic())))
+                await asyncio.sleep(min(0.025, max(0, run_deadline - time.monotonic())))
             if exit_code is None:
                 error = CrocError("TRANSPORT_TIMEOUT")
             elif exit_code:
