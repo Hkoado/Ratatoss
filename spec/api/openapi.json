@@ -1304,7 +1304,8 @@
                     "value": {
                       "server_time": "2026-11-18T12:00:02Z",
                       "connection": "ONLINE",
-                      "reconcile_required": false
+                      "reconcile_required": false,
+                      "connection_epoch": 3
                     }
                   }
                 }
@@ -2807,6 +2808,11 @@
           "reconcile_required": {
             "type": "boolean",
             "description": "True when this heartbeat started a new connection epoch. The Node must reconcile each open job before it receives assignments or sends ACK and receipt."
+          },
+          "connection_epoch": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The device's current connection epoch. Several job agents on one Node share the device, so only the first heartbeat of a new epoch reports reconcile_required. Each agent reconciles its job when this value differs from the epoch it last reconciled. Older controllers omit it."
           }
         },
         "required": [

@@ -29,7 +29,7 @@ Trong `openapi.json`, mỗi request hoặc mã response có mẫu ở `content.a
 | `POST /v1/offers/{offer_id}/relay-consent` | 200 | `offer-relay-consent-*` |
 | `POST /v1/jobs/{job_id}/cancel` | 200 | `job-cancel-response.json` |
 | `GET /v1/jobs/{job_id}/status` | 200 | `job-source-status-response.json`, `job-target-status-response.json` |
-| `POST /v1/devices/me/heartbeat` | 200 | `heartbeat-*`. `reconcile_required` báo epoch kết nối mới |
+| `POST /v1/devices/me/heartbeat` | 200 | `heartbeat-*`. `reconcile_required` báo epoch kết nối mới, `connection_epoch` là epoch hiện tại |
 | `POST /v1/jobs/{job_id}/reconcile` | 200 | `reconcile-*` |
 | `GET /v1/devices/me/assignments` | 200 | `assignment-*-offered-response.json`, `assignment-*-running-response.json`, `assignment-clear-response.json` |
 | `POST /v1/assignments/{id}/ready` | 200 | `assignment-ready-response.json`, `assignment-ready-replay-response.json`, `assignment-peer-ready-response.json` |
@@ -168,7 +168,7 @@ Nguồn xem các đích của job mình. Đích chỉ thấy nguồn, chính mì
 
 ### Luồng Agent
 
-1. Heartbeat 5 giây với boot ID của kho, slot trống và ID lần giao đang giữ. `reconcile_required=true` trong response mở epoch mới: Node gửi lại snapshot chưa gửi của boot này, hoặc quét đĩa để tạo snapshot mới cho từng job còn hiệu lực.
+1. Heartbeat 5 giây với boot ID của kho, slot trống và ID lần giao đang giữ. `reconcile_required=true` trong response mở epoch mới: Node gửi lại snapshot chưa gửi của boot này, hoặc quét đĩa để tạo snapshot mới cho từng job còn hiệu lực. Nhiều agent của cùng một Node dùng chung thiết bị, nên chỉ heartbeat đầu tiên của epoch mới nhận `reconcile_required=true`. Vì vậy mỗi agent còn so `connection_epoch` với epoch nó đã reconcile lần trước, và reconcile job của mình khi hai giá trị khác nhau. Controller cũ không gửi trường này, khi đó Node dựa vào `reconcile_required` như trước.
 2. Outbox gửi theo thứ tự của kho (phát lại yêu cầu đang dở, reconcile, ACK, receipt) với `request_key` làm `Idempotency-Key`. Lỗi mạng, `429` và `5xx` giữ sự kiện để thử lại. ACK cũ bị từ chối được bỏ và inventory được công bố lại.
 3. Poll assignment khi còn slot hoặc đang chạy. Node chỉ nhận RX/TX cho job đã đối chiếu trong epoch hiện tại, có consent cục bộ, cùng SHA-256 manifest, link có ngân sách và adapter. Trường hợp khác trả `fail` với `NO_SLOT` mà không mở Croc. RX giữ staging qua `begin_receive`, gọi `ready`, rồi kiểm lại lease còn lại theo đồng hồ monotonic từ lúc gửi request trước khi mở adapter. Hết ngân sách thì báo `TRANSPORT_TIMEOUT`. TX giữ slot khi assignment còn `OFFERED` và chỉ chạy khi nhận mã.
 4. Assignment biến khỏi snapshot đầy đủ thì Node hủy lần truyền và bỏ staging. Sau `commit_receive`, Node gửi ACK. Khi đủ batch, Node ghép và công bố tệp ở vị trí đã chọn rồi gửi receipt.
