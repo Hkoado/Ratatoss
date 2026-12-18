@@ -386,25 +386,29 @@ class PairedNode:
             ready = await self._prepare_target(agent, job)
         if ready:
             await agent.tick()
+        else:
+            agent._reap_expired_workers()
 
     async def _prepare_target(self, agent, job):
         try:
             await asyncio.to_thread(agent.client.prepare, job)
         except ControllerError as exc:
             agent.online = False
-            if exc.status in (404, 409) and exc.code in ("PAIR_REVOKED", "NOT_FOUND", "STATE_CONFLICT"):
+            expired = exc.status == 410 and exc.code == "EXPIRED"
+            if expired or (exc.status in (404, 409) and exc.code in ("PAIR_REVOKED", "NOT_FOUND", "STATE_CONFLICT")):
                 job_id = job["job_id"]
-                try:
-                    await agent._retry_receipt(job_id)
-                except ControllerUnavailable:
-                    return False
-                except ControllerError as retry_error:
-                    if retry_error.status != 404:
+                if not expired:
+                    try:
+                        await agent._retry_receipt(job_id)
+                    except ControllerUnavailable:
                         return False
+                    except ControllerError as retry_error:
+                        if retry_error.status != 404:
+                            return False
                 status = agent.statuses.setdefault(job_id, {})
                 delivered = bool((status.get("target") or {}).get("receipt"))
                 status["state"] = "COMPLETE" if delivered else "CANCELED"
-                if exc.code == "PAIR_REVOKED":
+                if expired or exc.code == "PAIR_REVOKED":
                     agent.job_errors[job_id] = exc.code
                 await agent._stop_job_workers(job_id)
                 await asyncio.to_thread(self.store.close_job, job_id)
