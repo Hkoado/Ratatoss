@@ -56,6 +56,22 @@ class PairedBatchSessionTests(fixtures.Fixture):
         self._ack_session(receiver, job_id, offered, manifest)
         self.assertEqual(self.assignments(receiver, job_id), [])
 
+    def test_free_slots_keep_one_recipient_in_one_session(self):
+        self.pair_managers(self.b)
+        runtime, sender = self.loopback()
+        job, manifest = self.sized_job(sender, [self.b], 17)
+        job_id = job["job_id"]
+        receiver, _ = self.accept(sender, job, self.b, forward=False)
+        self.touch(receiver, job_id, [], rx=2)
+        self.touch(sender, job_id, [0, 1, 2], tx=2, scoped=False)
+        runtime.tick()
+        offered, = self.assignments(receiver, job_id)
+        self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1, 2])
+        records = [json.loads(line) for line in
+                   (self.a.data_dir / "plars.jsonl").read_text(encoding="utf-8").splitlines()]
+        logged = [item for record in records if record["job_id"] == job_id for item in record["selections"]]
+        self.assertEqual([item["batch_ids"] for item in logged], [[0, 1, 2]])
+
     def test_session_does_not_bridge_verified_batch(self):
         self.pair_managers(self.b)
         runtime, sender = self.loopback()
