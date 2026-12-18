@@ -90,10 +90,10 @@ class PairedBatchSessionTests(fixtures.Fixture):
         self.assertEqual(offered["source_device_id"], fourth.identity.device_id)
         self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1, 2])
 
-    def test_two_free_slots_keep_one_receiver_in_one_session(self):
+    def test_free_slots_keep_one_recipient_in_one_session(self):
         self.pair_managers(self.b)
         runtime, sender = self.loopback()
-        job, _ = self.sized_job(sender, [self.b], 17)
+        job, manifest = self.sized_job(sender, [self.b], 17)
         job_id = job["job_id"]
         receiver, _ = self.accept(sender, job, self.b, forward=False)
         self.touch(receiver, job_id, [], rx=2)
@@ -101,6 +101,10 @@ class PairedBatchSessionTests(fixtures.Fixture):
         runtime.tick()
         offered, = self.assignments(receiver, job_id)
         self.assertEqual([item["batch_id"] for item in offered["batch_assignments"]], [0, 1, 2])
+        records = [json.loads(line) for line in
+                   (self.a.data_dir / "plars.jsonl").read_text(encoding="utf-8").splitlines()]
+        logged = [item for record in records if record["job_id"] == job_id for item in record["selections"]]
+        self.assertEqual([item["batch_ids"] for item in logged], [[0, 1, 2]])
 
     def test_grouping_yields_the_tx_slot_to_another_jobs_ready_receiver(self):
         third = self.node("C", 13)

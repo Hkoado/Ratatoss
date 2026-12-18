@@ -123,26 +123,36 @@ class PlarsScheduler:
             cooldowns = self.lease_decisions(registry, job_id, live, result)
             selected = snapshot.leased | {(item.target_id, batch_id) for item in result.selections
                                           for batch_id in item.batch_ids or (item.batch_id,)}
-            grouped = {}
             route_map = {(route.source_id, route.target_id, route.link): route for route in snapshot.routes}
             external = self.external_demand(job_id, demand, busy_rx, busy_tx) if any(
                 route_map[item.source_id, item.target_id, item.link].session_runs for item in result.selections
             ) else ()
             granted_runs = {}
+            # A target can still get more than one grant in a round, such as a
+            # seeding batch and a run. A grouped session takes the others over,
+            # so the receiver gets one Croc session instead of several.
+            pending = {(item.target_id, item.batch_id): item for item in result.selections}
+            kept = []
             for selection in result.selections:
                 source, target, link = selection.source_id, selection.target_id, selection.link
+                if (target, selection.batch_id) not in pending:
+                    continue
+                del pending[target, selection.batch_id]
+                kept.append(selection)
                 batch_ids = (selection.batch_id,)
                 route = route_map[source, target, link]
                 if route.session_runs:
-                    batch_ids = self.session_batches(snapshot, route, selection, selected, result.selections,
-                                                     external)
+                    absorbable = {(target, batch_id) for (device, _), item in pending.items() if device == target
+                                  for batch_id in item.batch_ids or (item.batch_id,)}
+                    batch_ids = self.session_batches(snapshot, route, selection, selected - absorbable,
+                                                     result.selections, external)
                     selected |= {(target, batch_id) for batch_id in batch_ids}
+                    for key in [key for key in pending if key[0] == target and key[1] in batch_ids]:
+                        del pending[key]
                 assignment_id = reserve_session(
                     registry, job_id, batch_ids, source, target, link,
                     members[source]["connection_epoch"], members[target]["connection_epoch"],
                 )
-                if len(batch_ids) > 1:
-                    grouped[(target, selection.batch_id)] = batch_ids
                 granted_runs[(target, selection.batch_id)] = (batch_ids, selection)
                 grants[assignment_id] = selection.goodput_bps
                 issued.append(assignment_id)
@@ -154,8 +164,9 @@ class PlarsScheduler:
                 for key in resources:
                     available[key] -= selection.goodput_bps
 
+            logged = replace(result, selections=tuple(kept))
             record = tick_record(job_id=job_id, tick=self.tick + 1, now_ms=monotonic_ms,
-                                 snapshot=snapshot, result=result, cooldown=cooldowns)
+                                 snapshot=snapshot, result=logged, cooldown=cooldowns)
             sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
             for item in record["selections"]:
                 batch_ids, selection = granted_runs[(item["target_id"], item["batch_id"])]
