@@ -194,6 +194,14 @@ class SessionLogTests(unittest.IsolatedAsyncioTestCase):
         values = fields(record.split(":", 2)[2])
         self.assertEqual((values["outcome"], values["stage"], values["relay_blocked_packets"]), ("OK", "end", "14"))
 
+    async def test_a_failing_record_does_not_change_the_transfer_outcome(self):
+        output = b"\n".join((RENDEZVOUS, PAIRED, PROBE, DIRECT, STREAM, FIRST_BYTE, SUMMARY)) + b"\n"
+        with patch.object(CrocAdapter, "_log_session", side_effect=ValueError("boom")), \
+                self.assertLogs("ratatoss.transport", "WARNING") as logged:
+            await self.run_direct(output, 0, deliver=True)
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assertEqual(logged.output, ["WARNING:ratatoss.transport:direct session record skipped"])
+
     async def test_relay_transport_sessions_are_not_logged(self):
         profile = RelayProfile("127.0.0.1:19009", "relay-test-password", 1_000_000, 0, 0, 0)
 

@@ -971,7 +971,10 @@ class CrocAdapter:
         if (error is not None and error.code in ("CROC_EXIT_NONZERO", "TRANSPORT_TIMEOUT")
                 and output.rendezvous_unreachable):
             error = CrocError("CROC_RENDEZVOUS_UNREACHABLE")
-        self._log_session(role, batch, output, error, result)
+        try:
+            self._log_session(role, batch, output, error, result)
+        except Exception:  # A diagnostic record must never change the transfer outcome.
+            SESSION_LOGGER.warning("direct session record skipped")
         if error:
             error.process = result
             raise error
