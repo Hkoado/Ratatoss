@@ -2745,6 +2745,14 @@
             "$ref": "#/components/schemas/RelayProposal",
             "description": "Target view only."
           },
+          "relay_invitation_id": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "Target view: ID of the open relay invitation, stable for one invitation wave (issue #179); null when none is open."
+          },
           "relay_confirmations": {
             "type": "array",
             "items": {
@@ -3089,7 +3097,10 @@
               "minimum": 0
             }
           },
-          "required": ["assignment_id", "batch_id"],
+          "required": [
+            "assignment_id",
+            "batch_id"
+          ],
           "additionalProperties": false
         }
       },
@@ -3794,14 +3805,14 @@
           "object",
           "null"
         ],
-        "description": "Shown only to the affected target when direct paths are exhausted and a relay can reach it.",
+        "description": "Shown only to the affected target while its relay invitation is open, or after it confirmed the relay.",
         "properties": {
           "relay_profile": {
             "type": "string"
           },
           "reason": {
             "type": "string",
-            "description": "NO_DIRECT_ROUTE or the observed reason of the latest direct attempt."
+            "description": "NO_DIRECT_ROUTE, the observed reason of the latest direct attempt, or NO_PROGRESS after 90 s without a new batch."
           },
           "confirmed": {
             "type": "boolean"

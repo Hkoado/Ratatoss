@@ -15,7 +15,7 @@ from .config import ControllerConfig
 from .leases import SessionCodes, reset_connections
 from .plars import PlarsScheduler
 from .registry import Registry, SlotReport
-from .schedule import issue_assignments, relay_confirmed, with_relay_state
+from .schedule import issue_assignments, relay_confirmed, sync_relay_invitations, with_relay_state
 
 LOGGER = logging.getLogger(__name__)
 
@@ -92,6 +92,8 @@ class ControllerRuntime:
                     issued, decisions, reservations, modes, receipt_cursor = self._plars.dispatch(
                         registry, self.monotonic_clock(),
                     )
+                # Status reads are read-only, so invitations open and close here (issue #179).
+                sync_relay_invitations(registry, self.config.schedule, self.config.lease_profiles)
                 self.codes.discard_expired(registry.now_ms)
             if self._plars is not None:
                 self._plars.reservations = reservations

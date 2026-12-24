@@ -208,4 +208,18 @@ CREATE TABLE route_setup_measurements (
         REFERENCES route_measurements(source_device_id, target_device_id, kind)
 ) STRICT;
 
+-- From controller schema 6: a durable relay invitation per target and wave (issue #179).
+CREATE TABLE relay_invitations (
+    invitation_id INTEGER PRIMARY KEY,
+    offer_id TEXT NOT NULL REFERENCES offers(offer_id),
+    relay_profile TEXT NOT NULL CHECK (length(relay_profile) > 0),
+    reason TEXT NOT NULL CHECK (length(reason) > 0),
+    opened_at_ms INTEGER NOT NULL,
+    closed_at_ms INTEGER CHECK (closed_at_ms >= opened_at_ms),
+    close_reason TEXT CHECK (close_reason IN ('CONFIRMED','DIRECT_PROGRESS','ENDED')),
+    CHECK ((closed_at_ms IS NULL) = (close_reason IS NULL))
+) STRICT;
+
+CREATE UNIQUE INDEX relay_invitations_one_open ON relay_invitations(offer_id) WHERE closed_at_ms IS NULL;
+
 COMMIT;
