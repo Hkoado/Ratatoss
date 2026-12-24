@@ -23,7 +23,7 @@ from uuid import uuid4
 from ratatoss.agent import NodeAgent, Worker
 from ratatoss.manifest import build_manifest
 from ratatoss.node_config import LinkBudget
-from ratatoss.paired_node import PairedNode
+from ratatoss.paired_node import SESSION_SLOTS, PairedNode
 from ratatoss.store import NodeStore
 from ratatoss.transport import CrocError
 
@@ -161,7 +161,7 @@ class TransportLifecycle(unittest.TestCase):
             self.assertEqual(agent.workers, {}, "a stopped job's TX worker still holds a slot")
             self.assertEqual(agent._free("TX"), 1)
             node = SimpleNamespace(agents=lambda: (agent,))
-            self.assertEqual(PairedNode.free_slots(node, "TX"), 1)
+            self.assertEqual(PairedNode.free_slots(node, "TX"), SESSION_SLOTS)
             self.assertEqual(self.store._active_tx, {})
             self.assertEqual(self.residue(job_id), [])
             self.assertEqual(batch.read_bytes(), PAYLOAD[:BATCH])
@@ -382,7 +382,7 @@ class TransportLifecycle(unittest.TestCase):
 
             self.assertEqual(agent.workers, {}, "a withdrawn job's TX worker still holds a slot")
             node = SimpleNamespace(agents=lambda: (agent,))
-            self.assertEqual(PairedNode.free_slots(node, "TX"), 1)
+            self.assertEqual(PairedNode.free_slots(node, "TX"), SESSION_SLOTS)
             self.assertIn("NO_SLOT", agent.client.failures())
 
         asyncio.run(run())

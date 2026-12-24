@@ -123,7 +123,19 @@ Bản cài có link trực tiếp tự bật PLARS khi thiếu `embedded-plars.t
 
 Tệp `embedded-plars.toml` chỉ dùng khi cần khóa cấu hình cho ca đo. Khóa tùy chọn `adaptive_sessions` bật phiên nhiều batch và ưu tiên chuyển tiếp theo số đo. Mặc định khóa này bật với `swarm` và tắt với `direct`, `gateway`. Hai chế độ cố định không được bật khóa này, vì ưu tiên chuyển tiếp sẽ chuyển việc từ nguồn sang peer và làm sai mốc so sánh. [Tệp mẫu](embedded-plars.example.toml)
 
-Khi hai Node hỗ trợ phiên nhiều batch, PLARS xếp hạng mỗi tuyến theo ETA của cả dãy batch còn thiếu liền kề mà nguồn đó chở được, rồi giữ cả dãy cho đích được chọn. Nhờ vậy, một batch cuối ngắn không kéo cả tệp sang nguồn chậm, và một đích nhận cả tệp trong một phiên kể cả khi máy có nhiều slot. Nếu nhả tài nguyên ở ranh giới batch giúp một đích khác chạy được, lượt chỉ chở một batch. Đích đó có thể thuộc job khác, cùng dùng slot TX, link, băng thông hoặc giới hạn tổng phiên. Job được cấp lâu nhất được xét trước, nên lượt nhả tới được job đang chờ. Node có thể ghi và ACK các batch đầu ngay sau khi kiểm SHA-256 và xác nhận chính sách đường truyền của batch. Batch cuối chờ kết quả phiên trước khi công bố tệp. Nếu một lượt nhiều batch thiếu dung lượng staging, controller chuyển sang cấp từng batch cho tuyến đó đến hết job.
+Khi hai Node hỗ trợ phiên nhiều batch, PLARS xếp hạng mỗi tuyến theo ETA của cả dãy batch còn thiếu liền kề mà nguồn đó chở được, rồi giữ cả dãy cho đích được chọn. Nhờ vậy, một batch cuối ngắn không kéo cả tệp sang nguồn chậm, và một đích nhận phần còn thiếu trong một phiên. Job được cấp lâu nhất được xét trước, nên lượt nhả tới được job đang chờ. Node có thể ghi và ACK các batch đầu ngay sau khi kiểm SHA-256 và xác nhận chính sách đường truyền của batch. Batch cuối chờ kết quả phiên trước khi công bố tệp. Nếu một lượt nhiều batch thiếu dung lượng staging, controller chuyển sang cấp từng batch cho tuyến đó đến hết job.
+
+Thứ tự gửi nhằm rút ngắn thời gian tới lúc các đích nhận xong. Chia đều đường lên của máy gốc làm mọi đích xong muộn hơn, nên máy gốc gửi trọn cho từng đích sau một lượt mở đầu ngắn:
+
+| Quy tắc | Cách hoạt động | Giá trị đề xuất |
+|---|---|---|
+| Lượt mở đầu | Khi còn đích chưa có batch, còn lời mời chưa trả lời trong 60 giây đầu, hoặc job khác của máy gốc có đích đang chờ batch đầu, mỗi lượt của máy gốc bị giới hạn. Đích mở đầu sau nhận từ cuối tệp để phần còn thiếu liền một dãy | 4 batch |
+| Thứ tự đích | Đích chỉ còn thiếu tối đa một lượt mở đầu đi trước, rồi tới đích có thể chuyển tiếp cho nhiều đích khác nhất, rồi tới đích chờ quá `starvation_ms` | |
+| Gửi chéo | Máy gốc để lại cho peer những batch peer đã có hoặc đang nhận, nếu cặp peer và đích đã truyền được và không chậm hơn máy gốc quá mức | 2 lần |
+| Mở sẵn phiên | Mỗi chiều có một phiên đang truyền. Slot thứ hai chỉ mở phiên kế tiếp khi phiên hiện tại sắp xong | 15 giây |
+| Đích chậm | Sau thời hạn, nếu nguồn đã đạt tốc độ cao hơn hẳn với đích khác, nguồn mở phiên thứ hai cho đích khác. Phiên chậm vẫn chạy tiếp. Nếu chưa có số đo để so, nguồn mở một lượt ngắn để đo | 45 giây, 2 lần |
+
+Cặp thiết bị có lần truyền gần nhất hỏng không được tính là chuyển tiếp được, và không giữ các đích khác ở lượt ngắn. Node báo hai slot mỗi chiều, controller quyết định khi nào dùng slot thứ hai. Node bản cũ báo một slot vẫn chạy từng phiên. Giới hạn được tính trước khi xếp hạng, nên ETA, phần giữ chỗ và lượt thực cấp dùng cùng một dãy. `starvation_ms` so với thời gian từ lúc đích nhận lời hoặc nhận thêm batch gần nhất. Lượt cấp hỏng, ACK lặp và reconcile không đặt lại mốc này. Các giá trị trong bảng được chọn bằng mô phỏng trong #180, chưa đo trên máy thật.
 
 Thêm bảng `[plars]` để bật lịch động. Các cấu hình controller đang dùng lịch cố định giữ nguyên cách khai báo. Nhập các giá trị đã đo hoặc đã khóa cho ca thử trong `alpha`, `tolerance_ms`, `starvation_ms`, `cooldown_ms`, `min_gain_ms` và `min_gain_permille`. Đặt đường dẫn `decision_log` tới tệp JSONL trong thư mục có quyền ghi. Đường dẫn tương đối tính từ tệp TOML. Mọi link đã dùng trong một tuyến PLARS cần ngân sách lease.
 
