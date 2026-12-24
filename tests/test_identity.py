@@ -250,7 +250,9 @@ class NodeIdentityStartupTests(unittest.TestCase):
         spec.loader.exec_module(launcher)
         self.data.mkdir(parents=True)
         (self.data / IDENTITY_NAME).write_text("{}", encoding="utf-8")
-        with patch.dict(os.environ, {"RATATOSS_NODE_DATA_DIR": str(self.data)}):
+        # The file log is covered by test_macos_launcher; keep it out of this shared logger.
+        with patch.dict(os.environ, {"RATATOSS_NODE_DATA_DIR": str(self.data)}), \
+                patch.object(launcher, "configure_file_log"):
             self.assertEqual(launcher.serve(-1), identity_module.EXIT_IDENTITY)
 
         class Stopped:
