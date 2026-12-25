@@ -48,8 +48,8 @@ peer_wan = false
 '''
 
 
-def flow_of(rates=None, *, broken=(), slow=(), probing=()):
-    return Flow(rates or {}, frozenset(broken), frozenset(slow), frozenset(probing), frozenset(), frozenset())
+def flow_of(rates=None, *, broken=(), slow=(), sending=('A',)):
+    return Flow(rates or {}, frozenset(broken), frozenset(slow), frozenset(sending), frozenset(), frozenset())
 
 
 def scheduler():
@@ -262,6 +262,30 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(granted, selection.batch_ids, f'ETA={selection.finish_in_ms} ms')
 
 
+class BrokenPairTests(unittest.TestCase):
+    """A retry of a broken pair only uses what healthy pairs leave over."""
+
+    def targets(self, *, tx, links=2, most=None):
+        batches, ids = shape(2)
+        snapshot = Snapshot(
+            batches, (origin(ids, tx), receiver('B'), receiver('C', idle_ms=60_000)),
+            (path('A', 'B', ids, resources=('uplink',)), path('A', 'C', ids, resources=('uplink',))),
+            resources=(SharedResource('uplink', 100 * MIB),), link_slots=((LINK, links),),
+            starvation_ms=30_000, max_selections=most)
+        engine = scheduler()
+        engine.flow = flow_of({('A', 'B'): 8 * MIB}, broken=[('A', 'C')])
+        _, result = engine.yield_broken(snapshot)
+        return {item.target_id for item in result.selections}
+
+    def test_a_starved_broken_pair_does_not_take_the_last_slot(self):
+        self.assertEqual(self.targets(tx=(0,)), {'B'})
+        self.assertEqual(self.targets(tx=(0, 0), links=1), {'B'})
+        self.assertEqual(self.targets(tx=(0, 0), most=1), {'B'})
+
+    def test_a_broken_pair_is_retried_in_a_free_slot(self):
+        self.assertEqual(self.targets(tx=(0, 0)), {'B', 'C'})
+
+
 class CrossingTests(unittest.TestCase):
     """The origin sends a batch once when a proven peer can pass it on."""
 
@@ -285,6 +309,17 @@ class CrossingTests(unittest.TestCase):
         self.assertEqual(self.eligible(flow_of({('A', 'B'): 8 * MIB})), set())
         self.assertEqual(self.eligible(flow_of({('P', 'B'): 5 * MIB}, broken=[('P', 'B')])), set())
         self.assertEqual(self.eligible(flow_of({('P', 'B'): MIB, ('A', 'B'): 8 * MIB})), set())
+
+    def test_an_unmeasured_receiver_counts_as_fast_as_the_best_other_pair(self):
+        slow_peer = {('P', 'B'): MIB, ('A', 'P'): 8 * MIB}
+        self.assertEqual(self.eligible(flow_of(slow_peer)), set())
+        self.assertEqual(self.eligible(flow_of({**slow_peer, ('P', 'B'): 5 * MIB})), {0, 1})
+
+    def test_a_free_origin_joins_once_a_peer_holds_every_batch(self):
+        proven, everything = {('P', 'B'): 5 * MIB, ('A', 'B'): 8 * MIB}, frozenset(range(8))
+        self.assertEqual(self.eligible(flow_of(proven, sending=['P']), peer_batches=everything), set())
+        self.assertEqual(self.eligible(flow_of(proven), peer_batches=everything), everything,
+                         "a busy origin still leaves the work to the peer")
 
     def test_origin_does_not_wait_for_a_peer_without_a_route(self):
         # An offline peer, or a pair in its retry pause, has no route.
@@ -325,16 +360,17 @@ class OrderTests(unittest.TestCase):
 class FlowTests(unittest.TestCase):
     NOW = 1_000_000
 
-    def flow(self, rates, *, age_ms=0, batches=8, closed=()):
+    def flow(self, rates, *, age_ms=0, batches=8, closed=(), origin='O', seeded=0):
         """Read the flow while A sends ``batches`` batches of 8 MiB to B."""
         live = [{'job_id': 'job', 'batch_id': batch, 'source_device_id': 'A', 'target_device_id': 'B',
                  'session_id': 'one', 'assignment_id': str(batch), 'created_at_ms': self.NOW - age_ms}
                 for batch in range(batches)]
         registry = SimpleNamespace(now_ms=self.NOW, rows=lambda sql, _=(): (
+            [{'job_id': 'job', 'origin': origin, 'seeded': seeded}] if 'AS seeded' in sql else
             [{'batch_id': batch, 'size_bytes': 8 * MIB} for batch in range(batches)]
             if 'job_batches' in sql else list(closed)))
         measured = {(source, target, 'direct'): {'goodput_bps': rate} for (source, target), rate in rates.items()}
-        return read_flow(registry, live, measured)
+        return read_flow(registry, live, measured, lambda *_pair: LINK)
 
     def test_next_session_opens_only_when_the_current_one_ends_soon(self):
         rate = {('A', 'B'): 8 * MIB}
@@ -356,12 +392,34 @@ class FlowTests(unittest.TestCase):
         near = self.flow({('A', 'B'): 5 * MIB, ('A', 'C'): 8 * MIB}, age_ms=SLOW_AFTER_MS)
         self.assertEqual((near.next_tx, near.slow), (frozenset(), frozenset()))
 
-    def test_without_a_comparison_the_sender_probes_another_receiver(self):
-        flow = self.flow({}, age_ms=SLOW_AFTER_MS)
-        self.assertEqual((flow.probing, flow.next_tx), ({'A'}, {'A'}))
-        batches, ids = shape(16)
-        engine = scheduler()
-        engine.flow = flow
-        limited = engine.open_receivers(Snapshot(batches, (origin(ids), receiver('C', frozenset({0}))),
-                                                 (path('A', 'C', ids),)), frozenset())
-        self.assertEqual(limited.routes[0].session_limit, OPENING_BATCHES)
+    def test_only_a_clearly_faster_origin_serves_two_receivers(self):
+        rates = {('A', 'B'): 4 * MIB, ('B', 'C'): 2 * MIB}
+        self.assertEqual(self.flow(rates, origin='A').next_tx, {'A'})
+        self.assertEqual(self.flow({**rates, ('B', 'C'): 2 * MIB + 1}, origin='A').next_tx, frozenset())
+        self.assertEqual(self.flow(rates).next_tx, frozenset(), "a peer keeps its uplink for one receiver")
+        self.assertEqual(self.flow({}, origin='A').next_tx, frozenset(), "nothing measured yet")
+
+    def test_a_receiver_that_got_nothing_tries_a_second_sender(self):
+        def ended(source, delivered, at_ms):
+            return {'source_device_id': source, 'target_device_id': 'B', 'relay_profile': LINK,
+                    'delivered': delivered, 'lost': not delivered, 'ended_at_ms': at_ms}
+
+        lost, worked = ended('C', 0, 1), ended('D', 1, 2)
+        self.assertEqual(self.flow({}, closed=[lost]).free_slots('RX', 'B', 1, 1), 1)
+        self.assertEqual(self.flow({}, closed=[lost, worked]).free_slots('RX', 'B', 1, 1), 0)
+
+    def test_a_loss_on_another_profile_does_not_mark_the_pair(self):
+        def lost(link):
+            return {'source_device_id': 'A', 'target_device_id': 'C', 'relay_profile': link,
+                    'delivered': 0, 'lost': 1, 'ended_at_ms': 1}
+
+        self.assertEqual(self.flow({}, closed=[lost(LINK)]).broken, {('A', 'C')})
+        self.assertEqual(self.flow({}, closed=[lost('old-direct')]).broken, frozenset())
+
+    def test_an_origin_opens_a_second_session_while_no_peer_is_measured(self):
+        self.assertEqual(self.flow({('A', 'B'): MIB // 2}, origin='A').next_tx, {'A'})
+
+    def test_a_receiver_opens_for_a_free_origin_once_every_batch_is_seeded(self):
+        self.assertEqual(self.flow({}, seeded=1).next_rx, {'B'})
+        self.assertEqual(self.flow({}, seeded=0).next_rx, frozenset())
+        self.assertEqual(self.flow({}, seeded=1, origin='A').next_rx, frozenset(), "the origin already serves it")
