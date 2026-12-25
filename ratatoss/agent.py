@@ -1652,8 +1652,12 @@ class NodeAgent:
         elif state != "OPEN" and error == "CROC_RENDEZVOUS_UNREACHABLE":
             error = None
         if job["role"] == "TARGET":
-            proposal = (status.get("target") or {}).get("relay_proposal")
-            extra["relay_proposal"] = proposal if job["consent"] == "ACCEPT" and state == "OPEN" else None
+            target_status = status.get("target") or {}
+            proposal = target_status.get("relay_proposal")
+            visible = job["consent"] == "ACCEPT" and state == "OPEN"
+            extra["relay_proposal"] = proposal if visible else None
+            # One stable ID per invitation wave lets the UI notify exactly once (issue #179).
+            extra["relay_invitation_id"] = target_status.get("relay_invitation_id") if visible and proposal else None
             extra["offer_id"] = job["offer_id"]
             path_conflict = job["delivery_state"] == "PATH_CONFLICT"
             no_space = error == "NO_SPACE" and job["delivery_state"] in ("PLANNED", "PUBLISHING")
