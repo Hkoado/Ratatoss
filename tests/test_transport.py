@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -341,6 +342,134 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                     received.assert_awaited_once()
                     self.assertEqual(received.await_args.args[0], first)
                     self.assertEqual(destination.read_bytes(), self.payload)
+
+    @contextmanager
+    def timed_session(self, events, *, exit_at=None):
+        now = 0
+        output = _PayloadProgress(observe_tailcat=self.profile.transport != "relay",
+                                  observe_batches=True, started=now)
+        process = FakeChild(None)
+
+        async def advance_clock(_delay):
+            nonlocal now
+            now += 1
+
+        def child(argv, *, cwd, env, stdout, stderr):
+            def poll():
+                if event := events.get(now):
+                    event(cwd, output, now)
+                if now == exit_at:
+                    process.exit_code = 0
+                return process.exit_code
+
+            process.poll = poll
+            return process
+
+        with patch("ratatoss.transport.time", SimpleNamespace(monotonic=lambda: now, sleep=time.sleep)), \
+             patch("ratatoss.transport.asyncio.sleep", advance_clock), \
+             patch("ratatoss.transport._PayloadProgress", return_value=output), \
+             patch("ratatoss.transport.start_croc_child", side_effect=child), \
+             patch("ratatoss.transport.DIRECT_FIRST_BYTE_TIMEOUT", 3):
+            yield process
+
+    async def test_group_direct_receive_cuts_after_direct_without_first_byte(self):
+        self.profile = self.direct_profile()
+        items = ((self.batch, self.destination), (self.new_batch(), self.root / "second.bin"))
+        received = AsyncMock()
+
+        def direct(cwd, output, now):
+            batches = cwd / "batches"
+            batches.mkdir()
+            (batches / self.batch.filename).write_bytes(bytes(self.batch.size))
+            output.feed(b"Tailcat transport: path=direct family=v4", now)
+            output.feed(b"startup milestone transport-ready elapsed=5s", now)
+
+        def family_change(_cwd, output, now):
+            output.feed(b"Tailcat transport: path=direct family=v6", now)
+
+        with self.timed_session({5: direct, 7: family_change}) as process, \
+             self.assertLogs("ratatoss.transport", "WARNING") as logged, \
+             self.assertRaisesRegex(CrocError, "^DIRECT_PATH_LOST$") as failure:
+            await self.adapter().receive_batches(
+                items, "test-session-code", timeout=30, lease_deadline=40, on_received=received,
+            )
+
+        self.assertTrue(process.stopped)
+        self.assertEqual(failure.exception.process.stopped_monotonic, 8)
+        self.assertIn("stage=first_byte family=v6", logged.output[0])
+        self.assertIn("lost_after_ms=3000 loss_source=first_byte_timeout", logged.output[0])
+        received.assert_not_awaited()
+        self.assertTrue(all(not path.exists() for _, path in items))
+
+    async def test_first_byte_timeout_skips_tx_relay_non_policy_and_unopened_paths(self):
+        relay = self.profile
+        direct = self.direct_profile()
+        source = self.root / "source.bin"
+        source.write_bytes(self.payload)
+
+        for profile, role, path in (
+            (direct, "tx", b"direct"),
+            (relay, "rx", b"relay"),
+            (replace(direct, direct_only=False), "rx", b"direct"),
+            (direct, "rx", b"connecting"),
+        ):
+            with self.subTest(role=role, transport=profile.transport, direct_only=profile.direct_only, path=path):
+                self.profile = profile
+                batch = self.new_batch()
+
+                def report_path(_cwd, output, now):
+                    output.feed(b"Tailcat transport: path=" + path, now)
+
+                def finish(cwd, output, now):
+                    if role == "rx":
+                        (cwd / batch.filename).write_bytes(self.payload)
+                    output.feed(
+                        b"Tailcat transport summary: path=direct streams=8 setup=1s sent=20 received=20 "
+                        b"derp_data_bytes=0 relay_blocked_packets=0 direct_only=true", now,
+                    )
+
+                with self.timed_session({1: report_path, 9: finish}, exit_at=9):
+                    if role == "tx":
+                        result = await self.adapter().send(
+                            source, "test-session-code", batch=batch, timeout=20, lease_deadline=20,
+                        )
+                    else:
+                        result = await self.receive(self.adapter(), batch, timeout=20, lease=20)
+                        self.assertEqual(self.destination.read_bytes(), self.payload)
+                        self.destination.unlink()
+                self.assertEqual(result.stopped_monotonic, 9)
+
+    async def test_first_byte_disarms_clock_and_later_idle_timeout_preserves_checkpoint(self):
+        self.profile = self.direct_profile()
+        items = ((self.batch, self.destination), (self.new_batch(), self.root / "second.bin"))
+        received = AsyncMock()
+
+        def direct(_cwd, output, now):
+            output.feed(b"Tailcat transport: path=direct", now)
+
+        def first_byte(_cwd, output, now):
+            output.feed(b"startup milestone first-decrypted-data-byte elapsed=4s", now)
+
+        def complete(cwd, output, now):
+            batches = cwd / "batches"
+            batches.mkdir()
+            (batches / self.batch.filename).write_bytes(self.payload)
+            output.feed(
+                (f"Ratatoss RX batch: name={self.batch.filename} kind=lan elapsed_ns=100 "
+                 "direct_only=true derp_data_bytes=0").encode("ascii"), now,
+            )
+
+        with self.timed_session({2: direct, 4: first_byte, 9: complete}), \
+             self.assertRaisesRegex(CrocError, "^TRANSPORT_TIMEOUT$") as failure:
+            await self.adapter().receive_batches(
+                items, "test-session-code", timeout=20, lease_deadline=20, on_received=received,
+            )
+
+        self.assertEqual(failure.exception.process.stopped_monotonic, 19)
+        received.assert_awaited_once()
+        self.assertEqual(received.await_args.args[0], self.batch)
+        self.assertEqual(self.destination.read_bytes(), self.payload)
+        self.assertFalse(items[1][1].exists())
 
     async def test_group_direct_checkpoint_requires_policy_proof_before_terminal_failure(self):
         self.profile = self.direct_profile()

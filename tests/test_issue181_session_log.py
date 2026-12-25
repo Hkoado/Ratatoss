@@ -81,6 +81,7 @@ class SessionTraceTests(unittest.TestCase):
                           (20.0, PREFIX + b"Tailcat transport: direct path lost")])
         values = fields(trace.record("RX", "05ce29da", "DIRECT_PATH_LOST", 21_000))
         self.assertEqual((values["probe_ms"], values["lost_after_ms"]), ("2000", "17000"))
+        self.assertEqual(values["loss_source"], "croc")
 
     def test_family_and_relay_counters_when_croc_reports_them(self):
         output = _PayloadProgress(observe_progress=False, observe_tailcat=True, started=0)
