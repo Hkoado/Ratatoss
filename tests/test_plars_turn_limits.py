@@ -262,6 +262,30 @@ class SchedulingTests(unittest.TestCase):
         self.assertEqual(granted, selection.batch_ids, f'ETA={selection.finish_in_ms} ms')
 
 
+class BrokenPairTests(unittest.TestCase):
+    """A retry of a broken pair only uses what healthy pairs leave over."""
+
+    def targets(self, *, tx, links=2, most=None):
+        batches, ids = shape(2)
+        snapshot = Snapshot(
+            batches, (origin(ids, tx), receiver('B'), receiver('C', idle_ms=60_000)),
+            (path('A', 'B', ids, resources=('uplink',)), path('A', 'C', ids, resources=('uplink',))),
+            resources=(SharedResource('uplink', 100 * MIB),), link_slots=((LINK, links),),
+            starvation_ms=30_000, max_selections=most)
+        engine = scheduler()
+        engine.flow = flow_of({('A', 'B'): 8 * MIB}, broken=[('A', 'C')])
+        _, result = engine.yield_broken(snapshot)
+        return {item.target_id for item in result.selections}
+
+    def test_a_starved_broken_pair_does_not_take_the_last_slot(self):
+        self.assertEqual(self.targets(tx=(0,)), {'B'})
+        self.assertEqual(self.targets(tx=(0, 0), links=1), {'B'})
+        self.assertEqual(self.targets(tx=(0, 0), most=1), {'B'})
+
+    def test_a_broken_pair_is_retried_in_a_free_slot(self):
+        self.assertEqual(self.targets(tx=(0, 0)), {'B', 'C'})
+
+
 class CrossingTests(unittest.TestCase):
     """The origin sends a batch once when a proven peer can pass it on."""
 
@@ -346,7 +370,7 @@ class FlowTests(unittest.TestCase):
             [{'batch_id': batch, 'size_bytes': 8 * MIB} for batch in range(batches)]
             if 'job_batches' in sql else list(closed)))
         measured = {(source, target, 'direct'): {'goodput_bps': rate} for (source, target), rate in rates.items()}
-        return read_flow(registry, live, measured)
+        return read_flow(registry, live, measured, lambda *_pair: LINK)
 
     def test_next_session_opens_only_when_the_current_one_ends_soon(self):
         rate = {('A', 'B'): 8 * MIB}
@@ -383,6 +407,17 @@ class FlowTests(unittest.TestCase):
         lost, worked = ended('C', 0, 1), ended('D', 1, 2)
         self.assertEqual(self.flow({}, closed=[lost]).free_slots('RX', 'B', 1, 1), 1)
         self.assertEqual(self.flow({}, closed=[lost, worked]).free_slots('RX', 'B', 1, 1), 0)
+
+    def test_a_loss_on_another_profile_does_not_mark_the_pair(self):
+        def lost(link):
+            return {'source_device_id': 'A', 'target_device_id': 'C', 'relay_profile': link,
+                    'delivered': 0, 'lost': 1, 'ended_at_ms': 1}
+
+        self.assertEqual(self.flow({}, closed=[lost(LINK)]).broken, {('A', 'C')})
+        self.assertEqual(self.flow({}, closed=[lost('old-direct')]).broken, frozenset())
+
+    def test_an_origin_opens_a_second_session_while_no_peer_is_measured(self):
+        self.assertEqual(self.flow({('A', 'B'): MIB // 2}, origin='A').next_tx, {'A'})
 
     def test_a_receiver_opens_for_a_free_origin_once_every_batch_is_seeded(self):
         self.assertEqual(self.flow({}, seeded=1).next_rx, {'B'})

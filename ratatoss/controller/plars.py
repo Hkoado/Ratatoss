@@ -54,7 +54,7 @@ class PlarsScheduler:
         busy_rx, busy_tx, live_by_job = defaultdict(list), defaultdict(list), defaultdict(list)
         live_sessions = set()
         measured = self.measurements(registry) if self.policy.adaptive_sessions else {}
-        self.flow = (read_flow(registry, live_rows, measured, self.config.schedule.relay_links)
+        self.flow = (read_flow(registry, live_rows, measured, self.config.schedule.direct_link)
                      if self.policy.adaptive_sessions else None)
         for row in live_rows:
             live_by_job[row["job_id"]].append(row)
@@ -657,7 +657,11 @@ class PlarsScheduler:
         ))
 
     def yield_broken(self, snapshot):
-        """Select without broken pairs first. They serve receivers left with nothing."""
+        """Select without broken pairs first. They serve receivers left with nothing.
+
+        The second selection only gets what the first one left over, so a
+        retry never takes a slot, batch or bandwidth from a healthy pair.
+        """
         broken = {route.target_id for route in snapshot.routes if self.is_broken(route)}
         if not broken:
             return snapshot, select_assignments(snapshot)
@@ -671,7 +675,43 @@ class PlarsScheduler:
         probing = replace(snapshot, routes=tuple(
             route for route in snapshot.routes if route.target_id in idle or not self.is_broken(route)
         ))
-        return probing, select_assignments(probing)
+        extra = select_assignments(replace(
+            self.after(probing, result.selections),
+            routes=tuple(route for route in probing.routes if route.target_id in idle),
+        ))
+        return probing, SelectionRound(
+            (*result.selections, *extra.selections),
+            (*(item for item in result.waiting if item.target_id not in idle),
+             *(item for item in extra.waiting if item.target_id in idle)),
+            tuple(dict.fromkeys((*result.rejected, *extra.rejected))),
+        )
+
+    @staticmethod
+    def after(snapshot, selections):
+        """Return the snapshot as it stands once the selections are granted."""
+        paths = {(route.source_id, route.target_id, route.link): route.resources for route in snapshot.routes}
+        tx = {device.device_id: list(device.tx_slot_free_in_ms) for device in snapshot.devices}
+        rx = {device.device_id: list(device.rx_slot_free_in_ms) for device in snapshot.devices}
+        free = {resource.resource_id: resource.available_bps for resource in snapshot.resources}
+        links, leased = dict(snapshot.link_slots), set(snapshot.leased)
+        for item in selections:
+            for slots in (tx[item.source_id], rx[item.target_id]):
+                slots[slots.index(0)] = item.finish_in_ms
+            for key in paths[item.source_id, item.target_id, item.link]:
+                free[key] -= item.goodput_bps
+            if item.link:
+                links[item.link] -= 1
+            leased.update((item.target_id, batch_id) for batch_id in item.batch_ids or (item.batch_id,))
+        limit = snapshot.max_selections
+        return replace(
+            snapshot,
+            devices=tuple(replace(device, tx_slot_free_in_ms=tuple(tx[device.device_id]),
+                                  rx_slot_free_in_ms=tuple(rx[device.device_id])) for device in snapshot.devices),
+            resources=tuple(replace(resource, available_bps=free[resource.resource_id])
+                            for resource in snapshot.resources),
+            link_slots=tuple(links.items()), leased=frozenset(leased),
+            max_selections=None if limit is None else limit - len(selections),
+        )
 
     def keep_crossing(self, snapshot):
         """Leave to a proven peer what it holds or is receiving, so the origin sends it once.

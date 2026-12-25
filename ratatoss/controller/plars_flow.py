@@ -43,10 +43,13 @@ class Flow:
         return origin not in self.sending or origin in self.next_tx
 
 
-def broken_pairs(registry, relay_links) -> tuple[frozenset[tuple[str, str]], frozenset[str]]:
+def broken_pairs(registry, direct_link) -> tuple[frozenset[tuple[str, str]], frozenset[str]]:
     """Pairs whose last direct session delivered nothing because of its path.
 
     Also returns the receivers whose latest result, from any sender, was such a loss.
+
+    ``direct_link`` names the direct profile a pair uses now. Results on another
+    profile say nothing about it.
 
     A verified batch or a new connection epoch clears a pair. Running out of
     space, a lost permission or a wrong hash says nothing about the path.
@@ -66,17 +69,17 @@ def broken_pairs(registry, relay_links) -> tuple[frozenset[tuple[str, str]], fro
         "WHERE a.source_epoch = s.connection_epoch AND a.target_epoch = t.connection_epoch "
         "GROUP BY coalesce(a.session_id, a.assignment_id) ORDER BY ended_at_ms, sequence",
     ):
-        if row["relay_profile"] not in relay_links and (row["delivered"] or row["lost"]):
-            lost = not row["delivered"]
-            last[row["source_device_id"], row["target_device_id"]] = latest[row["target_device_id"]] = lost
+        pair = row["source_device_id"], row["target_device_id"]
+        if row["relay_profile"] == direct_link(*pair) and (row["delivered"] or row["lost"]):
+            last[pair] = latest[pair[1]] = not row["delivered"]
     return (frozenset(pair for pair, lost in last.items() if lost),
             frozenset(target for target, lost in latest.items() if lost))
 
 
-def read_flow(registry, live_rows, measured, relay_links=frozenset()) -> Flow:
+def read_flow(registry, live_rows, measured, direct_link) -> Flow:
     rates = {(source, target): row["goodput_bps"] for (source, target, kind), row in measured.items()
              if kind == "direct"}
-    broken, stuck = broken_pairs(registry, relay_links)
+    broken, stuck = broken_pairs(registry, direct_link)
 
     sizes = {job_id: {row["batch_id"]: row["size_bytes"] for row in registry.rows(
         "SELECT batch_id, size_bytes FROM job_batches WHERE job_id = ?", (job_id,),
@@ -115,7 +118,8 @@ def read_flow(registry, live_rows, measured, relay_links=frozenset()) -> Flow:
     )
     for origin in {job["origin"] for job in jobs} & sending:
         # A second session shares the uplink. It only pays when the origin is
-        # clearly faster than every peer that could forward instead.
+        # clearly faster than every peer that could forward instead. While no
+        # peer is measured the origin is the only proven sender, so it opens too.
         own = max((rate for (source, _), rate in rates.items() if source == origin), default=0)
         peers = max((rate for (source, _), rate in rates.items() if source != origin), default=0)
         if own and own >= SLOW_FACTOR * peers:
