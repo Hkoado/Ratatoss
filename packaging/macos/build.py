@@ -23,7 +23,7 @@ from ratatoss.transport import CROC_VERSION, DARWIN_ARM64_SHA256, DIRECT_ONLY_DA
 
 ARCHIVE_SHA256 = "b6a6da6c6a21bd5a3723003295cf232da281d3767687f5731725c6c4360e1015"
 # Matches the Apple Silicon binary produced by packaging/croc-direct/build.py.
-LINK_SHA256 = "edfa3910f1b806730983ad340bbdc5cfcd0df5f92c12b68d0322ba015033dbc6"
+LINK_SHA256 = "ea71a7ccb8ea8ecf1ad6d13547b7be71cc0920e44f1f5feaa2e392108c4c5a38"
 
 
 def digest(path):

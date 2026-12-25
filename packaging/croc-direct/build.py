@@ -54,9 +54,9 @@ LINK_TARGETS = {
 }
 # Reproducible ratatoss-link digests, last rebuilt for #189.
 PINNED_LINK_SHA256 = {
-    "windows-amd64": "a261e44ac949ba4963f30be0bc1967742e750f52ef5ec88bd613115e8e420c78",
-    "linux-amd64": "7d0e8cd5279a7c154a78a5821772f28a77321dba84ec1a4cddd2a871a3f3e92f",
-    "darwin-arm64": "edfa3910f1b806730983ad340bbdc5cfcd0df5f92c12b68d0322ba015033dbc6",
+    "windows-amd64": "e00702523c6b68889e4cd1d59775aafa8409f6d3afb64ac975482c17c8b62892",
+    "linux-amd64": "80bb5fcb9e82b5d4d8659fbb15423f2a7012586e8baf84673e8cee8af6196aa4",
+    "darwin-arm64": "ea71a7ccb8ea8ecf1ad6d13547b7be71cc0920e44f1f5feaa2e392108c4c5a38",
 }
 # Packages the patches touch. vet compiles their tests too.
 PATCHED_PACKAGES = ("./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")

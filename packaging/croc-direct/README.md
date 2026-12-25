@@ -30,9 +30,9 @@ Digest đã ghim của bản dựng hiện tại:
 | `windows-amd64/croc.exe` | `96f2b923e502a5a78b661c02f9e4e9345a3a7a5618c08b1d9afc9432982a99fb` | 24.088.576 |
 | `linux-amd64/croc` | `f0c5265e660fabe4e2f229cd03c2280e9c6fe50bc29fb13c4f7c56c83ad67e1f` | 24.006.780 |
 | `darwin-arm64/croc` | `ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5` | 22.224.866 |
-| `ratatoss-link/windows-amd64/ratatoss-link.exe` | `a261e44ac949ba4963f30be0bc1967742e750f52ef5ec88bd613115e8e420c78` | 20.653.568 |
-| `ratatoss-link/linux-amd64/ratatoss-link` | `7d0e8cd5279a7c154a78a5821772f28a77321dba84ec1a4cddd2a871a3f3e92f` | 20.615.292 |
-| `ratatoss-link/darwin-arm64/ratatoss-link` | `edfa3910f1b806730983ad340bbdc5cfcd0df5f92c12b68d0322ba015033dbc6` | 18.986.914 |
+| `ratatoss-link/windows-amd64/ratatoss-link.exe` | `e00702523c6b68889e4cd1d59775aafa8409f6d3afb64ac975482c17c8b62892` | 20.658.176 |
+| `ratatoss-link/linux-amd64/ratatoss-link` | `80bb5fcb9e82b5d4d8659fbb15423f2a7012586e8baf84673e8cee8af6196aa4` | 20.619.388 |
+| `ratatoss-link/darwin-arm64/ratatoss-link` | `ea71a7ccb8ea8ecf1ad6d13547b7be71cc0920e44f1f5feaa2e392108c4c5a38` | 18.987.026 |
 
 Khi đổi bản vá hoặc toolchain, cập nhật `PINNED_SHA256` trong `build.py` cùng digest tương ứng trong `transport.py`.
 

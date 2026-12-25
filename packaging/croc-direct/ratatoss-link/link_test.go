@@ -252,13 +252,16 @@ func TestForwardReconnectsAfterRestartAndClosesOnRevocation(t *testing.T) {
 }
 
 func TestProxyHalfClose(t *testing.T) {
-	for _, name := range []string{"reply", "stall"} {
+	for _, name := range []string{"reply", "slow reply", "stall"} {
 		t.Run(name, func(t *testing.T) {
 			client, inbound := tcpPair(t)
 			server, outbound := tcpPair(t)
 			window := 250 * time.Millisecond
-			if name == "reply" {
+			switch name {
+			case "reply":
 				window = 10 * time.Second
+			case "slow reply":
+				window = 2 * time.Second
 			}
 			done := make(chan struct{})
 			go func() {
@@ -271,6 +274,20 @@ func TestProxyHalfClose(t *testing.T) {
 			var data [1]byte
 			if _, err := server.Read(data[:]); err != io.EOF {
 				t.Fatal("FIN did not reach server")
+			}
+			if name == "slow reply" {
+				// Longer than the idle window in total, but never silent for it.
+				for range 6 {
+					time.Sleep(window / 4)
+					if _, err := server.Write([]byte("y")); err != nil {
+						t.Fatal("slow reply was cut while it made progress")
+					}
+					_ = client.SetReadDeadline(time.Now().Add(5 * time.Second))
+					if _, err := io.ReadFull(client, data[:]); err != nil || data[0] != 'y' {
+						t.Fatal("client did not receive the slow reply")
+					}
+				}
+				_ = server.CloseWrite()
 			}
 			if name == "reply" {
 				if _, err := server.Write([]byte("x")); err != nil {
@@ -308,7 +325,7 @@ func tcpPair(t *testing.T) (*net.TCPConn, *net.TCPConn) {
 	}
 	t.Cleanup(func() { _ = server.Close() })
 	for _, conn := range []*net.TCPConn{client, server} {
-		_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 	}
 	return client, server
 }

@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/schollz/croc/v11/internal/tailcat"
@@ -19,11 +20,11 @@ import (
 )
 
 const (
-	serverStartTimeout    = 30 * time.Second
-	tunnelDialTimeout     = 30 * time.Second
-	reachedDialTimeout    = 10 * time.Second
-	loopbackDialTimeout   = 10 * time.Second
-	proxyHalfCloseTimeout = 30 * time.Second
+	serverStartTimeout  = 30 * time.Second
+	tunnelDialTimeout   = 30 * time.Second
+	reachedDialTimeout  = 10 * time.Second
+	loopbackDialTimeout = 10 * time.Second
+	proxyHalfCloseIdle  = 2 * time.Minute
 )
 
 // portRefused is the text of gVisor's ErrConnectionRefused.
@@ -238,7 +239,7 @@ func (l *Link) serveInbound(conn net.Conn, port uint16) {
 	if err != nil {
 		return
 	}
-	proxy(conn, upstream, proxyHalfCloseTimeout)
+	proxy(conn, upstream, proxyHalfCloseIdle)
 }
 
 // Dial returns a loopback address that forwards each accepted connection to
@@ -363,7 +364,7 @@ func (s *dialSession) handle(local net.Conn, port uint16) {
 		return
 	}
 	defer s.untrack(remote)
-	proxy(local, remote, proxyHalfCloseTimeout)
+	proxy(local, remote, proxyHalfCloseIdle)
 }
 
 // dialTunnel dials through the current client and, once, through a fresh one.
@@ -451,15 +452,41 @@ func (s *dialSession) close() {
 
 type closeWriter interface{ CloseWrite() error }
 
-// proxy passes a clean half-close through and gives the other side time to
-// finish its response. An error or an expired drain window tears down both.
-func proxy(a, b net.Conn, halfCloseTimeout time.Duration) {
+// drainConn renews its deadlines on every read and write once the opposite
+// direction has finished, so a slow transfer goes on and a silent one ends.
+type drainConn struct {
+	net.Conn
+	draining *atomic.Bool
+	idle     time.Duration
+}
+
+func (c drainConn) Read(p []byte) (int, error) {
+	if c.draining.Load() {
+		_ = c.SetReadDeadline(time.Now().Add(c.idle))
+	}
+	return c.Conn.Read(p)
+}
+
+func (c drainConn) Write(p []byte) (int, error) {
+	if c.draining.Load() {
+		_ = c.SetWriteDeadline(time.Now().Add(c.idle))
+	}
+	return c.Conn.Write(p)
+}
+
+// proxy passes a clean half-close through and lets the other side finish its
+// response. An error, or no progress for halfCloseIdle, tears down both.
+func proxy(a, b net.Conn, halfCloseIdle time.Duration) {
 	var wg sync.WaitGroup
+	var draining atomic.Bool
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		if _, err := io.Copy(dst, src); err == nil {
+		_, err := io.Copy(drainConn{dst, &draining, halfCloseIdle}, drainConn{src, &draining, halfCloseIdle})
+		if err == nil {
 			if writer, ok := dst.(closeWriter); ok && writer.CloseWrite() == nil {
-				deadline := time.Now().Add(halfCloseTimeout)
+				draining.Store(true)
+				// Bound the read or write the other direction is already blocked in.
+				deadline := time.Now().Add(halfCloseIdle)
 				if dst.SetReadDeadline(deadline) == nil && src.SetWriteDeadline(deadline) == nil {
 					return
 				}
