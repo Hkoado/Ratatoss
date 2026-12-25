@@ -25,9 +25,9 @@ from pathlib import Path
 
 from .identity import DeviceIdentity, pin_derp_home_region
 
-LINK_VERSION = "1.0.0-ratatoss.1"
-# Reproducible build of packaging/croc-direct (cmd/ratatoss-link), first pinned for #98 PR 2.
-LINK_WINDOWS_X64_SHA256 = "3da1b27523e1c1df4f5b999b9298637a5f1ae478d4a683e4b04e48f03a94ad66"
+LINK_VERSION = "1.0.0-ratatoss.2"
+# Reproducible build of packaging/croc-direct (cmd/ratatoss-link), last rebuilt for #189.
+LINK_WINDOWS_X64_SHA256 = "e00702523c6b68889e4cd1d59775aafa8409f6d3afb64ac975482c17c8b62892"
 LINK_EXECUTABLE = "ratatoss-link.exe" if os.name == "nt" else "ratatoss-link"
 DERP_MAP_CACHE_NAME = "link-derpmap.json"
 DERP_MAP_URL = "https://tailcat.dev/derpmap.json"

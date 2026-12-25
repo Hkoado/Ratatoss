@@ -161,7 +161,10 @@ def node_port():
 
 def serve(fd):
     settings = NodeSettings.load()
-    configure_file_log(settings.data_dir)
+    try:
+        configure_file_log(settings.data_dir)
+    except OSError:
+        pass  # Logs only help diagnosis. An unsafe or unwritable folder must not stop the Node.
     executables = bundled_executables()
     try:
         if not executables:
