@@ -411,7 +411,7 @@ def decide_offer(registry: Registry, schedule: FixedSchedule, profiles: Mapping[
             proposal = relay_proposal(registry, schedule, profiles, job_id, device_id)
             profile = proposal["relay_profile"] if proposal is not None else min(relays)
             registry.db.execute("INSERT INTO advance_relay_consents VALUES (?, ?)", (offer_id, profile))
-        _audit_relay(registry, job_id, device_id, "RELAY_CONSENT_ADVANCE")
+            _audit_relay(registry, job_id, device_id, "RELAY_CONSENT_ADVANCE")
     return result
 
 

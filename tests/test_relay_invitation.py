@@ -142,6 +142,13 @@ class RelayInvitationTests(ControllerFixture):
                 (self.target,),
             ))
 
+    def test_choice_without_a_usable_relay_records_no_consent(self):
+        self.fixed = replace(self.fixed, relay_routes={}, fallbacks={})
+        self.start(advance=True)
+        with self.transaction() as registry:
+            self.assertEqual(registry.rows("SELECT * FROM advance_relay_consents"), [])
+            self.assertEqual(registry.rows("SELECT 1 FROM audit WHERE result_code = 'RELAY_CONSENT_ADVANCE'"), [])
+
     def test_changed_profile_requires_confirmation_even_after_auto_activation(self):
         job = self.start(advance=True)
         self.now += 60_000

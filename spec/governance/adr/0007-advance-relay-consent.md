@@ -8,7 +8,7 @@ Mục tiêu là giảm thời gian đến khi mọi đích xác minh xong tệp.
 
 ## Quyết định
 
-1. Khi chấp nhận offer, đích có thể chọn **Nếu không nối thẳng được thì tự chuyển sang relay**. Tùy chọn mặc định tắt. UI cho biết dữ liệu relay đi qua máy chủ của bên thứ ba.
+1. Khi chấp nhận offer, đích có thể chọn **Nếu 1 phút chưa nhận thêm được dữ liệu thì tự chuyển sang relay**. Tùy chọn mặc định tắt. UI cho biết dữ liệu relay đi qua máy chủ của bên thứ ba.
 2. Khi có relay đủ quyền chở phần còn thiếu, đích chưa đồng ý trước được mời sau khoảng 30 giây không có batch mới được xác minh, tính từ lúc chấp nhận hoặc từ batch mới nhất. Nếu hết đường trực tiếp, lời mời mở ngay. Đích này phải tự xác nhận qua nút chuyển đường truyền.
 3. Với đồng ý trước còn hiệu lực, controller cho phép relay tương ứng sau khoảng 60 giây không có batch mới được xác minh, không cần mở lời mời. Mỗi đồng ý gắn với một job, offer, đích và mã profile cụ thể. Controller lưu đồng ý qua lần khởi động lại và ghi sự kiện audit khi đích đồng ý trước và khi quyền được kích hoạt. Mất quyền hoặc đổi profile làm đồng ý trước hết hiệu lực. Khi đủ điều kiện mời lại, đích xác nhận profile hiện hành.
 4. Controller tiếp tục thử đường trực tiếp và chỉ dùng relay cho batch còn thiếu. Phiên trực tiếp đang chạy vẫn có thể hoàn tất. Thời điểm mở phiên hoặc byte chưa xác minh chưa tính là tiến độ batch. Vì vậy lời mời 30 giây có thể xuất hiện khi phiên trực tiếp vẫn truyền hoặc vừa bắt đầu.
