@@ -60,9 +60,13 @@ class Device:
     is_origin: bool = False
     eta_ms: int = 0
     verify_ms: int = 0
-    # Time this target has been missing batches without a grant, tracked by
-    # the caller across rounds. Compared with Snapshot.starvation_ms.
+    # Time since this target last gained a batch, or since it accepted, tracked
+    # by the caller across rounds. Compared with Snapshot.starvation_ms.
     idle_ms: int = 0
+    # Age of a failed session after which no other target had its turn yet.
+    # None once another target was served or this one gained a batch.
+    failed_ago_ms: int | None = None
+    reach: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -85,6 +89,9 @@ class Route:
     # The controller can carry the contiguous missing run in one session on
     # this route. Options then rank, and grants reserve, the whole run.
     session_runs: bool = False
+    # The most batches one session may carry here, so a waiting receiver gets
+    # its turn at the end of it. None keeps only the technical limit.
+    session_limit: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,6 +114,9 @@ class Snapshot:
     ``starvation_ms`` keeps a slow target progressing under any target order:
     a target whose ``idle_ms`` reached it is visited before the others, the
     longest idle first. None disables the rule.
+
+    ``opening_batches`` is the size of the first short run each target gets.
+    None keeps the plain order.
     """
 
     batches: tuple[Batch, ...]
@@ -122,6 +132,7 @@ class Snapshot:
     starvation_ms: int | None = None
     link_slots: tuple[tuple[str, int], ...] = ()
     max_selections: int | None = None
+    opening_batches: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -164,6 +175,19 @@ class SelectionRound:
 
 
 @dataclass(frozen=True, slots=True)
+class _Span:
+    """A run one session can carry, with its payload and repeated batches.
+
+    ``rank`` holds the sessions and payload of all contiguous batches when
+    the run is only a turn of them.
+    """
+    run: range
+    size: int
+    repeated: int = 0
+    rank: tuple[int, int] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class _Option:
     source_id: str
     batch_id: int
@@ -173,6 +197,8 @@ class _Option:
     goodput_bps: int
     wan_bytes: int
     origin_bytes: int
+    # Batches of a limited run that a forwarder already holds or is receiving.
+    repeated: int
     route: Route
     batch_ids: range
     size: int
@@ -202,7 +228,9 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     choice.
 
     Starved targets are ordered by the longest ``idle_ms`` first, then by
-    ``target_order`` and device ID.
+    ``target_order`` and device ID. A starved target with ``failed_ago_ms``
+    lets the other starved targets go first, and those that failed take turns
+    by the oldest failure.
 
     With ``seed_first``, each starved target first takes its first regular
     pass, so seeding cannot claim the origin before a target past the
@@ -226,6 +254,17 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     session per batch of the same run, so options compare the same data.
     Seeding still offers single batches, so the origin spreads distinct
     batches to forwarders.
+
+    ``session_limit`` caps that run. The capped route still ranks as all the
+    sessions its contiguous batches need, so it compares the same data as an
+    uncapped route. A capped run starts at its batch, seeding
+    on such a route offers whole runs of unseeded batches, and equally good
+    runs to a target that may forward prefer batches its peers do not have.
+
+    With ``opening_batches`` a target missing at most that many goes first.
+    On a capped route a target without batches opens at the end of the file
+    once another one has some, so what it still misses stays one contiguous
+    run. Targets that can forward to more others (``reach``) go before the rest.
 
     Routes that offered a target no option when last considered are listed
     in ``rejected`` with NO_BANDWIDTH or LEASE_BUDGET. A target without any
@@ -251,12 +290,30 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
     def starved(device: Device) -> bool:
         return starvation is not None and device.idle_ms >= starvation
 
-    # Starved targets go first, the longest idle leading; then target order.
+    # A target about to finish goes first, then the one that can forward to
+    # most others. Starved targets follow, the longest idle leading.
+    opening = snapshot.opening_batches
+
+    def finishing(device: Device) -> bool:
+        missing = len(sizes) - len(device.verified_batches | {
+            batch_id for target_id, batch_id in snapshot.leased if target_id == device.device_id})
+        return opening is not None and 0 < missing <= opening
+
+    def from_end(target: Device) -> bool:
+        """A later target opens at the end of the file, so the rest stays one run."""
+        return opening is not None and not target.verified_batches and any(
+            device.verified_batches or any(target_id == device.device_id for target_id, _ in reserved)
+            for device in devices.values() if not device.is_origin and device.device_id != target.device_id)
+
     targets = sorted(
         (device for device in devices.values()
          if device.is_target and device.online and device.reconciled and device.rx_slot_free_in_ms),
         key=lambda device: (
+            not finishing(device),
+            -device.reach,
             not starved(device),
+            starved(device) and device.failed_ago_ms is not None,
+            -(device.failed_ago_ms or 0) if starved(device) else 0,
             -device.idle_ms if starved(device) else 0,
             sign * device.eta_ms,
             device.device_id,
@@ -277,6 +334,18 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
             if batch_id not in target.verified_batches
             and (target.device_id, batch_id) not in reserved
         )
+
+    def held_by_peers(target: Device) -> frozenset[int]:
+        """Batches that repeat work when the origin sends them to this forwarder."""
+        if not target.can_transmit or not any(
+            route.session_limit is not None and route.target_id == target.device_id for route in snapshot.routes
+        ):
+            return frozenset()
+        held = {batch_id for device in devices.values()
+                if not device.is_origin and device.device_id != target.device_id
+                for batch_id in device.verified_batches}
+        held.update(batch_id for target_id, batch_id in reserved if target_id != target.device_id)
+        return frozenset(held)
 
     def grant(choice: _Option, target: Device) -> None:
         _reserve(choice, target.device_id, rx_slots, tx_slots, available, link_slots)
@@ -313,7 +382,7 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
             return False
         options = list(_options(target, missing, sources, sizes, routes, available,
                                 rx_slots, tx_slots, limits, link_slots, rejected,
-                                runs=target.device_id in session_targets))
+                                runs=target.device_id in session_targets, held=held_by_peers(target)))
         if not options:
             if target.device_id not in granted:
                 reasons = {reason for (_, target_id), reason in rejected.items()
@@ -322,7 +391,7 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
                     (reason for reason in (WAIT_FOR_SLOT, LEASE_BUDGET) if reason in reasons), NO_CANDIDATE,
                 )
             return False
-        choice = _choose(options, snapshot.tolerance_ms)
+        choice = _choose(options, snapshot.tolerance_ms, from_end(target))
         if choice.wait_ms:
             held = choice
             immediate = [
@@ -375,16 +444,18 @@ def select_assignments(snapshot: Snapshot) -> SelectionRound:
                     continue
                 missing = [batch_id for batch_id in missing_for(target)
                            if batch_id not in seeded and forwards(target, batch_id)]
+                limited = any(route.session_runs and route.session_limit is not None for origin in origins
+                              for route in routes.get((origin.device_id, target.device_id), ()))
                 options = [
-                    option for option in _options(target, missing, origins, sizes, routes,
-                                                  available, rx_slots, tx_slots, limits, link_slots, None)
+                    option for option in _options(target, missing, origins, sizes, routes, available,
+                                                  rx_slots, tx_slots, limits, link_slots, None, runs=limited)
                     if not option.wait_ms
                 ]
                 if not options:
                     continue
-                choice = _choose(options, snapshot.tolerance_ms)
+                choice = _choose(options, snapshot.tolerance_ms, from_end(target))
                 grant(choice, target)
-                seeded.add(choice.batch_id)
+                seeded.update(choice.batch_ids)
                 progress = True
 
     progress = True
@@ -408,7 +479,8 @@ def _options(target: Device, missing: list[int], sources: list[Device], sizes: d
              routes: dict[tuple[str, str], list[Route]], available: dict[str, int],
              rx_slots: dict[str, list[int]], tx_slots: dict[str, list[int]],
              limits: tuple[int | None, int], link_slots: dict[str, int],
-             rejected: dict[tuple[str, str], str] | None, *, runs: bool = False) -> Iterable[_Option]:
+             rejected: dict[tuple[str, str], str] | None, *, runs: bool = False,
+             held: frozenset[int] = frozenset()) -> Iterable[_Option]:
     """Yield the usable options and record, per route, why none was usable.
 
     With ``runs`` the target has a route that carries session runs, so every
@@ -420,7 +492,7 @@ def _options(target: Device, missing: list[int], sources: list[Device], sizes: d
         reason = None
         found = False
         for route in routes.get((source.device_id, target.device_id), ()):
-            spans = _spans(missing, source, route, sizes) if runs else {}
+            spans = _spans(missing, target, source, route, sizes, available, held) if runs else {}
             for batch_id in missing:
                 if batch_id not in source.verified_batches:
                     continue
@@ -440,35 +512,50 @@ def _options(target: Device, missing: list[int], sources: list[Device], sizes: d
                 rejected[key] = reason
 
 
-def _spans(missing: list[int], source: Device, route: Route,
-           sizes: dict[int, int]) -> dict[int, tuple[range, int]]:
-    """Map each batch the route can carry to its contiguous run and payload.
+def _spans(missing: list[int], target: Device, source: Device, route: Route, sizes: dict[int, int],
+           available: dict[str, int], held: frozenset[int]) -> dict[int, _Span]:
+    """Map each batch the route can carry to its contiguous run.
 
     ``missing`` is sorted. One pass with running totals keeps this linear in
-    the batch count, and batches of one run share its range.
+    the batch count, and batches of one run share its range. A batch that does
+    not fit the lease on its own ends a run, as it does in the controller.
     """
+    _, budget_rate = route_rates(route, available)
+    if budget_rate <= 0:
+        return {}
+    verify_ms = target.verify_ms if route.verify_ms is None else route.verify_ms
+    fitting = {size for size in set(sizes.values()) if route_fits(route, size, budget_rate, verify_ms)}
     carried = [batch_id for batch_id in missing if batch_id in source.verified_batches and (
         route.eligible_batches is None or batch_id in route.eligible_batches
-    )]
-    spans: dict[int, tuple[range, int]] = {}
+    ) and sizes[batch_id] in fitting]
+    held = held if source.is_origin else frozenset()
+    limit = MAX_SESSION_BATCHES if route.session_limit is None else min(route.session_limit, MAX_SESSION_BATCHES)
+    spans: dict[int, _Span] = {}
     start = 0
     while start < len(carried):
         end = start
         while end + 1 < len(carried) and carried[end + 1] == carried[end] + 1:
             end += 1
         block = carried[start:end + 1]
-        totals = [0]
+        totals, repeats = [0], [0]
         for batch_id in block:
             totals.append(totals[-1] + sizes[batch_id])
-        if len(block) <= MAX_SESSION_BATCHES:
-            span = (range(block[0], block[-1] + 1), totals[-1])
+            repeats.append(repeats[-1] + (batch_id in held))
+        if len(block) <= limit:
+            span = _Span(range(block[0], block[-1] + 1), totals[-1], repeats[-1])
             spans.update(dict.fromkeys(block, span))
         else:
-            # Same window as the controller: back toward the start, then on.
+            # Same window as the controller: back toward the start, then on. A
+            # turn limit goes on from the batch, so runs can differ per target.
             for index, batch_id in enumerate(block):
-                first = max(0, index - MAX_SESSION_BATCHES + 1)
-                last = min(len(block) - 1, first + MAX_SESSION_BATCHES - 1)
-                spans[batch_id] = (range(block[first], block[last] + 1), totals[last + 1] - totals[first])
+                first = (max(0, index - limit + 1) if route.session_limit is None
+                         else min(index, len(block) - limit))
+                last = min(len(block) - 1, first + limit - 1)
+                run = range(block[first], block[last] + 1), totals[last + 1] - totals[first]
+                spans[batch_id] = _Span(
+                    *run, repeats[last + 1] - repeats[first],
+                    rank=None if route.session_limit is None else (-(-len(block) // limit), totals[-1]),
+                )
         start = end + 1
     return spans
 
@@ -476,7 +563,7 @@ def _spans(missing: list[int], source: Device, route: Route,
 def _option(target: Device, source: Device, route: Route, batch_id: int, size: int,
             available: dict[str, int], rx_slots: dict[str, list[int]],
             tx_slots: dict[str, list[int]], limits: tuple[int | None, int],
-            link_slots: dict[str, int], *, span: tuple[range, int] | None = None,
+            link_slots: dict[str, int], *, span: _Span | None = None,
             carries: bool = False) -> _Option | str:
     """Return the option, or the reason it is not usable.
 
@@ -500,13 +587,15 @@ def _option(target: Device, source: Device, route: Route, batch_id: int, size: i
         return LEASE_BUDGET
     if budget_ms is not None and work_ms + verify_ms + margin_ms > budget_ms:
         return LEASE_BUDGET
-    run, run_size = span if span is not None else (range(batch_id, batch_id + 1), size)
-    granted, payload = (run, run_size) if carries else (range(batch_id, batch_id + 1), size)
+    span = span or _Span(range(batch_id, batch_id + 1), size)
+    granted, payload = (span.run, span.size) if carries else (range(batch_id, batch_id + 1), size)
     wait = max(min(rx_slots[target.device_id]), min(tx_slots[source.device_id]))
     transfer_end = wait + route.setup_ms + _transfer_ms(payload, goodput)
     finish = transfer_end + verify_ms
-    sessions = 1 if carries else len(run)
-    rank_ms = wait + sessions * route.setup_ms + _transfer_ms(run_size, goodput) + verify_ms
+    sessions, rank_size = span.rank or (1, span.size)
+    if not carries:
+        sessions = len(span.run)
+    rank_ms = wait + sessions * route.setup_ms + _transfer_ms(rank_size, goodput) + verify_ms
     return _Option(
         source_id=source.device_id,
         batch_id=batch_id,
@@ -516,11 +605,12 @@ def _option(target: Device, source: Device, route: Route, batch_id: int, size: i
         goodput_bps=max(goodput, budget_rate),
         wan_bytes=payload if route.wan else 0,
         origin_bytes=payload if source.is_origin else 0,
+        repeated=span.repeated,
         route=route,
         batch_ids=granted,
         size=payload,
         rate_bps=goodput,
-        rank=(rank_ms, run_size if route.wan else 0, run_size if source.is_origin else 0),
+        rank=(rank_ms, rank_size if route.wan else 0, rank_size if source.is_origin else 0),
     )
 
 
@@ -548,7 +638,7 @@ def _delays(held: _Option, grant: _Option, target: Device, held_source: Device,
     _reserve(grant, target.device_id, rx, tx, budget, slots)
     after = _option(target, held_source, held.route,
                     held.batch_id, sizes[held.batch_id], budget, rx, tx, limits, slots,
-                    span=(held.batch_ids, held.size), carries=True)
+                    span=_Span(held.batch_ids, held.size), carries=True)
     return isinstance(after, str) or after.finish_ms > held.finish_ms
 
 
@@ -568,11 +658,13 @@ def _reserve(option: _Option, target_id: str, rx_slots: dict[str, list[int]],
         link_slots[option.route.link] -= 1
 
 
-def _choose(options: list[_Option], tolerance_ms: int) -> _Option:
+def _choose(options: list[_Option], tolerance_ms: int, from_end: bool = False) -> _Option:
     earliest = min(option.rank[0] for option in options)
     tied = (option for option in options if option.rank[0] <= earliest + tolerance_ms)
     return min(tied, key=lambda option: (
-        option.rank[1], option.rank[2], option.batch_id, option.source_id, option.route.link,
+        option.rank[1], option.rank[2], option.repeated,
+        -option.batch_id if from_end and option.route.session_limit is not None else option.batch_id,
+        option.source_id, option.route.link,
     ))
 
 
@@ -631,6 +723,9 @@ def _validate(snapshot: Snapshot) -> None:
         _integer("eta_ms", device.eta_ms, 0)
         _integer("verify_ms", device.verify_ms, 0)
         _integer("idle_ms", device.idle_ms, 0)
+        if device.failed_ago_ms is not None:
+            _integer("failed_ago_ms", device.failed_ago_ms, 0)
+        _integer("reach", device.reach, 0)
         for name in ("rx_slot_free_in_ms", "tx_slot_free_in_ms"):
             slots = getattr(device, name)
             if not isinstance(slots, tuple):
@@ -656,6 +751,8 @@ def _validate(snapshot: Snapshot) -> None:
     for link, count in link_slots.items():
         _identifier("link", link)
         _integer("link slots", count, 0)
+    if snapshot.opening_batches is not None:
+        _integer("opening_batches", snapshot.opening_batches, 1)
     if snapshot.max_selections is not None:
         _integer("max_selections", snapshot.max_selections, 0)
 
@@ -676,6 +773,8 @@ def _validate(snapshot: Snapshot) -> None:
             raise ValueError("wan must be a boolean")
         if type(route.session_runs) is not bool:
             raise ValueError("session_runs must be a boolean")
+        if route.session_limit is not None:
+            _integer("session_limit", route.session_limit, 1)
         if not isinstance(route.resources, tuple) or not set(route.resources) <= resource_ids:
             raise ValueError(f"Route {route.source_id} -> {route.target_id} uses an unknown resource")
         if len(set(route.resources)) != len(route.resources):

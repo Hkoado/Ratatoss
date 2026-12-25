@@ -27,6 +27,9 @@ from .transport import direct_only_sha256, sha256_file
 
 LOGGER = logging.getLogger(__name__)
 BATCH_SIZE = 8 * 1024**2
+# One session transfers per direction. The controller fills the second slot only
+# to open the next session early or to continue beside a slow device (#180).
+SESSION_SLOTS = 2
 CONTROLLER_IDLE_S = 8
 # Conservative planning inputs, not telemetry or goodput measurements.
 LINK_BUDGET = LinkBudget(1_000_000, 30_000, 5_000, 10_000, 180_000)
@@ -257,7 +260,7 @@ class PairedNode:
         return (self.source, *self.targets.values())
 
     def free_slots(self, role):
-        return max(0, 1 - sum(worker.role == role for agent in self.agents() for worker in agent.workers.values()))
+        return max(0, SESSION_SLOTS - sum(worker.role == role for agent in self.agents() for worker in agent.workers.values()))
 
     def _db(self):
         return closing(open_database(self.store.root / NODE_DATABASE_NAME, "node"))
@@ -641,6 +644,7 @@ class PairedNode:
                     "device_id": self.pairing.identity.device_id, "identity_code": self.pairing.identity.identity_code,
                     "display_name": self.display_name(), "controller": "local",
                     "error": DerpUnavailable.code if active & self.derp_blocked_peers else self.controller_error,
-                    "rx_slots": 1, "tx_slots": 1, "rx_active": 1 - self.free_slots("RX"),
-                    "tx_active": 1 - self.free_slots("TX"), "links": sorted(self.budgets)},
+                    "rx_slots": SESSION_SLOTS, "tx_slots": SESSION_SLOTS,
+                    "rx_active": SESSION_SLOTS - self.free_slots("RX"),
+                    "tx_active": SESSION_SLOTS - self.free_slots("TX"), "links": sorted(self.budgets)},
                 "pairs": pair_view["pairs"], "offers": offers, "jobs": views}

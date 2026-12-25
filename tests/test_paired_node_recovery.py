@@ -8,7 +8,7 @@ from ratatoss.agent import Worker
 from ratatoss.controller import connections, leases, schedule
 from ratatoss.controller.registry import HEARTBEAT_TIMEOUT_MS, OFFER_TTL_MS, RegistryError
 from ratatoss.controller_client import ControllerError, ControllerUnavailable, Response
-from ratatoss.paired_node import PairedNode
+from ratatoss.paired_node import SESSION_SLOTS, PairedNode
 from ratatoss.store import NodeStore
 from test_control_state import ControllerFixture, new_id
 from test_node_agent import BUDGET
@@ -57,7 +57,7 @@ class PairedNodeRecoveryTests(ControllerFixture):
             with patch.object(agent.client, "prepare", side_effect=ControllerUnavailable):
                 await self.node._run_target(job)
                 self.assertFalse(agent.online)
-                self.assertEqual(self.node.source._free("TX"), 0)
+                self.assertEqual(self.node.source._free("TX"), SESSION_SLOTS - 1)
                 now = 200.0
                 running = Worker(new_id(), "RX", job_id, 0, "direct", lease_deadline=now)
                 release = asyncio.Event()
@@ -65,7 +65,7 @@ class PairedNodeRecoveryTests(ControllerFixture):
                 running.task = asyncio.create_task(release.wait())
                 try:
                     await self.node._run_target(job)
-                    self.assertEqual(self.node.source._free("TX"), 1)
+                    self.assertEqual(self.node.source._free("TX"), SESSION_SLOTS)
                     self.assertIs(agent.workers[running.assignment_id], running)
                     self.assertFalse(running.task.done())
                 finally:
@@ -96,10 +96,10 @@ class PairedNodeRecoveryTests(ControllerFixture):
             with patch.object(agent.client, "prepare", side_effect=ControllerUnavailable):
                 now = 129.0
                 await self.node._run_target(job)
-                self.assertEqual(self.node.source._free("TX"), 0)
+                self.assertEqual(self.node.source._free("TX"), SESSION_SLOTS - 1)
                 now = 130.0
                 await self.node._run_target(job)
-                self.assertEqual(self.node.source._free("TX"), 1)
+                self.assertEqual(self.node.source._free("TX"), SESSION_SLOTS)
                 self.assertNotIn(worker.assignment_id, agent.workers)
 
         asyncio.run(run())
@@ -150,17 +150,16 @@ class PairedNodeRecoveryTests(ControllerFixture):
         issued_jobs = set()
         profiles = {"relay": self.profile}
         with self.transaction() as registry:
-            # With one RX slot, complete the first batch before issuing the next.
             for _ in jobs:
                 issued = schedule.issue_assignments(registry, self.schedule, profiles)
                 if not issued:
                     break
-                assignment, = issued
-                issued_jobs.add(registry.row(
-                    "SELECT job_id FROM assignments WHERE assignment_id = ?", (assignment,),
-                )[0])
-                leases.ready(registry, self.target, assignment, self.codes, profiles)
-                leases.ack(registry, self.target, assignment, self.manifest.batches[0].sha256)
+                for assignment in issued:
+                    issued_jobs.add(registry.row(
+                        "SELECT job_id FROM assignments WHERE assignment_id = ?", (assignment,),
+                    )[0])
+                    leases.ready(registry, self.target, assignment, self.codes, profiles)
+                    leases.ack(registry, self.target, assignment, self.manifest.batches[0].sha256)
                 self.connect(registry, self.target, slots=1)
         self.assertEqual(issued_jobs, {job["job_id"] for job in jobs})
 
