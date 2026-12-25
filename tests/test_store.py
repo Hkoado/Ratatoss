@@ -5,10 +5,10 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import patch
@@ -61,9 +61,7 @@ raise AssertionError('Crash point was not reached')
 
 class NodeStoreTests(unittest.TestCase):
     def setUp(self):
-        self.root = Path(__file__).resolve().parent / f".tmp-store-{uuid4().hex}"
-        self.root.mkdir()
-        self.addCleanup(shutil.rmtree, self.root)
+        self.root = Path(self.enterContext(TemporaryDirectory())).resolve()
         self.data = self.root / "node"
         self.source = self.root / "sample.bin"
         self.source.write_bytes(b"abcdefghij")
@@ -598,13 +596,15 @@ class NodeStoreTests(unittest.TestCase):
             ack = store.pending_events(self.job_id)[0]
             store.mark_event_sent(self.job_id, ack["request_key"])
         with closing(sqlite3.connect(self.data / NODE_DATABASE_NAME)) as db, db:
+            db.execute("ALTER TABLE local_jobs DROP COLUMN advance_relay")
             db.execute("ALTER TABLE outbox DROP COLUMN sent_boot_id")
             db.execute("DROP TABLE pair_tokens")
             db.execute("DROP TABLE pairs")
             db.execute("PRAGMA user_version = 1")
 
         with NodeStore(self.data) as store:
-            self.assertEqual(self.rows("PRAGMA user_version"), [(4,)])
+            self.assertEqual(self.rows("PRAGMA user_version"), [(5,)])
+            self.assertEqual(self.rows("SELECT advance_relay FROM local_jobs"), [(0,)])
             self.assertEqual(self.rows("SELECT name FROM sqlite_schema WHERE name = 'pairs'"), [("pairs",)])
             snapshot, retained = store.pending_events(self.job_id)
             self.assertEqual(snapshot["event_kind"], "RECONCILE")

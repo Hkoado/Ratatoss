@@ -232,8 +232,10 @@ class ControlStateTests(ControllerFixture):
                 self.connect(registry, device)
                 self.reconcile(registry, device, job, [0] if device == self.source else [])
             self.assertIsNone(proposal())
-            self.assert_status(409, schedule.confirm_relay, *args, self.target,
-                               job["offers"][0]["offer_id"], "relay")
+            schedule.sync_relay_invitations(*args)
+            target = schedule.with_relay_state(*args, registry.job_status(self.target, job["job_id"]))["target"]
+            self.assertEqual(target["relay_proposal"]["reason"], "NO_PROGRESS")
+            self.assertFalse(target["relay_proposal"]["confirmed"])
             self.assertEqual(len(schedule.issue_assignments(*args)), 1)
 
     def test_one_direct_path_unavailable_failure_offers_relay_and_requires_confirmation(self):
