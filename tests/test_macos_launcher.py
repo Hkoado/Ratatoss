@@ -50,6 +50,41 @@ class MacNodeFileLogTests(unittest.TestCase):
             handler.flush()
         return self.log_path().read_text(encoding="utf-8")
 
+    def serve(self, server):
+        with socket.socket() as listener, \
+                patch.dict(os.environ, {"RATATOSS_NODE_DATA_DIR": str(self.data_dir)}), \
+                patch.object(self.launcher, "bundled_executables", return_value={}), \
+                patch.object(self.launcher.uvicorn, "Server", server):
+            listener.bind(("127.0.0.1", 0))
+            return self.launcher.serve(os.dup(listener.fileno()))
+
+    def test_node_still_starts_when_its_log_cannot_be_written(self):
+        served = []
+
+        class FakeServer:
+            started = True
+
+            def __init__(self, config):
+                pass
+
+            def run(self, sockets):
+                served.append(len(sockets))
+                logging.getLogger("ratatoss.agent").warning("still running")
+
+        logs = self.log_path().parent
+
+        def shared():
+            logs.mkdir()
+            logs.chmod(0o755)
+
+        for name, prepare in (("shared directory", shared), ("plain file", logs.touch)):
+            with self.subTest(name):
+                prepare()
+                self.assertEqual(self.serve(FakeServer), 0)
+                self.assertEqual(served.pop(), 1)
+                self.assertFalse(self.log_path().exists(), "a refused directory must stay unused")
+                logs.rmdir() if logs.is_dir() else logs.unlink()
+
     def test_detached_node_writes_its_log_records_to_the_data_directory(self):
         test = self
 
@@ -64,12 +99,7 @@ class MacNodeFileLogTests(unittest.TestCase):
                 logging.getLogger("ratatoss.agent").warning(
                     "TX batch %d stopped: reason=%s", 3, "DIRECT_PATH_UNAVAILABLE")
 
-        with socket.socket() as listener, \
-                patch.dict(os.environ, {"RATATOSS_NODE_DATA_DIR": str(self.data_dir)}), \
-                patch.object(self.launcher, "bundled_executables", return_value={}), \
-                patch.object(self.launcher.uvicorn, "Server", FakeServer):
-            listener.bind(("127.0.0.1", 0))
-            self.assertEqual(self.launcher.serve(os.dup(listener.fileno())), 0)
+        self.assertEqual(self.serve(FakeServer), 0)
 
         self.assertIn("WARNING ratatoss.agent TX batch 3 stopped: reason=DIRECT_PATH_UNAVAILABLE",
                       self.read_log())
