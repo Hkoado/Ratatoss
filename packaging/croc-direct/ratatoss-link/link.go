@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/netip"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,11 +19,15 @@ import (
 )
 
 const (
-	serverStartTimeout  = 30 * time.Second
-	tunnelDialTimeout   = 30 * time.Second
-	reachedDialTimeout  = 10 * time.Second
-	loopbackDialTimeout = 10 * time.Second
+	serverStartTimeout    = 30 * time.Second
+	tunnelDialTimeout     = 30 * time.Second
+	reachedDialTimeout    = 10 * time.Second
+	loopbackDialTimeout   = 10 * time.Second
+	proxyHalfCloseTimeout = 30 * time.Second
 )
+
+// portRefused is the text of gVisor's ErrConnectionRefused.
+const portRefused = "connection was refused"
 
 // Link owns the Tailcat listener and the dial sessions of one Node.
 type Link struct {
@@ -57,12 +62,39 @@ type dialSession struct {
 	link   *Link
 	key    sessionKey
 	mu     sync.Mutex
-	client *tailcat.Client
+	client *dialClient
 	// reached is true once the current client opened a tunnel connection.
 	reached bool
 	ports   map[uint16]net.Listener
 	conns   map[net.Conn]struct{}
 	closed  bool
+}
+
+// dialClient cancels and joins in-flight dials before destroying the network
+// stack. A dial that lost a race with close must not lazily start a new stack.
+type dialClient struct {
+	*tailcat.Client
+	ctx    context.Context
+	cancel context.CancelFunc
+	mu     sync.RWMutex
+}
+
+func (c *dialClient) dial(port uint16, timeout time.Duration) (net.Conn, error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if err := c.ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := context.WithTimeout(c.ctx, timeout)
+	defer cancel()
+	return c.DialTCPPort(ctx, port)
+}
+
+func (c *dialClient) close() {
+	c.cancel()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.RatatossClose()
 }
 
 func startLink(parent context.Context, config Config, cache tailcat.DERPMapCache, logf logger.Logf) (*Link, error) {
@@ -88,12 +120,12 @@ func startLink(parent context.Context, config Config, cache tailcat.DERPMapCache
 	startCtx, stop := context.WithTimeout(ctx, serverStartTimeout)
 	defer stop()
 	if err := l.server.StartContext(startCtx); err != nil {
-		_ = l.server.Close()
+		l.server.RatatossClose()
 		cancel()
 		return nil, fmt.Errorf("start Tailcat listener in DERP region %d: %w", config.RegionID, err)
 	}
 	if err := l.checkPinnedRegion(); err != nil {
-		_ = l.server.Close()
+		l.server.RatatossClose()
 		cancel()
 		return nil, err
 	}
@@ -206,7 +238,7 @@ func (l *Link) serveInbound(conn net.Conn, port uint16) {
 	if err != nil {
 		return
 	}
-	proxy(conn, upstream)
+	proxy(conn, upstream, proxyHalfCloseTimeout)
 }
 
 // Dial returns a loopback address that forwards each accepted connection to
@@ -247,9 +279,14 @@ func (l *Link) CloseDials(peer key.NodePublic) {
 	}
 }
 
-func (l *Link) newClient(k sessionKey) *tailcat.Client {
+func (l *Link) newClient(k sessionKey) *dialClient {
 	info := tailcat.ConnInfo{ServerPublic: tailcat.NodePublic{NodePublic: k.peer}, RegionID: k.region}
-	return &tailcat.Client{Server: info.ConnBlob(), Key: l.dialKey, Logf: l.logf, DERPMapCache: l.cache}
+	ctx, cancel := context.WithCancel(l.ctx)
+	return &dialClient{
+		Client: &tailcat.Client{Server: info.ConnBlob(), Key: l.dialKey, Logf: l.logf, DERPMapCache: l.cache},
+		ctx:    ctx,
+		cancel: cancel,
+	}
 }
 
 func (l *Link) Close() {
@@ -278,7 +315,7 @@ func (l *Link) Close() {
 	for _, conn := range inbound {
 		_ = conn.Close()
 	}
-	_ = l.server.Close()
+	l.server.RatatossClose()
 }
 
 func (s *dialSession) forward(port uint16) (string, error) {
@@ -315,7 +352,7 @@ func (s *dialSession) handle(local net.Conn, port uint16) {
 		return
 	}
 	defer s.untrack(local)
-	remote, err := s.dialTunnel(port)
+	remote, err := s.dialTunnel(port, tunnelDialTimeout)
 	if err != nil {
 		_ = local.Close()
 		return
@@ -326,14 +363,14 @@ func (s *dialSession) handle(local net.Conn, port uint16) {
 		return
 	}
 	defer s.untrack(remote)
-	proxy(local, remote)
+	proxy(local, remote, proxyHalfCloseTimeout)
 }
 
 // dialTunnel dials through the current client and, once, through a fresh one.
 // A Tailcat client registers with the listener only on first use, so after the
 // peer restarts the old client can no longer reach it. A client that already
 // reached the peer gets a shorter first try, since its tunnel needs no setup.
-func (s *dialSession) dialTunnel(port uint16) (net.Conn, error) {
+func (s *dialSession) dialTunnel(port uint16, timeout time.Duration) (net.Conn, error) {
 	for attempt := 0; ; attempt++ {
 		s.mu.Lock()
 		client, closed, reached := s.client, s.closed, s.reached
@@ -341,13 +378,11 @@ func (s *dialSession) dialTunnel(port uint16) (net.Conn, error) {
 		if closed {
 			return nil, errors.New("dial session is closed")
 		}
-		timeout := tunnelDialTimeout
+		attemptTimeout := timeout
 		if attempt == 0 && reached {
-			timeout = reachedDialTimeout
+			attemptTimeout = min(timeout, reachedDialTimeout)
 		}
-		ctx, cancel := context.WithTimeout(s.link.ctx, timeout)
-		conn, err := client.DialTCPPort(ctx, port)
-		cancel()
+		conn, err := client.dial(port, attemptTimeout)
 		if err == nil {
 			s.mu.Lock()
 			if s.client == client {
@@ -356,14 +391,16 @@ func (s *dialSession) dialTunnel(port uint16) (net.Conn, error) {
 			s.mu.Unlock()
 			return conn, nil
 		}
-		if attempt == 1 || s.link.ctx.Err() != nil {
+		// The peer answered, so the tunnel works and only this port is not served.
+		// Tailcat keeps just the text of the error.
+		if attempt == 1 || s.link.ctx.Err() != nil || strings.Contains(err.Error(), portRefused) {
 			return nil, err
 		}
 		s.mu.Lock()
-		if s.client == client && !s.closed {
+		if s.client == client && !s.closed && s.link.ctx.Err() == nil {
+			client.close()
 			s.client = s.link.newClient(s.key)
 			s.reached = false
-			go client.Close()
 		}
 		s.mu.Unlock()
 	}
@@ -409,28 +446,27 @@ func (s *dialSession) close() {
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
-	_ = client.Close()
+	client.close()
 }
 
 type closeWriter interface{ CloseWrite() error }
 
-// proxy copies both ways, passing a clean half-close through, and returns when
-// both directions have finished. An error on either side (a revoked or closed
-// connection) tears down both.
-func proxy(a, b net.Conn) {
+// proxy passes a clean half-close through and gives the other side time to
+// finish its response. An error or an expired drain window tears down both.
+func proxy(a, b net.Conn, halfCloseTimeout time.Duration) {
 	var wg sync.WaitGroup
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		if _, err := io.Copy(dst, src); err != nil {
-			_ = a.Close()
-			_ = b.Close()
-			return
+		if _, err := io.Copy(dst, src); err == nil {
+			if writer, ok := dst.(closeWriter); ok && writer.CloseWrite() == nil {
+				deadline := time.Now().Add(halfCloseTimeout)
+				if dst.SetReadDeadline(deadline) == nil && src.SetWriteDeadline(deadline) == nil {
+					return
+				}
+			}
 		}
-		if writer, ok := dst.(closeWriter); ok {
-			_ = writer.CloseWrite()
-		} else {
-			_ = dst.Close()
-		}
+		_ = a.Close()
+		_ = b.Close()
 	}
 	wg.Add(2)
 	go copyHalf(a, b)

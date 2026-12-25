@@ -46,17 +46,17 @@ PINNED_SHA256 = {
     "darwin-arm64": "ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5",
 }
 LINK_SOURCE = HERE / "ratatoss-link"
-LINK_VERSION = "1.0.0-ratatoss.1"
+LINK_VERSION = "1.0.0-ratatoss.2"
 LINK_TARGETS = {
     "windows-amd64": ("windows", "amd64", "ratatoss-link.exe"),
     "linux-amd64": ("linux", "amd64", "ratatoss-link"),
     "darwin-arm64": ("darwin", "arm64", "ratatoss-link"),
 }
-# Reproducible ratatoss-link digests, first produced for #98 PR 2.
+# Reproducible ratatoss-link digests, last rebuilt for #189.
 PINNED_LINK_SHA256 = {
-    "windows-amd64": "3da1b27523e1c1df4f5b999b9298637a5f1ae478d4a683e4b04e48f03a94ad66",
-    "linux-amd64": "97e386da1b5b1cdac3336f63172ae5d565cf9528efac85329f758528f9f367a1",
-    "darwin-arm64": "fd72dd1fd98ac0f969b9692a09c58e669b59432dd067f1cfede3c7a1982b4622",
+    "windows-amd64": "a261e44ac949ba4963f30be0bc1967742e750f52ef5ec88bd613115e8e420c78",
+    "linux-amd64": "7d0e8cd5279a7c154a78a5821772f28a77321dba84ec1a4cddd2a871a3f3e92f",
+    "darwin-arm64": "edfa3910f1b806730983ad340bbdc5cfcd0df5f92c12b68d0322ba015033dbc6",
 }
 # Packages the patches touch. vet compiles their tests too.
 PATCHED_PACKAGES = ("./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")
