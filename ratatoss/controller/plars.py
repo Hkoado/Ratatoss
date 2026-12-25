@@ -432,9 +432,10 @@ class PlarsScheduler:
                     or not source.online or not source.reconciled
                     or not (missing := (set(batches) - target.verified_batches) & source.verified_batches)):
                 continue
+            if not any(chooser.fits(source_id, target_id, link, batches[batch]) for batch in missing):
+                continue
             if link in relay_links:
-                if (any(chooser.fits(source_id, target_id, link, batches[batch]) for batch in missing)
-                        and self.config.schedule.relay_link(source_id, target_id) == link
+                if (self.config.schedule.relay_link(source_id, target_id) == link
                         and relay_confirmed(chooser.registry, job_id, target_id, link)):
                     open_.add(target_id)
             elif chooser.pause_reason(job_id, source_id, target_id, link):
@@ -705,7 +706,8 @@ class PlarsScheduler:
         """Select without broken pairs first. They serve receivers left with nothing.
 
         A receiver with a broken pair tries its healthy direct pairs, then a
-        relay it allowed, then the broken pairs. Each later selection only gets
+        relay it allowed, then the broken pairs. Its relay only waits for a
+        healthy pair that can start now. Each later selection only gets
         what the earlier ones left over, so a retry never takes a slot, batch
         or bandwidth from a healthy pair.
         """
@@ -714,10 +716,20 @@ class PlarsScheduler:
             return snapshot, select_assignments(snapshot)
         relay_links = self.config.schedule.relay_links
 
+        devices = {device.device_id: device for device in snapshot.devices}
+        direct = {
+            route.target_id for route in snapshot.routes
+            if route.link not in relay_links and not self.is_broken(route)
+            and 0 in devices[route.source_id].tx_slot_free_in_ms
+            and any((route.target_id, batch) not in snapshot.leased for batch in
+                    route.eligible_batches & devices[route.source_id].verified_batches
+                    - devices[route.target_id].verified_batches)
+        }
+
         def rank(route):
             if self.is_broken(route):
                 return 2
-            return int(route.link in relay_links and route.target_id in broken)
+            return int(route.link in relay_links and route.target_id in broken & direct)
 
         ranks = {(route.source_id, route.target_id, route.link): rank(route) for route in snapshot.routes}
         idle, result = None, SelectionRound((), (), ())

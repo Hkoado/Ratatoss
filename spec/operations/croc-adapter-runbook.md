@@ -100,9 +100,9 @@ Cuối bản ghi phiên có số đếm của bước mở đường trực ti�
 | `adv_tx`, `adv_rx` | Số lần máy này đã báo địa chỉ của mình, đã nhận địa chỉ của peer |
 | `ep_lan4`, `ep_wan4`, `ep_v6` | Số địa chỉ IPv4 nội bộ, IPv4 công cộng và IPv6 trong lần báo cuối |
 | `ping_tx`, `ping_rx`, `pong_tx`, `pong_rx` | Số gói dò đường trực tiếp |
-| `map_tx`, `map_ok` | Số lần xin router mở cổng UDP (UPnP, NAT-PMP, PCP) và số phản hồi thành công của router, kể cả bước dò. `map_ok` lớn hơn 0 chưa chứng minh router đã mở cổng, `map_ok=0` nghĩa là router không hỗ trợ |
+| `map_tx`, `map_ok` | Số lần xin router mở cổng UDP (UPnP, NAT-PMP, PCP) và số phản hồi thành công của router, kể cả bước dò. `map_ok` lớn hơn 0 chưa chứng minh router đã mở cổng, `map_ok=0` là chưa nhận được phản hồi nào |
 
-Đọc lần lượt: `meowed_rx=0` là lời chào không tới nơi, `adv_rx=0` là máy này không biết địa chỉ của peer, `ping_tx` lớn mà `pong_rx=0` là gói UDP trực tiếp không đi tới hoặc không quay về. Phiên bị thu hồi khi đang chạy ghi `outcome=CANCELLED`.
+Đọc lần lượt: `meowed_rx=0` là lời chào hoặc gói đáp không tới nơi, `adv_rx=0` là máy này không biết địa chỉ của peer, `ping_tx` lớn mà `pong_rx=0` là gói UDP trực tiếp không đi tới hoặc không quay về. Phiên bị thu hồi khi đang chạy ghi `outcome=CANCELLED`.
 
 #9 ánh xạ các mã này sang lý do hiển thị cho đúng đích và báo `DIRECT_PATH_UNAVAILABLE` lên controller. Tái sử dụng kết nối theo cặp và các ca lab LAN/WAN của #89 chưa chạy.
 

@@ -247,6 +247,10 @@ class SchedulingTests(unittest.TestCase):
 
         self.assertEqual(links(direct['B'], relay['B'], path('P', 'B', ids, rate=MIB)), {'B': ('P', LINK)})
         self.assertEqual(links(direct['B'], relay['B'], direct['C']), {'B': ('A', 'relay'), 'C': ('A', LINK)})
+        # A receiver with a healthy pair does not push back one that only has its relay.
+        devices = origin(ids), replace(devices[2], idle_ms=99_000), replace(devices[3], idle_ms=0)
+        task.flow = flow_of(broken={('A', 'B')})
+        self.assertEqual(links(direct['B'], relay['B'], direct['C']), {'B': ('A', 'relay')})
 
     def test_empty_and_single_batch(self):
         for count in (0, 1):
