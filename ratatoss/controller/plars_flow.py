@@ -1,7 +1,7 @@
 """What live sessions and recent results say about when the next session may open."""
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from ..plars_selection import transfer_ms
 from .schedule import DIRECT_FAILURES
@@ -22,7 +22,7 @@ class Flow:
     rates: dict[tuple[str, str], int]
     broken: frozenset[tuple[str, str]]
     slow: frozenset[tuple[str, str]]
-    probing: frozenset[str]
+    sending: frozenset[str]
     next_tx: frozenset[str]
     next_rx: frozenset[str]
 
@@ -30,23 +30,29 @@ class Flow:
         """Return the slots PLARS may fill now.
 
         A device works on one session per direction. Its second slot only
-        opens the next session while the current one ends, or lets others
-        continue beside a slow receiver.
+        opens the next session while the current one ends, or when waiting
+        would leave a fast origin or a receiver without data unused.
         """
         if held == 0:
             return min(free, 1)
         opening = self.next_tx if role == "TX" else self.next_rx
         return min(free, 1) if held == 1 and device_id in opening else 0
 
+    def can_join(self, origin: str) -> bool:
+        """Tell whether the origin has capacity to send beside a peer."""
+        return origin not in self.sending or origin in self.next_tx
 
-def broken_pairs(registry, relay_links) -> frozenset[tuple[str, str]]:
+
+def broken_pairs(registry, relay_links) -> tuple[frozenset[tuple[str, str]], frozenset[str]]:
     """Pairs whose last direct session delivered nothing because of its path.
+
+    Also returns the receivers whose latest result, from any sender, was such a loss.
 
     A verified batch or a new connection epoch clears a pair. Running out of
     space, a lost permission or a wrong hash says nothing about the path.
     """
     codes = ", ".join(f"'{code}'" for code in sorted(DIRECT_FAILURES))
-    last = {}
+    last, latest = {}, {}
     for row in registry.rows(
         "SELECT a.source_device_id, a.target_device_id, a.relay_profile, "
         "max(a.ack_processed_at_ms IS NOT NULL) AS delivered, "
@@ -61,14 +67,16 @@ def broken_pairs(registry, relay_links) -> frozenset[tuple[str, str]]:
         "GROUP BY coalesce(a.session_id, a.assignment_id) ORDER BY ended_at_ms, sequence",
     ):
         if row["relay_profile"] not in relay_links and (row["delivered"] or row["lost"]):
-            last[row["source_device_id"], row["target_device_id"]] = not row["delivered"]
-    return frozenset(pair for pair, lost in last.items() if lost)
+            lost = not row["delivered"]
+            last[row["source_device_id"], row["target_device_id"]] = latest[row["target_device_id"]] = lost
+    return (frozenset(pair for pair, lost in last.items() if lost),
+            frozenset(target for target, lost in latest.items() if lost))
 
 
 def read_flow(registry, live_rows, measured, relay_links=frozenset()) -> Flow:
     rates = {(source, target): row["goodput_bps"] for (source, target, kind), row in measured.items()
              if kind == "direct"}
-    broken = broken_pairs(registry, relay_links)
+    broken, stuck = broken_pairs(registry, relay_links)
 
     sizes = {job_id: {row["batch_id"]: row["size_bytes"] for row in registry.rows(
         "SELECT batch_id, size_bytes FROM job_batches WHERE job_id = ?", (job_id,),
@@ -79,7 +87,9 @@ def read_flow(registry, live_rows, measured, relay_links=frozenset()) -> Flow:
         left[key] += sizes[row["job_id"]][row["batch_id"]]
         started[key] = min(row["created_at_ms"], started.get(key, row["created_at_ms"]))
 
-    slow, probing = set(), set()
+    pairs = {(source, target) for source, target, _ in left}
+    sending = frozenset(source for source, _ in pairs)
+    slow = set()
     next_tx, next_rx = {}, {}
     for (source, target, session), size in left.items():
         rate = rates.get((source, target))
@@ -89,14 +99,30 @@ def read_flow(registry, live_rows, measured, relay_links=frozenset()) -> Flow:
         if not ending and registry.now_ms - started[source, target, session] >= SLOW_AFTER_MS:
             others = [other for pair, other in rates.items()
                       if pair[0] == source and pair[1] != target and pair not in broken]
-            if not others:
-                # Nothing to compare with yet. One short session tells.
-                probing.add(source)
-                aside = True
-            elif max(others) >= SLOW_FACTOR * (rate or 0):
+            if others and max(others) >= SLOW_FACTOR * (rate or 0):
                 slow.add((source, target))
                 aside = True
         next_tx[source] = next_tx.get(source, True) and (ending or aside)
-    return Flow(rates, broken, frozenset(slow), frozenset(probing),
-                frozenset(device for device, opens in next_tx.items() if opens),
-                frozenset(device for device, opens in next_rx.items() if opens))
+    senders = {device for device, opens in next_tx.items() if opens}
+    # A receiver whose last session brought nothing tries two senders at once.
+    receivers = {device for device, opens in next_rx.items() if opens} | stuck
+
+    jobs = registry.rows(
+        "SELECT j.job_id, j.source_device_id AS origin, NOT EXISTS (SELECT 1 FROM job_batches b "
+        "WHERE b.job_id = j.job_id AND NOT EXISTS (SELECT 1 FROM inventory i WHERE i.job_id = b.job_id "
+        "AND i.batch_id = b.batch_id AND i.device_id != j.source_device_id)) AS seeded "
+        "FROM jobs j WHERE j.state = 'OPEN'",
+    )
+    for origin in {job["origin"] for job in jobs} & sending:
+        # A second session shares the uplink. It only pays when the origin is
+        # clearly faster than every peer that could forward instead.
+        own = max((rate for (source, _), rate in rates.items() if source == origin), default=0)
+        peers = max((rate for (source, _), rate in rates.items() if source != origin), default=0)
+        if own and own >= SLOW_FACTOR * peers:
+            senders.add(origin)
+    flow = Flow(rates, broken, frozenset(slow), sending, frozenset(senders), frozenset(receivers))
+    # With every batch at some receiver, a free origin joins the peers.
+    joined = {row["target_device_id"] for job in jobs if job["seeded"] and flow.can_join(job["origin"])
+              for row in live_rows
+              if row["job_id"] == job["job_id"] and (job["origin"], row["target_device_id"]) not in pairs}
+    return replace(flow, next_rx=flow.next_rx | joined)

@@ -638,7 +638,7 @@ class PlarsScheduler:
         def limited(route):
             if not route.session_runs or route.source_id != origin:
                 return route
-            if origin not in self.flow.probing and not waiting - {route.target_id}:
+            if not waiting - {route.target_id}:
                 return route
             limit = OPENING_BATCHES if route.session_limit is None else min(route.session_limit, OPENING_BATCHES)
             return replace(route, session_limit=limit)
@@ -674,14 +674,23 @@ class PlarsScheduler:
         return probing, select_assignments(probing)
 
     def keep_crossing(self, snapshot):
-        """Leave to a proven peer what it holds or is receiving, so the origin sends it once."""
+        """Leave to a proven peer what it holds or is receiving, so the origin sends it once.
+
+        Once receivers hold every batch, an origin with free capacity has
+        nothing else to send. It then competes with the peers.
+        """
         devices = {device.device_id: device for device in snapshot.devices}
+        origin = next(device.device_id for device in snapshot.devices if device.is_origin)
+        held = frozenset().union(*(device.verified_batches for device in snapshot.devices if not device.is_origin))
+        if len(held) == len(snapshot.batches) and self.flow.can_join(origin):
+            return snapshot
         incoming = defaultdict(set)
         for target, batch in snapshot.leased:
             incoming[target].add(batch)
         rates, relay_links = self.flow.rates, self.config.schedule.relay_links
         sizes = {batch.batch_id: batch.size for batch in snapshot.batches}
-        origin = next(device.device_id for device in snapshot.devices if device.is_origin)
+        # Until the origin has reached a receiver, its best other pair is the estimate.
+        best = max((rate for (source, _), rate in rates.items() if source == origin), default=None)
         direct = {route.target_id: route for route in snapshot.routes
                   if route.source_id == origin and route.link not in relay_links}
         crossing = defaultdict(set)
@@ -698,8 +707,7 @@ class PlarsScheduler:
             # The peer keeps gaining batches, so compare all that is missing.
             payload = sum(sizes[batch] for batch in missing)
             # A peer much slower than the origin, setup included, saves nothing.
-            # Until the origin has reached this receiver, its speed is a guess.
-            direct_rate = rates.get((origin, route.target_id))
+            direct_rate = rates.get((origin, route.target_id), best)
             # A broken origin path is only a probe, and yields to the peer by itself.
             if supply and own is not None and not self.is_broken(own) and (
                 direct_rate is None or route.setup_ms + transfer_ms(payload, rates[pair])
