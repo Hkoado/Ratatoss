@@ -4,6 +4,8 @@ import errno
 import fcntl
 import http.client
 import json
+import logging
+import logging.handlers
 import os
 import socket
 import sqlite3
@@ -11,6 +13,7 @@ import stat
 import subprocess
 import sys
 import time
+import traceback
 from pathlib import Path
 
 import uvicorn
@@ -20,6 +23,10 @@ from ratatoss.app import create_app
 from ratatoss.database import NODE_DATABASE_NAME, initialize_database
 from ratatoss.identity import EXIT_IDENTITY, IDENTITY_ERROR_MESSAGE, IdentityError, load_or_create_identity
 from ratatoss.settings import LOOPBACK, NodeSettings
+
+# Bounded so a long test run cannot fill the disk: about 20 MiB in all.
+LOG_MAX_BYTES = 5 * 1024 * 1024
+LOG_BACKUPS = 3
 
 
 def private_directory(path):
@@ -32,6 +39,39 @@ def private_directory(path):
 def private_file(path):
     fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     return os.fdopen(fd, "r+")
+
+
+class LocationOnlyFormatter(logging.Formatter):
+    """Write an exception's type and code locations, never its message text.
+
+    Exception messages can carry file paths or values from the user.
+    """
+
+    def formatException(self, ei):
+        kind, _value, tb = ei
+        frames = [f"  at {Path(frame.filename).name}:{frame.lineno} in {frame.name}"
+                  for frame in traceback.extract_tb(tb)]
+        return "\n".join((f"{kind.__module__}.{kind.__qualname__}", *frames))
+
+
+def configure_file_log(data_dir):
+    """Keep Ratatoss log records in the account's private data directory.
+
+    The bundled Node runs detached with stdout and stderr closed, so its stop
+    reasons would otherwise be lost. Ratatoss loggers record fixed codes and
+    numbers, never session codes or tokens.
+    """
+    logger = logging.getLogger("ratatoss")
+    path = Path(data_dir) / "logs" / "node.log"
+    for handler in logger.handlers:
+        if isinstance(handler, logging.handlers.RotatingFileHandler) and Path(handler.baseFilename) == path:
+            return
+    private_directory(path.parent)
+    handler = logging.handlers.RotatingFileHandler(path, maxBytes=LOG_MAX_BYTES, backupCount=LOG_BACKUPS,
+                                                   encoding="utf-8", delay=True)
+    handler.setFormatter(LocationOnlyFormatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
 
 
 def bundled_executables():
@@ -121,6 +161,7 @@ def node_port():
 
 def serve(fd):
     settings = NodeSettings.load()
+    configure_file_log(settings.data_dir)
     executables = bundled_executables()
     try:
         if not executables:
