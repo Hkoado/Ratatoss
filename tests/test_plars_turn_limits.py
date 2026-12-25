@@ -330,7 +330,7 @@ class FlowTests(unittest.TestCase):
         live = [{'job_id': 'job', 'batch_id': batch, 'source_device_id': 'A', 'target_device_id': 'B',
                  'session_id': 'one', 'assignment_id': str(batch), 'created_at_ms': self.NOW - age_ms}
                 for batch in range(batches)]
-        registry = SimpleNamespace(now_ms=self.NOW, rows=lambda sql, _: (
+        registry = SimpleNamespace(now_ms=self.NOW, rows=lambda sql, _=(): (
             [{'batch_id': batch, 'size_bytes': 8 * MIB} for batch in range(batches)]
             if 'job_batches' in sql else list(closed)))
         measured = {(source, target, 'direct'): {'goodput_bps': rate} for (source, target), rate in rates.items()}

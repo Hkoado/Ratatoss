@@ -54,7 +54,8 @@ class PlarsScheduler:
         busy_rx, busy_tx, live_by_job = defaultdict(list), defaultdict(list), defaultdict(list)
         live_sessions = set()
         measured = self.measurements(registry) if self.policy.adaptive_sessions else {}
-        self.flow = read_flow(registry, live_rows, measured) if self.policy.adaptive_sessions else None
+        self.flow = (read_flow(registry, live_rows, measured, self.config.schedule.relay_links)
+                     if self.policy.adaptive_sessions else None)
         for row in live_rows:
             live_by_job[row["job_id"]].append(row)
             session_id = row["session_id"] or row["assignment_id"]
@@ -119,6 +120,7 @@ class PlarsScheduler:
                 if job["state"] == "OPEN" else 0,
             )
             if self.policy.adaptive_sessions:
+                snapshot = self.probe_broken(snapshot)
                 snapshot = replace(snapshot, routes=self.prefer_measured_forwarding(snapshot, live))
             devices, _ = target_etas(snapshot, holds, deadlines)
             snapshot = replace(snapshot, devices=devices)
@@ -130,6 +132,7 @@ class PlarsScheduler:
             relay_links = self.config.schedule.relay_links
             snapshot, overrides = paths_for_mode(
                 snapshot, mode, relay_links, allow_relay_fallback=self.policy.mode == "auto",
+                broken=self.flow.broken if self.flow is not None else frozenset(),
             )
             devices, unknown_eta = target_etas(snapshot, holds, deadlines)
             snapshot = replace(snapshot, devices=devices)
@@ -140,7 +143,7 @@ class PlarsScheduler:
             if self.flow is not None:
                 snapshot = self.keep_crossing(snapshot)
                 snapshot = self.open_receivers(snapshot, self.unanswered(registry, job_id), external)
-            result = select_assignments(snapshot)
+            snapshot, result = self.yield_broken(snapshot)
             result = SelectionRound(result.selections, result.waiting, tuple(dict.fromkeys(
                 (*result.rejected, *rejected),
             )))
@@ -520,7 +523,7 @@ class PlarsScheduler:
             external_route = external.get(route.target_id)
             if (not route.wan and route.link == "direct" and not source.is_origin
                     and (0 in source.tx_slot_free_in_ms or route.source_id in transmitting)
-                    and external_route is not None):
+                    and external_route is not None and not self.is_broken(route)):
                 rate, budget_rate = route_rates(route, available)
                 origin_rate, _ = route_rates(external_route, available)
                 if not rate or rate <= origin_rate:
@@ -589,6 +592,7 @@ class PlarsScheduler:
                 # Keep a forwarder's slot for verified work on a faster path
                 # when the origin can serve the same WAN work at the same rate.
                 if (route.source_id in local_work and origin_route is not None
+                        and not self.is_broken(origin_route)
                         and 0 in origin.tx_slot_free_in_ms):
                     peer_rate, _ = route_rates(route, available)
                     origin_rate, budget_rate = route_rates(origin_route, available)
@@ -641,6 +645,34 @@ class PlarsScheduler:
 
         return replace(snapshot, routes=tuple(map(limited, snapshot.routes)), opening_batches=OPENING_BATCHES)
 
+    def is_broken(self, route):
+        return (self.flow is not None and route.link not in self.config.schedule.relay_links
+                and (route.source_id, route.target_id) in self.flow.broken)
+
+    def probe_broken(self, snapshot):
+        """Try a pair again with one batch. A verified batch lifts the limit."""
+        return replace(snapshot, routes=tuple(
+            replace(route, session_limit=1) if route.session_runs and self.is_broken(route) else route
+            for route in snapshot.routes
+        ))
+
+    def yield_broken(self, snapshot):
+        """Select without broken pairs first. They serve receivers left with nothing."""
+        broken = {route.target_id for route in snapshot.routes if self.is_broken(route)}
+        if not broken:
+            return snapshot, select_assignments(snapshot)
+        healthy = replace(snapshot, routes=tuple(route for route in snapshot.routes if not self.is_broken(route)))
+        result = select_assignments(healthy)
+        served = {selection.target_id for selection in result.selections}
+        idle = {device.device_id for device in snapshot.devices
+                if device.device_id in broken - served and 0 in device.rx_slot_free_in_ms}
+        if not idle:
+            return healthy, result
+        probing = replace(snapshot, routes=tuple(
+            route for route in snapshot.routes if route.target_id in idle or not self.is_broken(route)
+        ))
+        return probing, select_assignments(probing)
+
     def keep_crossing(self, snapshot):
         """Leave to a proven peer what it holds or is receiving, so the origin sends it once."""
         devices = {device.device_id: device for device in snapshot.devices}
@@ -668,7 +700,8 @@ class PlarsScheduler:
             # A peer much slower than the origin, setup included, saves nothing.
             # Until the origin has reached this receiver, its speed is a guess.
             direct_rate = rates.get((origin, route.target_id))
-            if supply and own is not None and (
+            # A broken origin path is only a probe, and yields to the peer by itself.
+            if supply and own is not None and not self.is_broken(own) and (
                 direct_rate is None or route.setup_ms + transfer_ms(payload, rates[pair])
                 <= CROSSING_FACTOR * (own.setup_ms + transfer_ms(payload, direct_rate))
             ):

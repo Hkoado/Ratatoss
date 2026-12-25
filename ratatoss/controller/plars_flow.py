@@ -4,7 +4,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 
 from ..plars_selection import transfer_ms
-from .leases import ROUTE_SAMPLE_MAX_AGE_MS
+from .schedule import DIRECT_FAILURES
 
 # Trial values from #180, chosen in simulation. They still need real machines.
 # Open the next session when the current one has about one setup time left.
@@ -39,15 +39,36 @@ class Flow:
         return min(free, 1) if held == 1 and device_id in opening else 0
 
 
-def read_flow(registry, live_rows, measured) -> Flow:
+def broken_pairs(registry, relay_links) -> frozenset[tuple[str, str]]:
+    """Pairs whose last direct session delivered nothing because of its path.
+
+    A verified batch or a new connection epoch clears a pair. Running out of
+    space, a lost permission or a wrong hash says nothing about the path.
+    """
+    codes = ", ".join(f"'{code}'" for code in sorted(DIRECT_FAILURES))
+    last = {}
+    for row in registry.rows(
+        "SELECT a.source_device_id, a.target_device_id, a.relay_profile, "
+        "max(a.ack_processed_at_ms IS NOT NULL) AS delivered, "
+        "max(a.state = 'EXPIRED' OR (a.state = 'FAILED' AND lost.assignment_id IS NOT NULL)) AS lost, "
+        "max(max(coalesce(a.closed_at_ms, 0), coalesce(a.ack_processed_at_ms, 0))) AS ended_at_ms, "
+        "max(a.rowid) AS sequence FROM assignments a "
+        "JOIN devices s ON s.device_id = a.source_device_id "
+        "JOIN devices t ON t.device_id = a.target_device_id "
+        f"LEFT JOIN (SELECT DISTINCT assignment_id FROM audit WHERE result_code IN ({codes})) lost "
+        "ON lost.assignment_id = a.assignment_id "
+        "WHERE a.source_epoch = s.connection_epoch AND a.target_epoch = t.connection_epoch "
+        "GROUP BY coalesce(a.session_id, a.assignment_id) ORDER BY ended_at_ms, sequence",
+    ):
+        if row["relay_profile"] not in relay_links and (row["delivered"] or row["lost"]):
+            last[row["source_device_id"], row["target_device_id"]] = not row["delivered"]
+    return frozenset(pair for pair, lost in last.items() if lost)
+
+
+def read_flow(registry, live_rows, measured, relay_links=frozenset()) -> Flow:
     rates = {(source, target): row["goodput_bps"] for (source, target, kind), row in measured.items()
              if kind == "direct"}
-    # The bare state column belongs to the row that max() picked.
-    broken = frozenset((row["source_device_id"], row["target_device_id"]) for row in registry.rows(
-        "SELECT source_device_id, target_device_id, state, max(closed_at_ms) FROM assignments "
-        "WHERE closed_at_ms > ? GROUP BY source_device_id, target_device_id",
-        (registry.now_ms - ROUTE_SAMPLE_MAX_AGE_MS,),
-    ) if row["state"] in ("FAILED", "EXPIRED"))
+    broken = broken_pairs(registry, relay_links)
 
     sizes = {job_id: {row["batch_id"]: row["size_bytes"] for row in registry.rows(
         "SELECT batch_id, size_bytes FROM job_batches WHERE job_id = ?", (job_id,),
