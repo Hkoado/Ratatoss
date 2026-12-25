@@ -15,9 +15,11 @@ PREPARE_LEASE_MS = 30_000
 DIRECT_ATTEMPTS = 3
 DIRECT_RETRY_MS = 60_000
 DIRECT_PATH_RETRY_MS = (5_000, 15_000, DIRECT_RETRY_MS)
+# A receiver that no other source can serve does not sit out the full cap.
+STRANDED_RETRY_MS = 15_000
 DIRECT_FAILURES = {"DIRECT_PATH_UNAVAILABLE", "TRANSPORT_TIMEOUT", "LEASE_EXPIRED"}
 RELAY_INVITE_AFTER_MS = 30_000
-RELAY_AUTO_AFTER_MS = 60_000
+RELAY_AUTO_AFTER_MS = 30_000
 
 
 @dataclass(frozen=True)
@@ -191,7 +193,7 @@ class _RouteChooser:
         return profile is not None and self.schedule.route_budget(source, target, link, profile).fits(batch_bytes)
 
     def pause_reason(self, job_id: str, source: str, target: str, link: str, *,
-                     for_relay: bool = False) -> str | None:
+                     for_relay: bool = False, stranded: bool = False) -> str | None:
         key = (job_id, source, target, link)
         if key not in self._failures:
             rows = self.registry.rows(
@@ -224,6 +226,8 @@ class _RouteChooser:
             # Let direct retry earlier while keeping time for the recipient to decide about relay.
             if not for_relay:
                 delay = DIRECT_PATH_RETRY_MS[count - 1]
+                if stranded:
+                    delay = min(delay, STRANDED_RETRY_MS)
         elif count < DIRECT_ATTEMPTS:
             return None
         return code if self.registry.now_ms - closed_at < delay else None

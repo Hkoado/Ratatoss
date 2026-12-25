@@ -93,7 +93,7 @@ loại thao tác, gửi xác nhận hoặc mất quyền thao tác sẽ xóa ph�
 và đóng hộp thoại. Khi thử lại sau khi gửi, #9 truyền `allow_forward` đã chọn
 trong snapshot mới nếu muốn khôi phục lựa chọn đó.
 
-Offer đang chờ có checkbox **Nếu 1 phút chưa nhận thêm được dữ liệu thì tự chuyển sang relay**, mặc định tắt.
+Offer đang chờ có checkbox **Nếu 30 giây chưa nhận thêm được dữ liệu thì tự chuyển sang relay**, mặc định tắt.
 Nhãn trợ giúp cho biết dữ liệu relay đi qua máy chủ của bên thứ ba. Checkbox giữ lựa chọn và
 tiêu điểm khi làm mới cùng offer. Khi thử lại, snapshot hoặc trạng thái lỗi có thể cấp lại
 `advance_relay` cho offer đó. [ADR 0007](governance/adr/0007-advance-relay-consent.md)

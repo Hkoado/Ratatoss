@@ -49,7 +49,8 @@ def paths_for_mode(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str], 
                    ) -> tuple[Snapshot, set[tuple[str, str, str]]]:
     """Keep authorized direct paths and let Auto use a confirmed last-resort relay.
 
-    A ``broken`` pair may be tried again, but it does not hold back other direct paths.
+    A ``broken`` pair may be tried again, but it holds back neither other direct
+    paths nor a relay the receiver has allowed.
     """
     allowed = mode.snapshot(snapshot)
     covered, dispatchable = defaultdict(set), defaultdict(set)
@@ -58,7 +59,7 @@ def paths_for_mode(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str], 
     available = {item.resource_id: item.available_bps for item in snapshot.resources}
     link_slots = dict(snapshot.link_slots)
     for route in snapshot.routes:
-        if route.link not in relay_links:
+        if route.link not in relay_links and (route.source_id, route.target_id) not in broken:
             covered[route.target_id].update(route.eligible_batches & devices[route.source_id].verified_batches)
     if len(allowed.routes) < len(snapshot.routes):
         for route in allowed.routes:

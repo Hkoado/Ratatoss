@@ -180,7 +180,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
                 adapter._expected_binary()
         with patch("ratatoss.transport.DIRECT_ONLY_WINDOWS_X64_SHA256", "a" * 64):
             self.assertEqual(adapter._expected_binary(),
-                             ("a" * 64, "11.6.5-ratatoss.direct.5", ("--direct-only",)))
+                             ("a" * 64, "11.6.5-ratatoss.direct.6", ("--direct-only",)))
         self.profile = replace(self.profile, direct_only=False)
         self.assertEqual(self.adapter()._expected_binary(), (WINDOWS_X64_SHA256, "11.6.5", ()))
 
@@ -189,7 +189,7 @@ class CrocAdapterTests(unittest.IsolatedAsyncioTestCase):
     def test_macos_pins_both_croc_builds(self, _machine):
         self.profile = self.direct_profile()
         self.assertEqual(self.adapter()._expected_binary(),
-                         (DIRECT_ONLY_DARWIN_ARM64_SHA256, "11.6.5-ratatoss.direct.5", ("--direct-only",)))
+                         (DIRECT_ONLY_DARWIN_ARM64_SHA256, "11.6.5-ratatoss.direct.6", ("--direct-only",)))
         self.profile = replace(self.profile, direct_only=False)
         self.assertEqual(self.adapter()._expected_binary(), (DARWIN_ARM64_SHA256, "11.6.5", ()))
 

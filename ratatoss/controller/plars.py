@@ -24,6 +24,8 @@ from .schedule import PREPARE_LEASE_MS, _RouteChooser, relay_confirmed, reserve_
 # A receiver without a batch gets this many first, so its paths are known
 # before the origin spends a long session on another one.
 OPENING_BATCHES = 4
+RELAY_SESSION_MS = 30_000
+RELAY_SESSION_BATCHES = 16
 # An unanswered offer keeps sessions short only this long after the job starts.
 OPENING_OFFER_MS = 60_000
 # The origin leaves batches to a peer that needs at most this many times as long.
@@ -141,7 +143,7 @@ class PlarsScheduler:
                 route.session_runs for route in snapshot.routes
             ) else ()
             if self.flow is not None:
-                snapshot = self.keep_crossing(snapshot)
+                snapshot = self.keep_crossing(self.one_relay(snapshot))
                 snapshot = self.open_receivers(snapshot, self.unanswered(registry, job_id), external)
             snapshot, result = self.yield_broken(snapshot)
             result = SelectionRound(result.selections, result.waiting, tuple(dict.fromkeys(
@@ -185,6 +187,8 @@ class PlarsScheduler:
                 grants[assignment_id] = selection.goodput_bps
                 issued.append(assignment_id)
                 held_links[link] += 1
+                if self.flow is not None and link in self.config.schedule.relay_links:
+                    self.flow = replace(self.flow, relayed=self.flow.relayed | {target})
                 busy_tx[source].append(PREPARE_LEASE_MS)
                 busy_rx[target].append(PREPARE_LEASE_MS)
                 resources = self.path(source, target, link)[1]
@@ -416,10 +420,35 @@ class PlarsScheduler:
             free = self.flow.free_slots(role, device, free, len(held))
         return (0,) * min(free, ceiling - len(held)) + tuple(held)
 
+    def stranded(self, chooser, job_id, devices, batches, leased):
+        """Receivers with nothing in flight whose every usable source is paused after failures."""
+        relay_links = self.config.schedule.relay_links
+        receiving = {device for device, _ in leased}
+        paused, open_ = set(), set()
+        for source_id, target_id, link in self.route_keys(tuple(devices.values())):
+            source, target = devices.get(source_id), devices.get(target_id)
+            if (source is None or target is None or target_id in receiving or not target.is_target
+                    or not target.online or not target.reconciled or not source.can_transmit
+                    or not source.online or not source.reconciled
+                    or not (missing := (set(batches) - target.verified_batches) & source.verified_batches)):
+                continue
+            if not any(chooser.fits(source_id, target_id, link, batches[batch]) for batch in missing):
+                continue
+            if link in relay_links:
+                if (self.config.schedule.relay_link(source_id, target_id) == link
+                        and relay_confirmed(chooser.registry, job_id, target_id, link)):
+                    open_.add(target_id)
+            elif chooser.pause_reason(job_id, source_id, target_id, link):
+                paused.add(target_id)
+            else:
+                open_.add(target_id)
+        return paused - open_
+
     def routes(self, chooser, job_id, devices, batches, leased, measured=None):
         devices_by_id = {device.device_id: device for device in devices}
         sizes = {batch.batch_id: batch.size for batch in batches}
         ready_routes, rejected, samples = [], [], []
+        stranded = self.stranded(chooser, job_id, devices_by_id, sizes, leased)
         for source_id, target_id, link in self.route_keys(devices):
             wan, resources = self.path(source_id, target_id, link)
             source, target = devices_by_id.get(source_id), devices_by_id.get(target_id)
@@ -430,7 +459,8 @@ class PlarsScheduler:
             kind = "relay" if link in schedule.relay_links else "direct"
             if kind == "relay" and schedule.relay_link(source_id, target_id) != link:
                 continue
-            if kind == "direct" and chooser.pause_reason(job_id, source_id, target_id, link):
+            if kind == "direct" and chooser.pause_reason(
+                    job_id, source_id, target_id, link, stranded=target_id in stranded):
                 rejected.append(Rejection(source_id, target_id, "DIRECT_RETRY_COOLDOWN"))
                 continue
             if kind == "relay" and not relay_confirmed(chooser.registry, job_id, target_id, link):
@@ -635,15 +665,31 @@ class PlarsScheduler:
             and (origin, receiver.device_id) not in self.flow.broken
         )
 
+        largest = max((batch.size for batch in snapshot.batches), default=1)
+
         def limited(route):
-            if not route.session_runs or route.source_id != origin:
+            if not route.session_runs:
                 return route
-            if not waiting - {route.target_id}:
+            if route.link in self.config.schedule.relay_links:
+                # Short relay sessions let a direct path that works again take over.
+                rate = self.flow.relay_rates.get((route.source_id, route.target_id), 0)
+                limit = max(OPENING_BATCHES, rate * RELAY_SESSION_MS // (8_000 * largest))
+                # Leave batches for the direct path to prove itself with.
+                limit = min(limit, RELAY_SESSION_BATCHES)
+                return replace(route, session_limit=min(limit, route.session_limit or limit))
+            if route.source_id != origin or not waiting - {route.target_id}:
                 return route
             limit = OPENING_BATCHES if route.session_limit is None else min(route.session_limit, OPENING_BATCHES)
             return replace(route, session_limit=limit)
 
         return replace(snapshot, routes=tuple(map(limited, snapshot.routes)), opening_batches=OPENING_BATCHES)
+
+    def one_relay(self, snapshot):
+        """Leave a receiver's other slot to its direct paths while a relay serves it."""
+        return replace(snapshot, routes=tuple(
+            route for route in snapshot.routes
+            if route.target_id not in self.flow.relayed or route.link not in self.config.schedule.relay_links
+        ))
 
     def is_broken(self, route):
         return (self.flow is not None and route.link not in self.config.schedule.relay_links
@@ -659,32 +705,60 @@ class PlarsScheduler:
     def yield_broken(self, snapshot):
         """Select without broken pairs first. They serve receivers left with nothing.
 
-        The second selection only gets what the first one left over, so a
-        retry never takes a slot, batch or bandwidth from a healthy pair.
+        A receiver with a broken pair tries its healthy direct pairs, then a
+        relay it allowed, then the broken pairs. Its relay only waits for a
+        healthy pair that can start now. Each later selection only gets
+        what the earlier ones left over, so a retry never takes a slot, batch
+        or bandwidth from a healthy pair.
         """
         broken = {route.target_id for route in snapshot.routes if self.is_broken(route)}
         if not broken:
             return snapshot, select_assignments(snapshot)
-        healthy = replace(snapshot, routes=tuple(route for route in snapshot.routes if not self.is_broken(route)))
-        result = select_assignments(healthy)
-        served = {selection.target_id for selection in result.selections}
-        idle = {device.device_id for device in snapshot.devices
-                if device.device_id in broken - served and 0 in device.rx_slot_free_in_ms}
-        if not idle:
-            return healthy, result
-        probing = replace(snapshot, routes=tuple(
-            route for route in snapshot.routes if route.target_id in idle or not self.is_broken(route)
-        ))
-        extra = select_assignments(replace(
-            self.after(probing, result.selections),
-            routes=tuple(route for route in probing.routes if route.target_id in idle),
-        ))
-        return probing, SelectionRound(
-            (*result.selections, *extra.selections),
-            (*(item for item in result.waiting if item.target_id not in idle),
-             *(item for item in extra.waiting if item.target_id in idle)),
-            tuple(dict.fromkeys((*result.rejected, *extra.rejected))),
-        )
+        relay_links = self.config.schedule.relay_links
+
+        devices = {device.device_id: device for device in snapshot.devices}
+        direct = {
+            route.target_id for route in snapshot.routes
+            if route.link not in relay_links and not self.is_broken(route)
+            and 0 in devices[route.source_id].tx_slot_free_in_ms
+            and any((route.target_id, batch) not in snapshot.leased for batch in
+                    route.eligible_batches & devices[route.source_id].verified_batches
+                    - devices[route.target_id].verified_batches)
+        }
+
+        def rank(route):
+            if self.is_broken(route):
+                return 2
+            return int(route.link in relay_links and route.target_id in broken & direct)
+
+        ranks = {(route.source_id, route.target_id, route.link): rank(route) for route in snapshot.routes}
+        idle, result = None, SelectionRound((), (), ())
+        for level in sorted(set(ranks.values()) | {0}):
+            taken = {(item.source_id, item.target_id, item.link) for item in result.selections}
+            tried = replace(snapshot, routes=tuple(
+                route for route in snapshot.routes
+                if ranks[key := (route.source_id, route.target_id, route.link)] == 0 or key in taken
+                or ranks[key] <= level and route.target_id in (idle or ())
+            ))
+            if idle is None:
+                result = select_assignments(tried)
+            else:
+                extra = select_assignments(replace(
+                    self.after(tried, result.selections),
+                    routes=tuple(route for route in tried.routes if route.target_id in idle),
+                ))
+                result = SelectionRound(
+                    (*result.selections, *extra.selections),
+                    (*(item for item in result.waiting if item.target_id not in idle),
+                     *(item for item in extra.waiting if item.target_id in idle)),
+                    tuple(dict.fromkeys((*result.rejected, *extra.rejected))),
+                )
+            served = {selection.target_id for selection in result.selections}
+            idle = {device.device_id for device in snapshot.devices
+                    if device.device_id in broken - served and 0 in device.rx_slot_free_in_ms}
+            if not idle:
+                break
+        return tried, result
 
     @staticmethod
     def after(snapshot, selections):
