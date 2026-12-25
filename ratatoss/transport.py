@@ -4,6 +4,7 @@ import asyncio
 import errno
 import hashlib
 import ipaddress
+import logging
 import math
 import os
 import platform
@@ -60,6 +61,124 @@ class RouteSample:
     elapsed_ns: int
 
 
+# Milestones of one direct session, in order (#181). Each maps fixed Croc
+# debug phrases to a name. A milestone not observed is reported as unknown.
+SESSION_MILESTONES = ("rendezvous", "paired", "probe", "direct", "stream", "first_byte", "first_ack", "end")
+SESSION_FAMILIES = ("v4", "v6", "unknown")
+SESSION_LOGGER = logging.getLogger("ratatoss.transport")
+_SAFE_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
+
+
+class SessionTrace:
+    """Milestones of one Croc session, as offsets from process start.
+
+    Only fixed phrases are matched and only names, numbers and fixed codes are
+    kept: never the raw line, an address, a session code or a file name.
+    """
+
+    _reached = (
+        (re.compile(rb"\bstartup milestone relay-control-ready elapsed="), "rendezvous"),
+        (re.compile(rb"\bstartup milestone peer-pake-complete elapsed="), "paired"),
+        (re.compile(rb"\bTailcat bootstrap region prepared\b|\bTailcat transport: starting Tailcat server\b"
+                    rb"|\bTailcat transport: path=connecting\b"), "probe"),
+        (re.compile(rb"\bTailcat transport: path=direct\b"), "direct"),
+        (re.compile(rb"\bstartup milestone transport-ready elapsed=|\bselected (?:staged )?Tailcat data transport\b"),
+         "stream"),
+        (re.compile(rb"\bstartup milestone first-decrypted-data-byte elapsed="), "first_byte"),
+        (re.compile(rb"^Ratatoss RX batch: "), "first_ack"),
+    )
+    # The step a fixed Tailcat failure phrase belongs to.
+    _failed = (
+        (re.compile(rb"\bTailcat (?:preparation|listener setup|offer creation) failed:"), "probe"),
+        (re.compile(rb"\bTailcat peer connection failed:"), "direct"),
+        (re.compile(rb"\bTailcat transport selection failed:"), "stream"),
+    )
+    _lost = re.compile(rb"\bTailcat transport: direct path lost\b")
+    _family = re.compile(rb"\bTailcat transport: path=direct family=(v4|v6)(?=\s|$)")
+    _progress = re.compile(rb"^\s*(?:1/1 )?batch-[^\r\n]*?\s+(\d{1,3})%\s*\|")
+
+    def __init__(self, started: float):
+        self.started = started
+        self.reached: dict[str, int] = {}
+        self.failed: dict[str, int] = {}
+        self.family = "unknown"
+        self.lost_ms: int | None = None
+        self.derp_data_bytes: int | None = None
+        self.relay_blocked_packets: int | None = None
+
+    def _offset(self, observed: float) -> int:
+        return max(0, math.floor((observed - self.started) * 1000))
+
+    def observe(self, frame: bytes, observed: float) -> None:
+        at = self._offset(observed)
+        for pattern, name in self._reached:
+            if name not in self.reached and pattern.search(frame):
+                self.reached[name] = at
+        for pattern, name in self._failed:
+            if name not in self.failed and pattern.search(frame):
+                self.failed[name] = at
+        if self.lost_ms is None and self._lost.search(frame):
+            self.lost_ms = at
+        if family := self._family.search(frame):
+            self.family = family[1].decode("ascii")
+        if "first_byte" not in self.reached and (progress := self._progress.match(frame)) and int(progress[1]) > 0:
+            self.reached["first_byte"] = at
+
+    def counters(self, summary: "TailcatSummary | None") -> None:
+        if summary is not None:
+            self.derp_data_bytes = summary.derp_data_bytes
+            self.relay_blocked_packets = summary.relay_blocked_packets
+
+    def stage(self) -> str:
+        """The step a failed session stopped at: the first failed or the first missing step."""
+        for name in SESSION_MILESTONES[:-1]:
+            if name in self.failed:
+                return name
+        last = None
+        for name in SESSION_MILESTONES[:-1]:
+            if name in self.reached:
+                last = name
+        if last is None:
+            return "unknown"
+        index = SESSION_MILESTONES.index(last)
+        return SESSION_MILESTONES[index + 1] if index + 1 < len(SESSION_MILESTONES) - 1 else last
+
+    def probe_ms(self, end_ms: int) -> int | None:
+        """Time spent opening a direct path, kept apart from a later loss of that path."""
+        start = self.reached.get("probe")
+        if start is None:
+            return None
+        stop = self.reached.get("direct", self.failed.get("direct", self.failed.get("probe", end_ms)))
+        return max(0, stop - start)
+
+    def lost_after_ms(self) -> int | None:
+        """How long an open direct path lasted before Croc reported it lost (10 s grace)."""
+        direct = self.reached.get("direct")
+        if self.lost_ms is None or direct is None:
+            return None
+        return max(0, self.lost_ms - direct)
+
+    def record(self, role: str, session: str, outcome: str, end_ms: int) -> str:
+        def mark(name: str) -> str:
+            if name == "end":
+                return f"end=+{end_ms}"
+            if name in self.failed:
+                return f"{name}=failed+{self.failed[name]}"
+            if name in self.reached:
+                return f"{name}=+{self.reached[name]}"
+            return f"{name}=unknown"
+
+        def number(value: int | None) -> str:
+            return "unknown" if value is None else str(value)
+
+        stage = "end" if outcome == "OK" else self.stage()
+        return (f"direct session {session} {role}: outcome={outcome} stage={stage} family={self.family} "
+                f"probe_ms={number(self.probe_ms(end_ms))} lost_after_ms={number(self.lost_after_ms())} "
+                f"relay_blocked_packets={number(self.relay_blocked_packets)} "
+                f"derp_data_bytes={number(self.derp_data_bytes)} "
+                + " ".join(mark(name) for name in SESSION_MILESTONES))
+
+
 class _PayloadProgress:
     """Extract only progress timestamps and a bounded Tailcat summary."""
 
@@ -93,8 +212,10 @@ class _PayloadProgress:
 
     def __init__(self, *, observe_progress: bool = True, observe_tailcat: bool = False,
                  observe_measurement: bool = False, observe_batches: bool = False,
-                 rendezvous: str | None = None):
+                 rendezvous: str | None = None, started: float | None = None):
         self.observe_progress = observe_progress
+        # Session milestones for node.log (#181), kept for Tailcat sessions only.
+        self.trace = SessionTrace(started) if observe_tailcat and started is not None else None
         self.observe_tailcat = observe_tailcat
         self.observe_measurement = observe_measurement
         self.route_sample = None
@@ -111,6 +232,8 @@ class _PayloadProgress:
         self.rendezvous_unreachable = False
 
     def feed(self, frame: bytes, observed: float, *, complete: bool = True):
+        if self.trace is not None and complete:
+            self.trace.observe(frame, observed)
         if self.observe_tailcat and complete and self.setup_ms is None:
             if ready := self._transport_ready.search(frame):
                 self.setup_ms = self._duration_ms(ready[1])
@@ -277,6 +400,7 @@ class ProcessRun:
     tailcat_summary: TailcatSummary | None = None
     route_sample: RouteSample | None = None
     setup_ms: int | None = None
+    trace: SessionTrace | None = None
 
 
 class CrocError(RuntimeError):
@@ -767,7 +891,7 @@ class CrocAdapter:
         observe_measurement = role == "rx" and self.measure_route
         output = _PayloadProgress(observe_progress=observe_progress, observe_tailcat=observe_tailcat,
                                   observe_measurement=observe_measurement, observe_batches=on_complete is not None,
-                                  rendezvous=self.relay.endpoint)
+                                  rendezvous=self.relay.endpoint, started=started)
 
         # Allow two intervals for rendezvous and the first verified batch.
         run_deadline = deadline
@@ -840,16 +964,42 @@ class CrocAdapter:
             tailcat_summary=output.tailcat,
             route_sample=output.route_sample,
             setup_ms=output.setup_ms,
+            trace=output.trace,
         )
         if self.relay.direct_only:
             error = self._direct_only_outcome(error, output)
         if (error is not None and error.code in ("CROC_EXIT_NONZERO", "TRANSPORT_TIMEOUT")
                 and output.rendezvous_unreachable):
             error = CrocError("CROC_RENDEZVOUS_UNREACHABLE")
+        try:
+            self._log_session(role, batch, output, error, result)
+        except Exception:  # A diagnostic record must never change the transfer outcome.
+            SESSION_LOGGER.warning("direct session record skipped")
         if error:
             error.process = result
             raise error
         return result
+
+    @staticmethod
+    def _log_session(role, batch, output, error, result):
+        """Write one record per Tailcat session so both ends can be matched (#181).
+
+        The session is named by the first assignment ID prefix, which both ends share.
+        """
+        trace = output.trace
+        if trace is None:
+            return
+        if output.rendezvous_unreachable:
+            trace.failed.setdefault("rendezvous", trace._offset(result.stopped_monotonic))
+        trace.counters(output.tailcat)
+        first = batch[0] if isinstance(batch, tuple) else batch
+        session = first.attempt_id.hex[:8]
+        code = getattr(error, "code", None)
+        outcome = "OK" if error is None else (code if isinstance(code, str) and _SAFE_CODE.fullmatch(code)
+                                              else "UNKNOWN")
+        end_ms = trace._offset(result.stopped_monotonic)
+        SESSION_LOGGER.log(logging.INFO if error is None else logging.WARNING, "%s",
+                           trace.record(role.upper(), session, outcome, end_ms))
 
     @staticmethod
     def _direct_only_outcome(error, output):
