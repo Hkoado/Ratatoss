@@ -1,3 +1,391 @@
+diff --git a/internal/tailcat/ratatoss_path.go b/internal/tailcat/ratatoss_path.go
+new file mode 100644
+index 0000000..3fd03af
+--- /dev/null
++++ b/internal/tailcat/ratatoss_path.go
+@@ -0,0 +1,141 @@
++// Ratatoss additions to Croc's vendored Tailcat package.
++//
++// Upstream sends the meow ping and each endpoint advertisement once. Both
++// travel over DERP without delivery guarantees, so one lost or early packet
++// left a session without any direct path. Both messages are idempotent, so
++// they are repeated here until they have done their job.
++
++package tailcat
++
++import (
++	"context"
++	"fmt"
++	"net/netip"
++	"strings"
++	"sync/atomic"
++	"time"
++
++	// Tailcat leaves this out, so magicsock never asks the router for a port.
++	_ "tailscale.com/feature/condregister/portmapper"
++	"tailscale.com/ipn/ipnstate"
++	"tailscale.com/types/key"
++	"tailscale.com/util/clientmetric"
++)
++
++const (
++	ratatossMeowInterval      = time.Second
++	ratatossAdvertiseInterval = 2 * time.Second
++	ratatossAdvertiseWindow   = 30 * time.Second
++)
++
++// ratatossPath counts the path setup of this process. It holds numbers only.
++var ratatossPath struct {
++	meowSent, meowReceived, meowedReceived, advertised atomic.Int64
++	private4, public4, global6                         atomic.Int64
++}
++
++// ratatossMeow waits for the meowed ack and resends the ping until it arrives.
++func ratatossMeow(ctx context.Context, meowed <-chan struct{}, interval time.Duration, resend func()) error {
++	ticker := time.NewTicker(interval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-meowed:
++			return nil
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-ticker.C:
++			resend()
++		}
++	}
++}
++
++// ratatossRepeat runs advertise on each tick until direct reports true, done
++// closes or the window ends.
++func ratatossRepeat(done <-chan struct{}, interval, window time.Duration, direct func() bool, advertise func()) {
++	ticker := time.NewTicker(interval)
++	defer ticker.Stop()
++	end := time.NewTimer(window)
++	defer end.Stop()
++	for {
++		select {
++		case <-done:
++			return
++		case <-end.C:
++			return
++		case <-ticker.C:
++			if direct() {
++				return
++			}
++			advertise()
++		}
++	}
++}
++
++// ratatossDue reports whether this caller may resend now. The streams of one
++// client share last, so together they resend once per interval.
++func ratatossDue(last *atomic.Int64, interval time.Duration) bool {
++	now, previous := time.Now().UnixNano(), last.Load()
++	return now-previous >= int64(interval*3/4) && last.CompareAndSwap(previous, now)
++}
++
++// ratatossKeepAdvertising repeats the endpoint advertisement to one peer while
++// that peer lacks a direct path.
++func (b *locoBackend) ratatossKeepAdvertising(peer key.NodePublic) {
++	ratatossRepeat(b.sys.Engine.Get().Done(), ratatossAdvertiseInterval, ratatossAdvertiseWindow,
++		func() bool { return b.ratatossDirect(peer) }, func() { b.advertiseEndpoints(peer) })
++}
++
++func (b *locoBackend) ratatossDirect(peer key.NodePublic) bool {
++	sb := ipnstate.StatusBuilder{WantPeers: true}
++	b.sys.MagicSock.Get().UpdateStatus(&sb)
++	status := sb.Status().Peer[peer]
++	return status != nil && status.CurAddr != ""
++}
++
++// ratatossAdvertising records how many endpoints of each kind are advertised.
++func ratatossAdvertising(eps []netip.AddrPort) {
++	var private4, public4, global6 int64
++	for _, ep := range eps {
++		switch addr := ep.Addr().Unmap(); {
++		case addr.Is6():
++			if addr.IsGlobalUnicast() {
++				global6++
++			}
++		case addr.IsPrivate():
++			private4++
++		case addr.IsGlobalUnicast():
++			public4++
++		}
++	}
++	ratatossPath.advertised.Add(1)
++	ratatossPath.private4.Store(private4)
++	ratatossPath.public4.Store(public4)
++	ratatossPath.global6.Store(global6)
++}
++
++// RatatossPathDiagnostics describes this process's path setup with fixed names
++// and counts. It never contains an address or a key.
++func RatatossPathDiagnostics() string {
++	metrics := make(map[string]int64)
++	var mapSent, mapOK int64
++	for _, metric := range clientmetric.Metrics() {
++		if strings.HasPrefix(metric.Name(), "magicsock_disco_") {
++			metrics[metric.Name()] = metric.Value()
++		}
++		switch metric.Name() {
++		case "portmap_pcp_sent", "portmap_pmp_sent", "portmap_upnp_sent":
++			mapSent += metric.Value()
++		case "portmap_pcp_ok", "portmap_pmp_ok", "portmap_upnp_ok":
++			mapOK += metric.Value()
++		}
++	}
++	return fmt.Sprintf("meow_tx=%d meow_rx=%d meowed_rx=%d adv_tx=%d adv_rx=%d ep_lan4=%d ep_wan4=%d ep_v6=%d "+
++		"ping_tx=%d ping_rx=%d pong_tx=%d pong_rx=%d map_tx=%d map_ok=%d",
++		ratatossPath.meowSent.Load(), ratatossPath.meowReceived.Load(), ratatossPath.meowedReceived.Load(),
++		ratatossPath.advertised.Load(), metrics["magicsock_disco_recv_callmemaybe"],
++		ratatossPath.private4.Load(), ratatossPath.public4.Load(), ratatossPath.global6.Load(),
++		metrics["magicsock_disco_sent_ping"], metrics["magicsock_disco_recv_ping"],
++		metrics["magicsock_disco_sent_pong"], metrics["magicsock_disco_recv_pong"],
++		mapSent, mapOK)
++}
+diff --git a/internal/tailcat/ratatoss_path_test.go b/internal/tailcat/ratatoss_path_test.go
+new file mode 100644
+index 0000000..58c10a7
+--- /dev/null
++++ b/internal/tailcat/ratatoss_path_test.go
+@@ -0,0 +1,129 @@
++package tailcat
++
++import (
++	"context"
++	"net/netip"
++	"regexp"
++	"sync/atomic"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"tailscale.com/net/portmapper/portmappertype"
++	"tailscale.com/tailcfg"
++	"tailscale.com/tstest/integration"
++	"tailscale.com/types/key"
++)
++
++func TestRatatossMeowIsResentUntilAcknowledged(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
++		defer cancel()
++		meowed, resent := make(chan struct{}), 0
++		err := ratatossMeow(ctx, meowed, time.Second, func() {
++			if resent++; resent == 3 { // the first pings were lost
++				close(meowed)
++			}
++		})
++		if err != nil || resent != 3 {
++			t.Fatalf("err = %v, resent = %d", err, resent)
++		}
++	})
++}
++
++func TestRatatossStreamsShareOneResend(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		var last atomic.Int64
++		sent := 0
++		for range 3 {
++			for range 8 {
++				if ratatossDue(&last, time.Second) {
++					sent++
++				}
++			}
++			time.Sleep(time.Second)
++		}
++		if sent != 3 {
++			t.Fatalf("sent = %d, want 3", sent)
++		}
++	})
++}
++
++func TestRatatossMeowKeepsTheDeadline(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
++		defer cancel()
++		started := time.Now()
++		if err := ratatossMeow(ctx, make(chan struct{}), time.Second, func() {}); err == nil {
++			t.Fatal("no error without an answer")
++		}
++		if waited := time.Since(started); waited != 10*time.Second {
++			t.Fatalf("waited %v", waited)
++		}
++	})
++}
++
++func TestRatatossAdvertisingStops(t *testing.T) {
++	never := func() bool { return false }
++	for name, c := range map[string]struct {
++		direct func() bool
++		close  bool
++		want   int
++	}{
++		"window": {never, false, 14}, "direct": {func() bool { return true }, false, 0}, "closed": {never, true, 0},
++	} {
++		t.Run(name, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				done, sent := make(chan struct{}), 0
++				if c.close {
++					close(done)
++				}
++				ratatossRepeat(done, 2*time.Second, 29*time.Second, c.direct, func() { sent++ })
++				if sent != c.want {
++					t.Fatalf("sent = %d, want %d", sent, c.want)
++				}
++			})
++		})
++	}
++}
++
++func TestRatatossAsksTheRouterForAPort(t *testing.T) {
++	if _, ok := portmappertype.HookNewPortMapper.GetOk(); !ok {
++		t.Fatal("port mapping is not linked in")
++	}
++}
++
++func TestRatatossPathDiagnosticsHaveNoAddress(t *testing.T) {
++	ratatossAdvertising([]netip.AddrPort{
++		netip.MustParseAddrPort("192.168.7.9:41641"), netip.MustParseAddrPort("203.0.113.5:41641"),
++		netip.MustParseAddrPort("[2001:db8::5]:41641"), netip.MustParseAddrPort("[fe80::5]:41641"),
++	})
++	line := RatatossPathDiagnostics()
++	if !regexp.MustCompile(`^([a-z0-9_]+=\d+ ?)+$`).MatchString(line) {
++		t.Fatalf("unexpected line %q", line)
++	}
++	if !regexp.MustCompile(` ep_lan4=1 ep_wan4=1 ep_v6=1 `).MatchString(line) {
++		t.Fatalf("unexpected counts %q", line)
++	}
++}
++
++// The first pings reach DERP before the server does and are dropped there.
++func TestRatatossClientReachesAServerThatJoinsLate(t *testing.T) {
++	dm := integration.RunDERPAndSTUN(t, mkLogger(t, "derpstun"), "127.0.0.1")
++	priv := key.NewNode()
++	s := &Server{Key: priv, Logf: mkLogger(t, "server"), Region: dm.Regions[1]}
++	t.Cleanup(func() { s.Close() })
++	info := ConnInfo{ServerPublic: NodePublic{NodePublic: priv.Public()}, Region: []*tailcfg.DERPRegion{dm.Regions[1]}}
++	c := &Client{Server: info.ConnBlob(), Logf: mkLogger(t, "client")}
++	t.Cleanup(func() { c.Close() })
++	started := make(chan error, 1)
++	time.AfterFunc(3*time.Second, func() { started <- s.Start() })
++	res, err := c.Ping(t.Context())
++	if startErr := <-started; startErr != nil {
++		t.Fatal(startErr)
++	}
++	if err != nil {
++		t.Fatalf("Ping = %v", err)
++	}
++	t.Logf("connected after %v", res.Latency)
++}
+diff --git a/internal/tailcat/tailcat.go b/internal/tailcat/tailcat.go
+index 77196ed..768a825 100644
+--- a/internal/tailcat/tailcat.go
++++ b/internal/tailcat/tailcat.go
+@@ -411,6 +411,7 @@ func (s *Server) StartContext(ctx context.Context) error {
+ 			return true // server ignores meowed
+ 		}
+ 		if _, discoPub, ok := ParseMeowPing(pkt); ok {
++			ratatossPath.meowReceived.Add(1)
+ 			mc := lb.sys.MagicSock.Get()
+ 			go func() {
+ 				// Only reply once the client is fully added as a peer:
+@@ -1093,7 +1094,9 @@ func (b *locoBackend) onEngineStatus(st *wgengine.Status, err error) {
+ // direct path to us and teaches us its address from the pings we
+ // receive back. It's called whenever our endpoints change and when a
+ // peer first completes the meow handshake, and is idempotent.
+-func (b *locoBackend) advertiseEndpoints() {
++//
++// Ratatoss: with only set, just those peers are told.
++func (b *locoBackend) advertiseEndpoints(only ...key.NodePublic) {
+ 	if runtime.GOOS == "js" {
+ 		// In browsers this does nothing: js/wasm has no UDP, so
+ 		// peers disco-pinging whatever endpoints magicsock reports
+@@ -1112,11 +1115,15 @@ func (b *locoBackend) advertiseEndpoints() {
+ 	if len(eps) == 0 || len(peers) == 0 {
+ 		return
+ 	}
++	ratatossAdvertising(eps)
+ 	payload := (&disco.CallMeMaybe{MyNumber: eps}).AppendMarshal(nil)
+ 	discoPriv := nodePrivateAsDiscoPrivate(b.priv)
+ 	mc := b.sys.MagicSock.Get()
+ 	regionID := b.derpRegionID()
+ 	for _, p := range peers {
++		if len(only) > 0 && !slices.Contains(only, p.Key()) {
++			continue
++		}
+ 		// Frame and seal the message the same way magicsock's
+ 		// sendDiscoMessage does, so the peer's stock magicsock
+ 		// processes it natively.
+@@ -1301,6 +1308,7 @@ func (b *locoBackend) onMeow(src key.NodePublic, discoPub key.DiscoPublic) bool
+ 	// Tell the new client our UDP endpoints so both sides can attempt
+ 	// a direct path. Async because advertiseEndpoints takes b.mu.
+ 	go b.advertiseEndpoints()
++	go b.ratatossKeepAdvertising(src)
+ 	return true
+ }
+ 
+@@ -1410,6 +1418,8 @@ type Client struct {
+ 	ci       ConnInfo      // of server
+ 	meowWait chan struct{} // closed on first meowed message from server
+ 
++	ratatossMeowAt atomic.Int64 // when any stream last resent the meow ping
++
+ 	serverAddr netip.Addr
+ 
+ 	startMu sync.Mutex      // guards key, started, and the one-time startup work
+@@ -1488,12 +1498,14 @@ func (c *Client) initLocked() error {
+ 		// The server just learned who we are; tell it our UDP
+ 		// endpoints so both sides can attempt a direct path.
+ 		lb.advertiseEndpoints()
++		lb.ratatossKeepAdvertising(c.ci.ServerPublic.NodePublic)
+ 	})
+ 	lb.onDERPRecv = func(regionID tailcfg.DERPRegionID, src key.NodePublic, pkt []byte) bool {
+ 		if !IsMeowPacket(pkt) {
+ 			return false
+ 		}
+ 		if IsMeowedPacket(pkt) {
++			ratatossPath.meowedReceived.Add(1)
+ 			go onMeowed()
+ 			return true
+ 		}
+@@ -1637,8 +1649,8 @@ func (c *Client) Ping(ctx context.Context) (PingResult, error) {
+ 	return res, err
+ }
+ 
+-// ping sends a single meow ping and waits for the meowed ack. The
+-// client must be started.
++// ping sends a meow ping, resends it while unanswered (Ratatoss) and waits
++// for the meowed ack. The client must be started.
+ func (c *Client) ping(ctx context.Context) (PingResult, error) {
+ 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+ 	defer cancel()
+@@ -1659,12 +1671,18 @@ func (c *Client) ping(ctx context.Context) (PingResult, error) {
+ 		return zero, fmt.Errorf("meow not sent")
+ 	}
+ 
+-	select {
+-	case <-c.meowWait:
+-		return PingResult{time.Since(t0)}, nil
+-	case <-ctx.Done():
+-		return zero, ctx.Err()
++	ratatossPath.meowSent.Add(1)
++	if err := ratatossMeow(ctx, c.meowWait, ratatossMeowInterval, func() {
++		if !ratatossDue(&c.ratatossMeowAt, ratatossMeowInterval) {
++			return
++		}
++		if sent, err := mc.SendDERPPacketTo(dstNode, derpRegion, pkt); sent && err == nil {
++			ratatossPath.meowSent.Add(1)
++		}
++	}); err != nil {
++		return zero, err
+ 	}
++	return PingResult{time.Since(t0)}, nil
+ }
+ 
+ // DiscoPing sends a disco ping to the server and reports how the pong
 diff --git a/src/cli/cli.go b/src/cli/cli.go
 index ab249b0..e30604a 100644
 --- a/src/cli/cli.go
@@ -189,13 +577,14 @@ index 86724c0..0eea243 100644
  				pathToFile := path.Join(
 diff --git a/src/croc/ratatoss_direct.go b/src/croc/ratatoss_direct.go
 new file mode 100644
-index 0000000..3602b39
+index 0000000..f0077f6
 --- /dev/null
 +++ b/src/croc/ratatoss_direct.go
-@@ -0,0 +1,44 @@
+@@ -0,0 +1,77 @@
 +package croc
 +
 +import (
++	"context"
 +	"errors"
 +	"time"
 +
@@ -215,6 +604,9 @@ index 0000000..3602b39
 +	// ratatossDirectLossGrace is how long an open bundle may lack a direct path
 +	// before the transfer stops. Packets are withheld from relays meanwhile.
 +	ratatossDirectLossGrace = 10 * time.Second
++	// ratatossPathLogInterval repeats the path counts during setup, so a peer
++	// stopped from outside still leaves its last state in the log.
++	ratatossPathLogInterval = 5 * time.Second
 +)
 +
 +var errRatatossDirectOnlyUnsupported = errors.New("direct-only unsupported by peer")
@@ -229,6 +621,35 @@ index 0000000..3602b39
 +	counters := tailcattransport.DirectOnlyCounters()
 +	log.Debugf("Tailcat relay counters: derp_data_bytes=%d relay_blocked_packets=%d direct_only=%t",
 +		counters.DERPDataBytes, counters.BlockedPackets, counters.Enabled)
++	logRatatossPath()
++}
++
++// logRatatossPath records how far path setup got. The line has only counts.
++func logRatatossPath() {
++	log.Debugf("Tailcat path setup: %s", tailcattransport.PathDiagnostics())
++}
++
++// watchRatatossPath logs the path counts until setup ends.
++func (c *Client) watchRatatossPath(setup context.Context, attempt *transferAttemptState) {
++	if !c.Options.DirectOnly {
++		return
++	}
++	var selected <-chan struct{}
++	if attempt != nil {
++		selected = attempt.tailcat.setupDone
++	}
++	ticker := time.NewTicker(ratatossPathLogInterval)
++	defer ticker.Stop()
++	for {
++		select {
++		case <-setup.Done():
++			return
++		case <-selected:
++			return
++		case <-ticker.C:
++			logRatatossPath()
++		}
++	}
 +}
 +
 +func (c *Client) ratatossPolicy() string {
@@ -315,10 +736,10 @@ index 0000000..2290551
 +	return ""
 +}
 diff --git a/src/croc/tailcat_data_transport.go b/src/croc/tailcat_data_transport.go
-index 35a957c..2048a54 100644
+index 35a957c..681f468 100644
 --- a/src/croc/tailcat_data_transport.go
 +++ b/src/croc/tailcat_data_transport.go
-@@ -123,8 +123,11 @@ func (b *tailcatDataBundle) Close() error {
+@@ -123,8 +123,12 @@ func (b *tailcatDataBundle) Close() error {
  		if b.cleanup != nil {
  			b.closeErr = b.cleanup()
  		}
@@ -329,11 +750,12 @@ index 35a957c..2048a54 100644
 +			"derp_data_bytes=%d relay_blocked_packets=%d direct_only=%t",
 +			stats.Path, stats.StreamCount, stats.SetupDuration, stats.BytesSent, stats.BytesReceived,
 +			counters.DERPDataBytes, counters.BlockedPackets, counters.Enabled)
++		logRatatossPath()
  	})
  	return b.closeErr
  }
 diff --git a/src/croc/tailcat_negotiation.go b/src/croc/tailcat_negotiation.go
-index c84a157..ddc759b 100644
+index c84a157..cbe8a2b 100644
 --- a/src/croc/tailcat_negotiation.go
 +++ b/src/croc/tailcat_negotiation.go
 @@ -36,6 +36,7 @@ type tailcatClientState struct {
@@ -394,6 +816,22 @@ index c84a157..ddc759b 100644
  	return fmt.Errorf("%w: %s: %w", ErrDERPConnection, stage, safeErr)
  }
  
+@@ -384,6 +402,7 @@ func (c *Client) closeTailcatBundle() {
+ 
+ func (c *Client) activateTailcatSender(attempt *transferAttemptState) error {
+ 	setupCtx, cancel, deadline := attempt.beginTailcatSetup(c.stop.ctx)
++	go c.watchRatatossPath(setupCtx, attempt)
+ 	decisionDeadline := deadline.Add(-2 * time.Second)
+ 	listenResult := make(chan tailcatListenResult)
+ 	go func() {
+@@ -653,6 +672,7 @@ func (c *Client) processTailcatOffer(m message.Message, attempt *transferAttempt
+ 	}
+ 
+ 	setupCtx, cancel, deadline := attempt.beginTailcatSetup(c.stop.ctx)
++	go c.watchRatatossPath(setupCtx, attempt)
+ 	dialResult := make(chan tailcatDialResult)
+ 	go func() {
+ 		bundle, err := c.dialTailcatData(setupCtx, tokenValue)
 diff --git a/src/pakekey/pakekey.go b/src/pakekey/pakekey.go
 index 73e5fcd..1863be5 100644
 --- a/src/pakekey/pakekey.go
@@ -615,10 +1053,10 @@ index 0000000..8c44552
 +}
 diff --git a/src/tailcattransport/ratatoss_direct_supported.go b/src/tailcattransport/ratatoss_direct_supported.go
 new file mode 100644
-index 0000000..8e5b4b2
+index 0000000..dd063d3
 --- /dev/null
 +++ b/src/tailcattransport/ratatoss_direct_supported.go
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,35 @@
 +//go:build !croc_no_tailcat && (linux || windows || darwin || freebsd || openbsd)
 +
 +package tailcattransport
@@ -626,6 +1064,7 @@ index 0000000..8e5b4b2
 +import (
 +	"time"
 +
++	"github.com/schollz/croc/v11/internal/tailcat"
 +	"tailscale.com/wgengine/magicsock"
 +)
 +
@@ -644,6 +1083,9 @@ index 0000000..8e5b4b2
 +		BlockedPackets: counters.BlockedPackets,
 +	}
 +}
++
++// PathDiagnostics describes this process's path setup with counts only.
++func PathDiagnostics() string { return tailcat.RatatossPathDiagnostics() }
 +
 +// MeasureDirectReceive enables route observation for the dedicated Croc RX process.
 +func MeasureDirectReceive() { magicsock.StartRatatossRX() }
@@ -715,10 +1157,10 @@ index 0000000..975372b
 +}
 diff --git a/src/tailcattransport/ratatoss_direct_unsupported.go b/src/tailcattransport/ratatoss_direct_unsupported.go
 new file mode 100644
-index 0000000..0350347
+index 0000000..25e1c9e
 --- /dev/null
 +++ b/src/tailcattransport/ratatoss_direct_unsupported.go
-@@ -0,0 +1,18 @@
+@@ -0,0 +1,21 @@
 +//go:build croc_no_tailcat || (!linux && !windows && !darwin && !freebsd && !openbsd)
 +
 +package tailcattransport
@@ -735,10 +1177,13 @@ index 0000000..0350347
 +	return DirectOnlyStats{Enabled: directOnlyGrace.Load() > 0}
 +}
 +
++// PathDiagnostics is empty without Tailcat.
++func PathDiagnostics() string { return "" }
++
 +func MeasureDirectReceive()     {}
 +func DirectReceiveKind() string { return "" }
 diff --git a/src/version/version.go b/src/version/version.go
-index a239728..2429adf 100644
+index a239728..b3ee857 100644
 --- a/src/version/version.go
 +++ b/src/version/version.go
 @@ -2,4 +2,4 @@
@@ -746,4 +1191,4 @@ index a239728..2429adf 100644
  
  // Value is the current croc release version.
 -const Value = "11.6.5"
-+const Value = "11.6.5-ratatoss.direct.5"
++const Value = "11.6.5-ratatoss.direct.6"

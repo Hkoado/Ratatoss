@@ -124,7 +124,7 @@
     const note = element("p", "rt-transfer-note", "Dữ liệu relay đi qua máy chủ của bên thứ ba.");
     note.id = `advance-relay-note-${offerId}`;
     relay.setAttribute("aria-describedby", note.id);
-    relayLabel.append(relay, "Nếu 1 phút chưa nhận thêm được dữ liệu thì tự chuyển sang relay");
+    relayLabel.append(relay, "Nếu 30 giây chưa nhận thêm được dữ liệu thì tự chuyển sang relay");
 
     const actions = element("div", "rt-actions");
     const decide = (decision) => emit(root, "ratatoss:offer-decision", {

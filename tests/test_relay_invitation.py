@@ -124,7 +124,7 @@ class RelayInvitationTests(ControllerFixture):
             self.reconcile(registry, self.peer, job, [])
         runtime = self.runtime()
         runtime.startup()
-        for seconds in (30, 29, 1):
+        for seconds in (15, 14, 1):
             self.now += seconds * 1000
             with runtime.transaction() as registry:
                 self.refresh(registry, job, source_tx=2)
@@ -151,7 +151,7 @@ class RelayInvitationTests(ControllerFixture):
 
     def test_changed_profile_requires_confirmation_even_after_auto_activation(self):
         job = self.start(advance=True)
-        self.now += 60_000
+        self.now += 30_000
         runtime = self.runtime()
         with runtime.transaction() as registry:
             self.refresh(registry, job)
@@ -209,7 +209,7 @@ class RelayInvitationTests(ControllerFixture):
             self.refresh(registry, job, source_tx=2)
             self.reconcile(registry, self.source, job, [0, 1])
             self.reconcile(registry, self.target, job, [0])
-        for step in (35_000, 24_999, 1):
+        for step in (20_000, 9_999, 1):
             self.now += step
             with runtime.transaction() as registry:
                 for device in self.boots:

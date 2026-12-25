@@ -1,5 +1,6 @@
 """#181: each Tailcat session leaves one record with its milestones in node.log."""
 
+import asyncio
 import hashlib
 import re
 import tempfile
@@ -92,6 +93,22 @@ class SessionTraceTests(unittest.TestCase):
         self.assertEqual((values["family"], values["relay_blocked_packets"], values["derp_data_bytes"],
                           values["stage"]), ("v6", "14", "0", "end"))
 
+    def test_path_setup_counts_keep_the_last_report(self):
+        counts = (b"meow_tx=%d meow_rx=0 meowed_rx=1 adv_tx=3 adv_rx=0 ep_lan4=1 ep_wan4=1 ep_v6=0 "
+                  b"ping_tx=0 ping_rx=0 pong_tx=0 pong_rx=0 map_tx=2 map_ok=1")
+        trace = trace_of([(6.0, PREFIX + b"Tailcat path setup: " + counts % 1),
+                          (11.0, PREFIX + b"Tailcat path setup: " + counts % 4)])
+        values = fields(trace.record("RX", "05ce29da", "DIRECT_PATH_UNAVAILABLE", 11_000))
+        self.assertEqual((values["meow_tx"], values["meowed_rx"], values["adv_rx"], values["ep_lan4"], values["map_ok"]),
+                         ("4", "1", "0", "1", "1"))
+        self.assertNotIn("path_setup", values)
+
+    def test_missing_or_malformed_path_setup_stays_unknown(self):
+        trace = trace_of([(6.0, PREFIX + b"Tailcat path setup: meow_tx=192.0.2.1:41641")])
+        record = trace.record("RX", "05ce29da", "DIRECT_PATH_UNAVAILABLE", 11_000)
+        self.assertEqual(fields(record)["path_setup"], "unknown")
+        self.assertNotIn("192.0.2.1", record)
+
     def test_old_peer_and_unknown_lines_stay_unknown(self):
         trace = trace_of([(0.5, b"Sending 'batch.bin' (20 B)"), (1.0, b"Tailcat transport: path=sideways"),
                           (2.0, b"startup milestone some-future-step elapsed=1s")])
@@ -168,6 +185,17 @@ class SessionLogTests(unittest.IsolatedAsyncioTestCase):
                       f"stage=direct family=unknown", record)
         self.assertNotIn("test-session-code", record)
         self.assertNotIn(self.batch.filename, record)
+
+    async def test_a_withdrawn_session_still_logs_its_record(self):
+        with self.assertLogs("ratatoss.transport", "WARNING") as logged:
+            running = asyncio.create_task(self.run_direct(RENDEZVOUS + b"\n" + PAIRED + b"\n", None, deliver=False))
+            await asyncio.sleep(0.2)
+            running.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await running
+        record, = logged.output
+        self.assertIn("RX: outcome=CANCELLED stage=probe", record)
+        self.assertNotIn("test-session-code", record)
 
     async def test_lost_path_keeps_the_controller_code(self):
         output = b"\n".join((PROBE, DIRECT, STREAM, PREFIX + b"Tailcat transport: direct path lost")) + b"\n"

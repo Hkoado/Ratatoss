@@ -30,9 +30,9 @@ CROC_VERSION = "11.6.5"
 WINDOWS_X64_SHA256 = "1c59981c97f704baba20c59018c1d19047b67ed9c5a70c460e13d1eb733da22e"
 DARWIN_ARM64_SHA256 = "56d4c1845f2638217c6e8fe2464e3db19db518a0772b570aafbe61af0125a54b"
 # Croc built by packaging/croc-direct with the direct-only patches (#89).
-DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.5"
-DIRECT_ONLY_WINDOWS_X64_SHA256 = "79502767ac5effccc52fe107a006e043766a4220e2fd7ca804d0adef75920f9f"
-DIRECT_ONLY_DARWIN_ARM64_SHA256 = "386f28aaf63656c7eb1fb2e0d65b16f81fada6bb7516512637a49c2fde348e6f"
+DIRECT_ONLY_VERSION = "11.6.5-ratatoss.direct.6"
+DIRECT_ONLY_WINDOWS_X64_SHA256 = "ada16913caaa225c2718dbda4879edb4087def4e2d3a252abca738530d06bb9b"
+DIRECT_ONLY_DARWIN_ARM64_SHA256 = "659e4bdb7414cfe10bc6dc721e851ceaac1aea5e6c11d8763c6616776ab5dd97"
 # Reasons the direct-only profile reports for the target's UI (#9, ADR 0003).
 DIRECT_ONLY_REASONS = ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_UNAVAILABLE", "DIRECT_PATH_LOST",
                        "RELAY_PAYLOAD_DETECTED")
@@ -67,6 +67,9 @@ class RouteSample:
 SESSION_MILESTONES = ("rendezvous", "paired", "probe", "direct", "stream", "first_byte", "first_ack", "end")
 SESSION_FAMILIES = ("v4", "v6", "unknown")
 SESSION_LOGGER = logging.getLogger("ratatoss.transport")
+# Counts Croc reports while it looks for a direct path. tx and rx are this side's.
+PATH_SETUP_COUNTS = ("meow_tx", "meow_rx", "meowed_rx", "adv_tx", "adv_rx", "ep_lan4", "ep_wan4", "ep_v6",
+                     "ping_tx", "ping_rx", "pong_tx", "pong_rx", "map_tx", "map_ok")
 _SAFE_CODE = re.compile(r"[A-Z][A-Z0-9_]{0,39}")
 
 
@@ -97,6 +100,9 @@ class SessionTrace:
     _lost = re.compile(rb"\bTailcat transport: direct path lost\b")
     _family = re.compile(rb"\bTailcat transport: path=direct family=(v4|v6)(?=\s|$)")
     _progress = re.compile(rb"^\s*(?:1/1 )?batch-[^\r\n]*?\s+(\d{1,3})%\s*\|")
+    _path_setup = re.compile(rb"\bTailcat path setup: "
+                             + b" ".join(name.encode("ascii") + rb"=(\d{1,12})" for name in PATH_SETUP_COUNTS)
+                             + rb"(?=\s|$)")
 
     def __init__(self, started: float):
         self.started = started
@@ -108,6 +114,7 @@ class SessionTrace:
         self.loss_source = "unknown"
         self.derp_data_bytes: int | None = None
         self.relay_blocked_packets: int | None = None
+        self.path_setup: tuple[int, ...] | None = None
 
     def _offset(self, observed: float) -> int:
         return max(0, math.floor((observed - self.started) * 1000))
@@ -125,6 +132,8 @@ class SessionTrace:
         if self.lost_ms is None and self._lost.search(frame):
             self.lost_ms = at
             self.loss_source = "croc"
+        if counts := self._path_setup.search(frame):
+            self.path_setup = tuple(map(int, counts.groups()))
         if family := self._family.search(frame):
             self.family = family[1].decode("ascii")
         if "first_byte" not in self.reached and (progress := self._progress.match(frame)) and int(progress[1]) > 0:
@@ -191,7 +200,9 @@ class SessionTrace:
                 f"loss_source={self.loss_source} "
                 f"relay_blocked_packets={number(self.relay_blocked_packets)} "
                 f"derp_data_bytes={number(self.derp_data_bytes)} "
-                + " ".join(mark(name) for name in SESSION_MILESTONES))
+                + " ".join(mark(name) for name in SESSION_MILESTONES)
+                + (" path_setup=unknown" if self.path_setup is None else "".join(
+                    f" {name}={value}" for name, value in zip(PATH_SETUP_COUNTS, self.path_setup))))
 
 
 class _PayloadProgress:
@@ -947,6 +958,7 @@ class CrocAdapter:
             raise CrocError("CROC_SPAWN_FAILED") from None
         exit_code = None
         error = None
+        cancelled = False
         try:
             while time.monotonic() < run_deadline:
                 exit_code = child.poll()
@@ -967,6 +979,9 @@ class CrocAdapter:
                 error = CrocError("CROC_EXIT_NONZERO")
         except CrocError as exc:
             error = exc
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             try:
                 cleanup = child.stop()
@@ -975,6 +990,9 @@ class CrocAdapter:
             finally:
                 if reader is not None:
                     reader.join(timeout=1)
+                if cancelled:
+                    # A withdrawn lease still leaves this side's half of the session.
+                    self._try_log_session(role, batch, output, CrocError("CANCELLED"), time.monotonic())
         if not self.relay.direct_only or not output.relay_payload_detected:
             await drain_batches()
         result = ProcessRun(
@@ -992,17 +1010,21 @@ class CrocAdapter:
         if (error is not None and error.code in ("CROC_EXIT_NONZERO", "TRANSPORT_TIMEOUT")
                 and output.rendezvous_unreachable):
             error = CrocError("CROC_RENDEZVOUS_UNREACHABLE")
-        try:
-            self._log_session(role, batch, output, error, result)
-        except Exception:  # A diagnostic record must never change the transfer outcome.
-            SESSION_LOGGER.warning("direct session record skipped")
+        self._try_log_session(role, batch, output, error, result.stopped_monotonic)
         if error:
             error.process = result
             raise error
         return result
 
+    @classmethod
+    def _try_log_session(cls, *record):
+        try:
+            cls._log_session(*record)
+        except Exception:  # A diagnostic record must never change the transfer outcome.
+            SESSION_LOGGER.warning("direct session record skipped")
+
     @staticmethod
-    def _log_session(role, batch, output, error, result):
+    def _log_session(role, batch, output, error, stopped):
         """Write one record per Tailcat session so both ends can be matched (#181).
 
         The session is named by the first assignment ID prefix, which both ends share.
@@ -1011,14 +1033,14 @@ class CrocAdapter:
         if trace is None:
             return
         if output.rendezvous_unreachable:
-            trace.failed.setdefault("rendezvous", trace._offset(result.stopped_monotonic))
+            trace.failed.setdefault("rendezvous", trace._offset(stopped))
         trace.counters(output.tailcat)
         first = batch[0] if isinstance(batch, tuple) else batch
         session = first.attempt_id.hex[:8]
         code = getattr(error, "code", None)
         outcome = "OK" if error is None else (code if isinstance(code, str) and _SAFE_CODE.fullmatch(code)
                                               else "UNKNOWN")
-        end_ms = trace._offset(result.stopped_monotonic)
+        end_ms = trace._offset(stopped)
         SESSION_LOGGER.log(logging.INFO if error is None else logging.WARNING, "%s",
                            trace.record(role.upper(), session, outcome, end_ms))
 

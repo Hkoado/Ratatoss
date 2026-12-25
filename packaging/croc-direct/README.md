@@ -8,7 +8,7 @@ Bản dựng Croc v11.6.5 có thêm chính sách chỉ truyền trực tiếp th
 
 | Tệp | Áp vào | Thay đổi |
 | --- | --- | --- |
-| [croc-direct-only.patch](patches/croc-direct-only.patch) | Nguồn Croc tại tag `v11.6.5` (commit `b97d50e`) | Cờ `--direct-only` cho cả hai đầu. Bên gửi bắt buộc dùng `--transport derp`. Feature `ratatoss-direct-only-v1` đi trong gói PAKE để báo `direct-only unsupported by peer` khi peer thiếu khả năng. Chính sách được ràng buộc vào transcript xác nhận khóa PAKE, nên peer không bật cùng chính sách sẽ thất bại trước khi mở kênh dữ liệu. Tắt mọi fallback sang croc relay. Bundle Tailcat dừng phiên khi thiếu đường trực tiếp quá 10 giây và ghi `Tailcat transport: direct path lost`. Khi có hoặc đổi đường trực tiếp, bundle ghi `Tailcat transport: path=direct family=v4` hoặc `family=v6`, không ghi địa chỉ. Dòng tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`. Phiên bản báo `11.6.5-ratatoss.direct.5`. |
+| [croc-direct-only.patch](patches/croc-direct-only.patch) | Nguồn Croc tại tag `v11.6.5` (commit `b97d50e`) | Cờ `--direct-only` cho cả hai đầu. Bên gửi bắt buộc dùng `--transport derp`. Feature `ratatoss-direct-only-v1` đi trong gói PAKE để báo `direct-only unsupported by peer` khi peer thiếu khả năng. Chính sách được ràng buộc vào transcript xác nhận khóa PAKE, nên peer không bật cùng chính sách sẽ thất bại trước khi mở kênh dữ liệu. Tắt mọi fallback sang croc relay. Bundle Tailcat dừng phiên khi thiếu đường trực tiếp quá 10 giây và ghi `Tailcat transport: direct path lost`. Khi có hoặc đổi đường trực tiếp, bundle ghi `Tailcat transport: path=direct family=v4` hoặc `family=v6`, không ghi địa chỉ. Khi mở đường, bên nhận gửi lại lời chào `meow` mỗi giây trong hạn 10 giây sẵn có, các luồng của một phiên dùng chung nhịp này, và hai bên báo lại địa chỉ mỗi 2 giây trong tối đa 30 giây cho tới khi có đường trực tiếp. Bản gốc chỉ gửi mỗi gói này một lần qua DERP nên mất một gói là hỏng cả phiên. Dòng `Tailcat path setup:` chỉ ghi số đếm của bước này. Tailcat gốc bỏ phần xin router mở cổng (UPnP, NAT-PMP, PCP) của Tailscale, bản vá nối lại phần này và chỉ xin cổng có hạn 15 phút, không xin cổng vĩnh viễn. Dòng tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`. Phiên bản báo `11.6.5-ratatoss.direct.6`. |
 | [magicsock-direct-only.patch](patches/magicsock-direct-only.patch) | `vendor/tailscale.com` sau `go mod vendor` | Khi bật chính sách, `endpoint.send()` chỉ gửi gói WireGuard tới địa chỉ UDP trực tiếp. Nhánh DERP và peer relay bị bỏ như mất gói, đồng thời đếm số gói bị chặn. Disco vẫn dùng DERP để dò đường. Bộ đếm `derp_data_bytes` ghi số byte WireGuard thực sự giao cho DERP, không gồm disco. |
 
 Mỗi đầu tự thực thi chính sách trong tiến trình của mình. TX không gửi gói tệp qua relay, RX không gửi gói phản hồi qua relay. Kênh điều khiển và PAKE của Croc vẫn đi qua điểm ghép phiên TCP 9009, như ADR 0003 cho phép.
@@ -27,12 +27,12 @@ Digest đã ghim của bản dựng hiện tại:
 
 | Binary | SHA-256 | Byte |
 | --- | --- | --- |
-| `windows-amd64/croc.exe` | `79502767ac5effccc52fe107a006e043766a4220e2fd7ca804d0adef75920f9f` | 24.090.624 |
-| `linux-amd64/croc` | `f7e6d0eb9741ac46e29a094048e0a93b9867f33c70a20ebfbef53b31053f8cd9` | 24.006.780 |
-| `darwin-arm64/croc` | `386f28aaf63656c7eb1fb2e0d65b16f81fada6bb7516512637a49c2fde348e6f` | 22.224.882 |
-| `ratatoss-link/windows-amd64/ratatoss-link.exe` | `e00702523c6b68889e4cd1d59775aafa8409f6d3afb64ac975482c17c8b62892` | 20.658.176 |
-| `ratatoss-link/linux-amd64/ratatoss-link` | `80bb5fcb9e82b5d4d8659fbb15423f2a7012586e8baf84673e8cee8af6196aa4` | 20.619.388 |
-| `ratatoss-link/darwin-arm64/ratatoss-link` | `ea71a7ccb8ea8ecf1ad6d13547b7be71cc0920e44f1f5feaa2e392108c4c5a38` | 18.987.026 |
+| `windows-amd64/croc.exe` | `ada16913caaa225c2718dbda4879edb4087def4e2d3a252abca738530d06bb9b` | 24.342.016 |
+| `linux-amd64/croc` | `801f1107658f8ad42888f5588a0b3adb46b84c2a67179820f847954cd430937d` | 24.256.636 |
+| `darwin-arm64/croc` | `659e4bdb7414cfe10bc6dc721e851ceaac1aea5e6c11d8763c6616776ab5dd97` | 22.463.970 |
+| `ratatoss-link/windows-amd64/ratatoss-link.exe` | `bdfc61cb55796d990ea24e8b0f7288e3693e99e70fb461c27a93dbd598e23995` | 20.908.032 |
+| `ratatoss-link/linux-amd64/ratatoss-link` | `dd470ee9bbeff81c945761b054088d271000333eb4d3c5f0f0eb72880431c716` | 20.865.148 |
+| `ratatoss-link/darwin-arm64/ratatoss-link` | `80aa829944106cd43cd253528ed14efa74e409e8034cfa8d6025d92575626777` | 19.225.906 |
 
 Khi đổi bản vá hoặc toolchain, cập nhật `PINNED_SHA256` trong `build.py` cùng digest tương ứng trong `transport.py`.
 

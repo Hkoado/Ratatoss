@@ -91,6 +91,19 @@ Adapter chỉ chấp nhận lượt có `direct_only=true` và `derp_data_bytes=
 
 Nhật ký phiên ghi `loss_source=croc` khi Croc báo mất đường và `loss_source=first_byte_timeout` khi adapter dừng vì chờ byte đầu. Mốc byte đầu tắt bộ đếm này. Sau đó phiên dùng các giới hạn hiện có của batch và lease.
 
+Cuối bản ghi phiên có số đếm của bước mở đường trực tiếp, tính tại máy ghi log. Bản ghi chỉ có số, không có địa chỉ. Croc in các số này mỗi 5 giây trong lúc mở đường và khi phiên dừng, adapter giữ lần in cuối. `path_setup=unknown` nghĩa là không đọc được dòng nào.
+
+| Trường | Ý nghĩa |
+| --- | --- |
+| `meow_tx`, `meow_rx` | Số lời chào bên nhận đã xếp vào hàng gửi, tính chung mọi luồng của phiên, và số bên gửi đã nhận |
+| `meowed_rx` | Số lần bên nhận được bên gửi đáp lại |
+| `adv_tx`, `adv_rx` | Số lần máy này đã báo địa chỉ của mình, đã nhận địa chỉ của peer |
+| `ep_lan4`, `ep_wan4`, `ep_v6` | Số địa chỉ IPv4 nội bộ, IPv4 công cộng và IPv6 trong lần báo cuối |
+| `ping_tx`, `ping_rx`, `pong_tx`, `pong_rx` | Số gói dò đường trực tiếp |
+| `map_tx`, `map_ok` | Số lần xin router mở cổng UDP (UPnP, NAT-PMP, PCP) và số phản hồi thành công của router, kể cả bước dò. `map_ok` lớn hơn 0 chưa chứng minh router đã mở cổng, `map_ok=0` nghĩa là router không hỗ trợ |
+
+Đọc lần lượt: `meowed_rx=0` là lời chào không tới nơi, `adv_rx=0` là máy này không biết địa chỉ của peer, `ping_tx` lớn mà `pong_rx=0` là gói UDP trực tiếp không đi tới hoặc không quay về. Phiên bị thu hồi khi đang chạy ghi `outcome=CANCELLED`.
+
 #9 ánh xạ các mã này sang lý do hiển thị cho đúng đích và báo `DIRECT_PATH_UNAVAILABLE` lên controller. Tái sử dụng kết nối theo cặp và các ca lab LAN/WAN của #89 chưa chạy.
 
 ## Preflight ngân sách lease chạy

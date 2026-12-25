@@ -27,7 +27,7 @@ import (
 )
 
 // Version is the sidecar's own version; the build checks it against build.py.
-const Version = "1.0.0-ratatoss.2"
+const Version = "1.0.0-ratatoss.3"
 
 const regionPickTimeout = 30 * time.Second
 

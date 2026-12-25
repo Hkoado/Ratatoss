@@ -296,3 +296,68 @@ index 0000000..a478c39
 +		})
 +	}
 +}
+diff --git a/net/portmapper/pcp.go b/net/portmapper/pcp.go
+index f4571da..1a0dced 100644
+--- a/net/portmapper/pcp.go
++++ b/net/portmapper/pcp.go
+@@ -27,7 +27,7 @@ const (
+ 
+ 	// Use the same lifetime as NAT-PMP given that we don't know how long
+ 	// the IP assignment is valid for.
+-	pcpMapLifetimeSec = 7200
++	pcpMapLifetimeSec = 900
+ 
+ 	pcpCodeOK            pcpResultCode = 0
+ 	pcpCodeNotAuthorized pcpResultCode = 2
+diff --git a/net/portmapper/portmapper.go b/net/portmapper/portmapper.go
+index cbc10a6..12a840b 100644
+--- a/net/portmapper/portmapper.go
++++ b/net/portmapper/portmapper.go
+@@ -811,8 +811,8 @@ type pmpResultCode uint16
+ // NAT-PMP constants.
+ const (
+ 	pmpDefaultPort       = 5351
+-	pmpMapLifetimeSec    = 7200 // RFC recommended 2 hour map duration
+-	pmpMapLifetimeDelete = 0    // 0 second lifetime deletes
++	pmpMapLifetimeSec    = 900 // Ratatoss: a killed session must not leave its port open for long
++	pmpMapLifetimeDelete = 0   // 0 second lifetime deletes
+ 
+ 	pmpVersion         = 0
+ 	pmpOpMapPublicAddr = 0
+diff --git a/net/portmapper/upnp.go b/net/portmapper/upnp.go
+index 7770356..f3377c7 100644
+--- a/net/portmapper/upnp.go
++++ b/net/portmapper/upnp.go
+@@ -663,30 +663,13 @@ func (c *Client) tryUPnPPortmapWithDevice(
+ 	)
+ 	c.vlogf("addAnyPortMapping: %v, err=%q", newPort, err)
+ 
+-	// If this is an error and the code is
+-	// "OnlyPermanentLeasesSupported", then we retry with no lease
+-	// duration; see the following issue for details:
+-	//    https://github.com/tailscale/tailscale/issues/9343
++	// Ratatoss: Croc can be killed before it releases the port, so a router
++	// that only grants permanent mappings gets no request for one.
+ 	if err != nil {
+ 		code, ok := getUPnPErrorCode(err)
+ 		if ok {
+ 			getUPnPErrorsMetric(code).Add(1)
+ 		}
+-
+-		// From the UPnP spec: http://upnp.org/specs/gw/UPnP-gw-WANIPConnection-v2-Service.pdf
+-		//     402: Invalid Args (see: https://github.com/tailscale/tailscale/issues/15223)
+-		//     725: OnlyPermanentLeasesSupported
+-		if ok && (code == 402 || code == 725) {
+-			newPort, err = addAnyPortMapping(
+-				ctx,
+-				client,
+-				prevPort,
+-				internal.Port(),
+-				internal.Addr().String(),
+-				0, // permanent
+-			)
+-			c.vlogf("addAnyPortMapping: errcode=%d retried: port=%v err=%v", code, newPort, err)
+-		}
+ 	}
+ 	if err != nil {
+ 		return netip.AddrPort{}, nil, err

@@ -12,6 +12,7 @@ from unittest.mock import patch
 from ratatoss.controller.config import ControllerConfig, load_embedded_plars
 from ratatoss.controller.leases import LeaseProfile
 from ratatoss.controller.plars import OPENING_BATCHES, PlarsScheduler
+from ratatoss.controller.plars_policy import Mode, paths_for_mode
 from ratatoss.controller.plars_flow import HANDOVER_MS, SLOW_AFTER_MS, Flow, read_flow
 from ratatoss.controller.schedule import FixedSchedule, _RouteChooser
 from ratatoss.plars_selection import (
@@ -200,6 +201,53 @@ class SchedulingTests(unittest.TestCase):
         limited, result = self.take_turns(snapshot, frozenset({'pending'}))
         self.assertEqual((limited.routes[0].session_limit, len(result.selections[0].batch_ids)), (1, 1))
 
+    def test_relay_sessions_stay_short_and_one_per_receiver(self):
+        batches, ids = shape(64)
+        batches = tuple(replace(batch, size=8 * MIB) for batch in batches)
+        config = scheduler().config
+        config = replace(config, schedule=replace(config.schedule, relay_links=frozenset({'relay'})))
+        snapshot = Snapshot(batches, (origin(ids), receiver('B')),
+                            (path('A', 'B', ids), replace(path('A', 'B', ids), link='relay')),
+                            link_slots=((LINK, 2), ('relay', 2)))
+        for rate, expected in ((None, OPENING_BATCHES), (MIB, OPENING_BATCHES), (32 * MIB * 8, 16), (4 * MIB * 8, 15)):
+            with self.subTest(rate=rate):
+                task = PlarsScheduler(config)
+                task.flow = replace(flow_of(), relay_rates={('A', 'B'): rate} if rate else {})
+                direct, relay = task.open_receivers(snapshot, frozenset(), ()).routes
+                self.assertIsNone(direct.session_limit)
+                self.assertEqual(relay.session_limit, expected)
+        task.flow = replace(flow_of(), relayed=frozenset({'B'}))
+        self.assertEqual([route.link for route in task.one_relay(snapshot).routes], [LINK])
+
+    def test_an_allowed_relay_carries_what_only_a_broken_direct_pair_covers(self):
+        batches, ids = shape(4)
+        relay = replace(path('A', 'B', ids), link='relay', session_runs=False)
+        snapshot = Snapshot(batches, (origin(ids), receiver('B')), (path('A', 'B', ids), relay),
+                            link_slots=((LINK, 2), ('relay', 2)))
+        for broken, links in ((frozenset(), {LINK}), (frozenset({('A', 'B')}), {LINK, 'relay'})):
+            with self.subTest(broken=bool(broken)):
+                kept, _ = paths_for_mode(snapshot, Mode('swarm'), frozenset({'relay'}),
+                                         allow_relay_fallback=True, broken=broken)
+                self.assertEqual({route.link for route in kept.routes if route.eligible_batches}, links)
+
+    def test_a_receiver_tries_healthy_paths_then_its_relay_then_broken_paths(self):
+        batches, ids = shape(8)
+        peer = Device('P', True, True, ids, tx_slot_free_in_ms=(0,), can_transmit=True)
+        config = scheduler().config
+        task = PlarsScheduler(replace(config, schedule=replace(config.schedule, relay_links=frozenset({'relay'}))))
+        task.flow = flow_of(broken={('A', 'B'), ('A', 'C')})
+        relay = {name: replace(path('A', name, ids), link='relay') for name in 'BC'}
+        direct = {name: path('A', name, ids) for name in 'BC'}
+        devices = origin(ids, (0, 0)), peer, receiver('B'), receiver('C')
+
+        def links(*routes):
+            snapshot = Snapshot(batches, devices, routes, link_slots=((LINK, 4), ('relay', 4)))
+            _, result = task.yield_broken(snapshot)
+            return {item.target_id: (item.source_id, item.link) for item in result.selections}
+
+        self.assertEqual(links(direct['B'], relay['B'], path('P', 'B', ids, rate=MIB)), {'B': ('P', LINK)})
+        self.assertEqual(links(direct['B'], relay['B'], direct['C']), {'B': ('A', 'relay'), 'C': ('A', LINK)})
+
     def test_empty_and_single_batch(self):
         for count in (0, 1):
             with self.subTest(count=count):
@@ -360,10 +408,11 @@ class OrderTests(unittest.TestCase):
 class FlowTests(unittest.TestCase):
     NOW = 1_000_000
 
-    def flow(self, rates, *, age_ms=0, batches=8, closed=(), origin='O', seeded=0):
+    def flow(self, rates, *, age_ms=0, batches=8, closed=(), origin='O', seeded=0, link=LINK):
         """Read the flow while A sends ``batches`` batches of 8 MiB to B."""
         live = [{'job_id': 'job', 'batch_id': batch, 'source_device_id': 'A', 'target_device_id': 'B',
-                 'session_id': 'one', 'assignment_id': str(batch), 'created_at_ms': self.NOW - age_ms}
+                 'session_id': 'one', 'assignment_id': str(batch), 'created_at_ms': self.NOW - age_ms,
+                 'relay_profile': link}
                 for batch in range(batches)]
         registry = SimpleNamespace(now_ms=self.NOW, rows=lambda sql, _=(): (
             [{'job_id': 'job', 'origin': origin, 'seeded': seeded}] if 'AS seeded' in sql else
@@ -377,6 +426,12 @@ class FlowTests(unittest.TestCase):
         soon = HANDOVER_MS // 8000
         self.assertEqual(self.flow(rate, batches=soon).free_slots('TX', 'A', 1, 1), 1)
         self.assertEqual(self.flow(rate, batches=soon + 1).free_slots('TX', 'A', 1, 1), 0)
+
+    def test_a_relay_session_leaves_both_ends_open_for_a_direct_one(self):
+        flow = self.flow({}, link='relay')
+        self.assertEqual((flow.free_slots('RX', 'B', 1, 1), flow.free_slots('TX', 'A', 1, 1)), (1, 1))
+        self.assertEqual(flow.relayed, {'B'})
+        self.assertEqual(self.flow({}).free_slots('RX', 'B', 1, 1), 0)
 
     def test_an_idle_device_starts_one_session_and_an_older_node_never_two(self):
         flow = self.flow({('A', 'B'): 8 * MIB}, batches=1)

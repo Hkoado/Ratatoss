@@ -1,7 +1,7 @@
 """What live sessions and recent results say about when the next session may open."""
 
 from collections import defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from ..plars_selection import transfer_ms
 from .schedule import DIRECT_FAILURES
@@ -25,6 +25,9 @@ class Flow:
     sending: frozenset[str]
     next_tx: frozenset[str]
     next_rx: frozenset[str]
+    # Receivers with a live relay session, and measured relay rates by pair.
+    relayed: frozenset[str] = frozenset()
+    relay_rates: dict[tuple[str, str], int] = field(default_factory=dict)
 
     def free_slots(self, role: str, device_id: str, free: int, held: int) -> int:
         """Return the slots PLARS may fill now.
@@ -79,14 +82,18 @@ def broken_pairs(registry, direct_link) -> tuple[frozenset[tuple[str, str]], fro
 def read_flow(registry, live_rows, measured, direct_link) -> Flow:
     rates = {(source, target): row["goodput_bps"] for (source, target, kind), row in measured.items()
              if kind == "direct"}
+    relay_rates = {(source, target): row["goodput_bps"] for (source, target, kind), row in measured.items()
+                   if kind == "relay"}
     broken, stuck = broken_pairs(registry, direct_link)
 
     sizes = {job_id: {row["batch_id"]: row["size_bytes"] for row in registry.rows(
         "SELECT batch_id, size_bytes FROM job_batches WHERE job_id = ?", (job_id,),
     )} for job_id in {row["job_id"] for row in live_rows}}
-    left, started = defaultdict(int), {}
+    left, started, relays = defaultdict(int), {}, set()
     for row in live_rows:
         key = row["source_device_id"], row["target_device_id"], row["session_id"] or row["assignment_id"]
+        if row["relay_profile"] != direct_link(*key[:2]):
+            relays.add(key)
         left[key] += sizes[row["job_id"]][row["batch_id"]]
         started[key] = min(row["created_at_ms"], started.get(key, row["created_at_ms"]))
 
@@ -95,6 +102,11 @@ def read_flow(registry, live_rows, measured, direct_link) -> Flow:
     slow = set()
     next_tx, next_rx = {}, {}
     for (source, target, session), size in left.items():
+        if (source, target, session) in relays:
+            # The relay is a stopgap. Both ends stay open for a direct session.
+            next_rx.setdefault(target, True)
+            next_tx.setdefault(source, True)
+            continue
         rate = rates.get((source, target))
         ending = rate is not None and transfer_ms(size, rate) <= HANDOVER_MS
         next_rx[target] = next_rx.get(target, True) and ending
@@ -124,7 +136,8 @@ def read_flow(registry, live_rows, measured, direct_link) -> Flow:
         peers = max((rate for (source, _), rate in rates.items() if source != origin), default=0)
         if own and own >= SLOW_FACTOR * peers:
             senders.add(origin)
-    flow = Flow(rates, broken, frozenset(slow), sending, frozenset(senders), frozenset(receivers))
+    flow = Flow(rates, broken, frozenset(slow), sending, frozenset(senders), frozenset(receivers),
+                frozenset(target for _, target, _ in relays), relay_rates)
     # With every batch at some receiver, a free origin joins the peers.
     joined = {row["target_device_id"] for job in jobs if job["seeded"] and flow.can_join(job["origin"])
               for row in live_rows
