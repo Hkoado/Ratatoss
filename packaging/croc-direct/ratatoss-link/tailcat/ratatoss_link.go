@@ -10,6 +10,31 @@ import (
 	"tailscale.com/ipn/ipnstate"
 )
 
+// ratatossClose complements locoBackend.Close, which shuts down the engine
+// and monitor but leaves the registered netstack and its workers running.
+func (lb *locoBackend) ratatossClose() {
+	_ = lb.Close()
+	_ = lb.ns.Close()
+	_ = lb.sys.Dialer.Get().Close()
+	lb.sys.Bus.Get().Close()
+}
+
+// RatatossClose releases the listener's Tailcat backend, including its netstack.
+func (s *Server) RatatossClose() {
+	if s.lb != nil {
+		s.lb.ratatossClose()
+	}
+}
+
+// RatatossClose releases the client's backend after the caller has stopped dials.
+func (c *Client) RatatossClose() {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	if c.lb != nil {
+		c.lb.ratatossClose()
+	}
+}
+
 // ratatossStatus is locoBackend.Status with per-peer entries: upstream leaves
 // StatusBuilder.WantPeers unset, so its Status lists no peers.
 func ratatossStatus(lb *locoBackend) *ipnstate.Status {
