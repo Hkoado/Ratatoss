@@ -113,14 +113,15 @@ class NodeSchemaMigrationTests(unittest.TestCase):
         with closing(open_database(fresh, "node")) as db:
             expected = db.execute("SELECT sql FROM sqlite_schema WHERE name = 'pairs'").fetchone()
         with closing(open_database(old, "node")) as db, db:
+            db.execute("ALTER TABLE local_jobs DROP COLUMN advance_relay")
             db.execute("DROP TABLE pair_tokens")
             db.execute("DROP TABLE pairs")
             db.execute("PRAGMA user_version = 2")
         with closing(open_database(old, "node")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(db.execute("SELECT sql FROM sqlite_schema WHERE name = 'pairs'").fetchone(), expected)
         with closing(sqlite3.connect(old)) as db:
-            db.execute("PRAGMA user_version = 5")
+            db.execute("PRAGMA user_version = 6")
             db.commit()
         with self.assertRaisesRegex(ValueError, "Unsupported node database schema version"):
             open_database(old, "node")
@@ -135,10 +136,11 @@ class NodeSchemaMigrationTests(unittest.TestCase):
         with closing(open_database(old, "node")) as db:
             activate_pair(db, own, peer, 5)
             with db:
+                db.execute("ALTER TABLE local_jobs DROP COLUMN advance_relay")
                 db.execute("DROP TABLE pair_tokens")
                 db.execute("PRAGMA user_version = 3")
         with closing(open_database(old, "node")) as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (4,))
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone(), (5,))
             self.assertEqual(db.execute("SELECT sql FROM sqlite_schema WHERE name = 'pair_tokens'").fetchone(),
                              expected)
             self.assertEqual([pair.state for pair in list_pairs(db)], ["ACTIVE"])

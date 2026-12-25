@@ -16,7 +16,7 @@ from .api import respond
 from .common import IDEMPOTENCY_CONFLICT, Reply, decode_body, error, payload_sha256
 from .registry import SQLITE_MAX_INTEGER, Registry, RegistryError, is_uuid4, validate_job
 from .runtime import ControllerRuntime
-from .schedule import confirm_relay
+from .schedule import confirm_relay, decide_offer
 
 FAIL_CODES = ("NO_SLOT", "NO_SPACE", "TRANSPORT_TIMEOUT", "CORRUPT", "DIRECT_PATH_UNAVAILABLE")
 
@@ -237,9 +237,11 @@ def create_control_router(runtime: ControllerRuntime, *, identify: Identify | No
                          resource_id=offer_id, resource="offer")
 
     @router.post("/offers/{offer_id}/decision")
-    async def decide_offer(offer_id: str, request: Request):
-        return await run(request, lambda r, d, body, _: r.offer_decision(d, offer_id, body),
-                         resource_id=offer_id, json_body=True, durable=True, resource="offer")
+    async def offer_decision(offer_id: str, request: Request):
+        def apply(registry, device_id, body, _replay):
+            return decide_offer(registry, runtime.config.schedule, runtime.config.lease_profiles,
+                                device_id, offer_id, body)
+        return await run(request, apply, resource_id=offer_id, json_body=True, durable=True, resource="offer")
 
     @router.post("/offers/{offer_id}/withdraw")
     async def withdraw_offer(offer_id: str, request: Request):

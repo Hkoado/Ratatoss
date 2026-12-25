@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import uvicorn
 
-from .agent import AgentError, NodeAgent, is_uuid4
+from .agent import AgentError, NodeAgent, is_uuid4, offer_acceptance
 from .controller_client import (
     ControllerClient, ControllerConnectionUnavailable, ControllerError, ControllerUnavailable, DerpUnavailable,
 )
@@ -169,8 +169,8 @@ class TargetClient:
             # The local consent and its idempotency key were already committed
             # by NodeAgent. Retry the decision and package fetch after a crash.
             self.pair_request("POST", f"/v1/offers/{job['offer_id']}/decision", key=job["consent_request_key"],
-                              body={"decision": "ACCEPT", "allow_forward": job["allow_forward"],
-                                    "manifest_sha256": job["manifest"].manifest_sha256()})
+                              body=offer_acceptance(job["manifest"].manifest_sha256(), job["allow_forward"],
+                                                    job["advance_relay"]))
             response = self.pair_request("POST", f"/v1/jobs/{self.job_id}/credentials")
             package = CredentialPackage.parse(response.body)
             own = self.node.pairing.identity
@@ -542,7 +542,7 @@ class PairedNode:
                     return self.target(peer, offer["job_id"]), None
         raise AgentError("NOT_FOUND", status=404)
 
-    async def decide_offer(self, offer_id, decision, allow_forward):
+    async def decide_offer(self, offer_id, decision, allow_forward, advance_relay=False):
         if decision == "ACCEPT" and "direct" not in self.budgets:
             raise AgentError("TRANSPORT_UNAVAILABLE", "Máy này chưa có bộ truyền tệp Croc.", 503)
         async with self._decisions:
@@ -559,7 +559,7 @@ class PairedNode:
                         raise AgentError("CONTROLLER_UNAVAILABLE", status=503) from None
                 return {"offer_id": offer_id, "job_id": job["job_id"], "state": "ACCEPTED"}
             async with agent.consent_lock:
-                return await agent.decide_offer(offer_id, decision, allow_forward)
+                return await agent.decide_offer(offer_id, decision, allow_forward, advance_relay)
 
     async def confirm_relay(self, offer_id, profile):
         agent, _job = await self._offer_agent(offer_id)
@@ -638,6 +638,7 @@ class PairedNode:
                     "size_bytes": offer["size"], "expires_at": offer["expires_at"], "state": state,
                     "save_location": local["delivery_path"] if local else None, "reason": None, "ui": "idle",
                     "allow_forward": bool(local and local["allow_forward"]), "can_act": state != "REVOKED",
+                    "advance_relay": bool(local and local["advance_relay"]),
                     "space": space,
                 })
         return {"mode": self.mode, "device": {
