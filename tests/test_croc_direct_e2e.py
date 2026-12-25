@@ -14,14 +14,15 @@ spec.loader.exec_module(e2e)
 DIGEST = "a" * 64
 
 
-def side(exit_code=0, *, path="direct", derp=0, blocked=0, enabled=True, markers=(), counters=True):
+def side(exit_code=0, *, path="direct", derp=0, blocked=0, enabled=True, markers=(), counters=True,
+         families=("v6",)):
     summary = None if path is None else {
         "path": path, "streams": 8, "sent": 0, "received": 0, "derp_data_bytes": derp,
         "relay_blocked_packets": blocked, "direct_only": enabled,
     }
     reported = {"derp_data_bytes": derp, "relay_blocked_packets": blocked, "direct_only": enabled}
     return {"exit_code": exit_code, "summary": summary, "counters": reported if counters else None,
-            "markers": list(markers)}
+            "markers": list(markers), "families": list(families)}
 
 
 class ExpectationTests(unittest.TestCase):
@@ -38,6 +39,8 @@ class ExpectationTests(unittest.TestCase):
         self.assertFalse(e2e.expectations("direct", leaked, DIGEST)["zero_relay_bytes"])
         relayed = dict(good, tx=side(path="derp"))
         self.assertFalse(e2e.expectations("direct", relayed, DIGEST)["path_direct"])
+        unnamed = dict(good, rx=side(families=()))
+        self.assertFalse(e2e.expectations("direct", unnamed, DIGEST)["family_reported"])
 
     def test_blocked_direct_path_must_fail_without_relay_bytes(self):
         failed = {"tx": side(1, path=None, blocked=3), "rx": side(1, path=None, blocked=5),

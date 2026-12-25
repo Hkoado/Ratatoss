@@ -481,10 +481,43 @@ index 0000000..ec386bc
 +	}
 +}
 diff --git a/src/tailcattransport/bundle_supported.go b/src/tailcattransport/bundle_supported.go
-index 20ea539..57a1bc3 100644
+index 20ea539..482c2bc 100644
 --- a/src/tailcattransport/bundle_supported.go
 +++ b/src/tailcattransport/bundle_supported.go
-@@ -129,10 +129,27 @@ func (b *Bundle) Connections() []net.Conn {
+@@ -24,6 +24,7 @@ type sharedOwner struct {
+ type pathTracker struct {
+ 	mu     sync.Mutex
+ 	path   string
++	family string
+ 	events PathEvent
+ }
+ 
+@@ -48,6 +49,24 @@ func (p *pathTracker) set(path string) {
+ 	}
+ }
+ 
++// setFamily reports the address family of a direct path once per change.
++func (p *pathTracker) setFamily(family string) {
++	if p == nil || family == "" {
++		return
++	}
++	p.mu.Lock()
++	if family == p.family {
++		p.mu.Unlock()
++		return
++	}
++	p.family = family
++	events := p.events
++	p.mu.Unlock()
++	if events != nil {
++		events("path=direct family=" + family)
++	}
++}
++
+ func (p *pathTracker) get() string {
+ 	p.mu.Lock()
+ 	defer p.mu.Unlock()
+@@ -129,10 +148,27 @@ func (b *Bundle) Connections() []net.Conn {
  func (b *Bundle) watchPath() {
  	ticker := time.NewTicker(250 * time.Millisecond)
  	defer ticker.Stop()
@@ -512,15 +545,29 @@ index 20ea539..57a1bc3 100644
  		case <-b.stopStatus:
  			return
  		}
+diff --git a/src/tailcattransport/endpoint_supported.go b/src/tailcattransport/endpoint_supported.go
+index ad6d67d..75ab500 100644
+--- a/src/tailcattransport/endpoint_supported.go
++++ b/src/tailcattransport/endpoint_supported.go
+@@ -124,6 +124,7 @@ func eventLogger(path *pathTracker) func(string, ...any) {
+ 			transition = "derp"
+ 		}
+ 		path.set(transition)
++		path.setFamily(directFamily(line))
+ 	}
+ }
+ 
 diff --git a/src/tailcattransport/ratatoss_direct.go b/src/tailcattransport/ratatoss_direct.go
 new file mode 100644
-index 0000000..425c31c
+index 0000000..8c44552
 --- /dev/null
 +++ b/src/tailcattransport/ratatoss_direct.go
-@@ -0,0 +1,28 @@
+@@ -0,0 +1,50 @@
 +package tailcattransport
 +
 +import (
++	"net/netip"
++	"regexp"
 +	"sync/atomic"
 +	"time"
 +)
@@ -545,6 +592,26 @@ index 0000000..425c31c
 +
 +func directOnlyLossGrace() time.Duration {
 +	return time.Duration(directOnlyGrace.Load())
++}
++
++// directAddress matches magicsock's line for a chosen or changed direct path.
++var directAddress = regexp.MustCompile(`\bnow using (\S+) mtu=`)
++
++// directFamily names the address family in such a line and never returns the
++// address. A peer relay or an unknown line has no family.
++func directFamily(line string) string {
++	match := directAddress.FindStringSubmatch(line)
++	if match == nil {
++		return ""
++	}
++	parsed, err := netip.ParseAddrPort(match[1])
++	if err != nil {
++		return ""
++	}
++	if parsed.Addr().Unmap().Is4() {
++		return "v4"
++	}
++	return "v6"
 +}
 diff --git a/src/tailcattransport/ratatoss_direct_supported.go b/src/tailcattransport/ratatoss_direct_supported.go
 new file mode 100644
@@ -585,13 +652,14 @@ index 0000000..8e5b4b2
 +func DirectReceiveKind() string { return magicsock.RatatossRXKind() }
 diff --git a/src/tailcattransport/ratatoss_direct_test.go b/src/tailcattransport/ratatoss_direct_test.go
 new file mode 100644
-index 0000000..3982e29
+index 0000000..975372b
 --- /dev/null
 +++ b/src/tailcattransport/ratatoss_direct_test.go
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,57 @@
 +package tailcattransport
 +
 +import (
++	"slices"
 +	"testing"
 +	"time"
 +)
@@ -610,6 +678,39 @@ index 0000000..3982e29
 +		if got := directPathLost(start, start.Add(tc.elapsed), tc.grace); got != tc.lost {
 +			t.Errorf("elapsed=%s grace=%s: got %t, want %t", tc.elapsed, tc.grace, got, tc.lost)
 +		}
++	}
++}
++
++func TestDirectPathFamily(t *testing.T) {
++	for address, want := range map[string]string{
++		"192.0.2.7:41641":          "v4",
++		"[::ffff:192.0.2.7]:41641": "v4",
++		"[2001:db8::7]:41641":      "v6",
++		"[fe80::7%en0]:41641":      "v6",
++		"192.0.2.7:41641:vni:5":    "",
++		"192.0.2.7":                "",
++	} {
++		line := "magicsock: disco: node [abcde] d:0123456789abcdef now using " + address + " mtu=1360 tx=0a0b0c0d0e0f"
++		if got := directFamily(line); got != want {
++			t.Errorf("directFamily(%q) = %q, want %q", address, got, want)
++		}
++	}
++	if got := directFamily("magicsock: new contact: peer=[abcde] usec=5 cached=false via=direct"); got != "" {
++		t.Errorf("a line without an address has family %q", got)
++	}
++}
++
++func TestDirectPathFamilyEvents(t *testing.T) {
++	var events []string
++	logf := eventLogger(newPathTracker(func(event string) { events = append(events, event) }))
++	logf("magicsock: new contact: peer=%s usec=%d cached=%v via=derp", "[abcde]", 5, false)
++	logf("magicsock: new contact: peer=%s usec=%d cached=%v via=direct", "[abcde]", 9, false)
++	for _, address := range []string{"[2001:db8::7]:41641", "[2001:db8::8]:41641", "192.0.2.7:41641"} {
++		logf("magicsock: disco: node %v %v now using %v mtu=%v tx=%x", "[abcde]", "d:01", address, 1360, "a")
++	}
++	want := []string{"path=derp", "path=direct", "path=direct family=v6", "path=direct family=v4"}
++	if !slices.Equal(events, want) {
++		t.Fatalf("got %q, want %q", events, want)
 +	}
 +}
 diff --git a/src/tailcattransport/ratatoss_direct_unsupported.go b/src/tailcattransport/ratatoss_direct_unsupported.go
@@ -637,7 +738,7 @@ index 0000000..0350347
 +func MeasureDirectReceive()     {}
 +func DirectReceiveKind() string { return "" }
 diff --git a/src/version/version.go b/src/version/version.go
-index a239728..1140035 100644
+index a239728..2429adf 100644
 --- a/src/version/version.go
 +++ b/src/version/version.go
 @@ -2,4 +2,4 @@
@@ -645,4 +746,4 @@ index a239728..1140035 100644
  
  // Value is the current croc release version.
 -const Value = "11.6.5"
-+const Value = "11.6.5-ratatoss.direct.4"
++const Value = "11.6.5-ratatoss.direct.5"
