@@ -746,7 +746,7 @@
     DIRECT_PATH_UNAVAILABLE: "Hai máy không thiết lập được kết nối trực tiếp.",
     TRANSPORT_TIMEOUT: "Các lần thử trực tiếp hết thời gian.",
     LEASE_EXPIRED: "Các lần thử trực tiếp hết hạn trước khi hoàn tất.",
-    NO_PROGRESS: "Đã lâu chưa nhận thêm phần nào qua đường trực tiếp.",
+    NO_PROGRESS: "Đã lâu chưa xác minh được phần mới của tệp.",
   };
 
   // One notification per invitation wave, also across reloads (issue #179).
@@ -789,7 +789,9 @@
       return;
     }
     notifyRelayInvitation(job);
-    box.append(element("p", null, "Chưa thiết lập được đường trực tiếp"),
+    const title = proposal.reason === "NO_PROGRESS"
+      ? "Đang chờ thêm dữ liệu" : "Chưa thiết lập được đường trực tiếp";
+    box.append(element("p", null, title),
       element("p", "rt-hint", relayReasons[proposal.reason] || `Lý do: ${proposal.reason}`));
     const open = element("button", "rt-button", "Chuyển đường truyền");
     open.type = "button";
@@ -1412,11 +1414,11 @@
     });
     const offers = $("danh-sach-nhan");
     offers.addEventListener("ratatoss:offer-decision", (event) => {
-      const { offer_id: offerId, decision, allow_forward: allowForward } = event.detail;
+      const { offer_id: offerId, decision, ...choices } = event.detail;
       const fileName = lastState?.offers.find((offer) => offer.offer_id === offerId)?.file_name;
-      pending.set(offerId, { ui: "sending", allow_forward: allowForward });
+      pending.set(offerId, { ui: "sending", ...choices });
       if (lastState) renderOffers(lastState.offers);
-      post(`/api/offers/${offerId}/decision`, { decision, allow_forward: allowForward })
+      post(`/api/offers/${offerId}/decision`, { decision, ...choices })
         .then(() => {
           pending.delete(offerId);
           if (demo) render(demo.snapshot());
@@ -1426,7 +1428,7 @@
         })
         .catch((error) => {
           const reason = friendlyError(error.code, "Chưa gửi được quyết định. Hãy thử lại.");
-          pending.set(offerId, { ui: "error", allow_forward: allowForward, reason });
+          pending.set(offerId, { ui: "error", ...choices, reason });
           if (lastState) renderOffers(lastState.offers);
           notify("receive", "Chưa cập nhật được lời mời nhận tệp", reason);
         });

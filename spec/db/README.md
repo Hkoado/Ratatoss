@@ -15,13 +15,14 @@
 | `job_batches` | PK `(job_id, batch_id)`. Offset duy nhất trong job, kích thước và hash batch. Tạo cùng job từ manifest đã kiểm tra. File rỗng có tập hàng rỗng. |
 | `offers` | PK `offer_id`, FK job/đích/cặp ghép lúc tạo. Duy nhất `(job_id, target_device_id)`. Hạn quyết định, mốc chấp thuận, quyền forward, trạng thái consent. |
 | `job_members` | PK `(job_id, device_id)`. Có hàng cho nguồn và từng đích được chọn. `reconciled_epoch` đánh dấu lần kết nối đã đối chiếu cho job. Quyền thực tế dựa trên vai trò nguồn hoặc trạng thái `offers`. |
-| `inventory` | PK `(job_id, device_id, batch_id)`. FK thành viên và batch cùng job. Có hàng nghĩa là batch đã được báo xác minh. Trước khi giao việc phải kiểm tra thêm session và quyền hiện hành. |
+| `inventory` | PK `(job_id, device_id, batch_id)`. FK thành viên và batch cùng job. Có hàng nghĩa là batch đã được báo xác minh. Reconcile giữ mốc xác minh của batch đã có trong inventory. Trước khi giao việc phải kiểm tra thêm session và quyền hiện hành. |
 | `assignments` | PK `assignment_id`. FK batch, thành viên ở cả hai đầu và offer đích cùng job. Từ schema controller 4, `session_id` tham chiếu assignment đầu tiên khi nhiều batch dùng chung phiên Croc. Hàng cấp đơn có `session_id` NULL. Hai epoch của phiên, relay profile, thời điểm tạo/hết hạn/đóng, trạng thái và `ack_processed_at_ms`. Partial index giới hạn một lease sống theo `(job_id, target_device_id, batch_id)`. |
 | `receipts` | PK `(job_id, target_device_id)`, FK offer. Ghi thời điểm controller xác nhận file cuối. Hash và kích thước có sẵn trong job bất biến mà request đã đối chiếu. |
 | `idempotency` | PK `(device_id, method, route, request_key)`. Hash payload, trạng thái HTTP và JSON kết quả đã lọc. FK phạm vi job hoặc pair khi có. |
 | `relay_consents` | PK `(offer_id, relay_profile)`, FK offer. Đích xác nhận link relay được chở phần còn thiếu của offer, theo [ADR 0003](../governance/adr/0003-direct-transfer-preference.md#xác-nhận-khi-chuyển-qua-relay). Lịch chỉ dùng hàng của offer còn `ACCEPTED`. Schema controller 2 thêm bảng này, DB phiên bản 1 được nâng cấp khi mở. |
 | `route_measurements`, `route_setup_measurements` | PK `(source_device_id, target_device_id, kind)`. Lưu goodput và từ schema controller 5, thời gian thiết lập phiên Croc theo hướng và loại đường của mẫu xác minh. Hai mốc thời gian được đối chiếu riêng để ACK từ thiết bị cũ không làm mới tuổi của mẫu setup. [Hợp đồng ACK](../api/README.md#mô-đun-ghi-danh-và-ghép-cặp-của-controller) |
 | `relay_invitations` | Từ schema controller 6. Mỗi đợt mời relay cho một đích: `offer_id`, `relay_profile`, `reason`, `opened_at_ms`, và `closed_at_ms` cùng `close_reason` (`CONFIRMED`, `DIRECT_PROGRESS` hoặc `ENDED`) khi đóng. Chỉ một lời mời mở cho mỗi offer (`relay_invitations_one_open`). Tách khỏi `relay_consents`: lời mời không cho phép relay, chỉ xác nhận của đích mới cho phép. [Hợp đồng trạng thái](../api/README.md) |
+| `advance_relay_consents` | Từ schema controller 7. PK và FK `offer_id` gắn đồng ý trước với job và đích của offer. `relay_profile` giữ mã profile đã chọn khi chấp nhận. Chỉ thêm hàng vào `relay_consents` khi đồng ý trước được kích hoạt. Controller xóa đồng ý trước và quyền đã kích hoạt tương ứng khi mất phạm vi áp dụng. Audit ghi `RELAY_CONSENT_ADVANCE` khi chọn và `RELAY_CONSENT_AUTO_ACTIVATED` khi kích hoạt. [ADR 0007](../governance/adr/0007-advance-relay-consent.md) |
 | `audit` | PK `event_id`. FK job, batch, hai thiết bị và assignment khi tương ứng. Chỉ ghi mã kết quả và thời điểm cùng định danh cần thiết. |
 
 ```mermaid
@@ -72,7 +73,7 @@ Khi snapshot nguồn tạm thời không đọc được, kho loại các batch 
 
 | Bảng | Khóa và dữ liệu |
 |---|---|
-| `local_jobs` | PK `job_id`, nguồn và vai trò `SOURCE`/`TARGET`. Đích lưu `offer_id`, consent, khóa yêu cầu consent hiện hành và quyền forward. Manifest canonical, digest, root riêng của job, đường dẫn snapshot bất biến của nguồn, thời điểm tạo/đóng. |
+| `local_jobs` | PK `job_id`, nguồn và vai trò `SOURCE`/`TARGET`. Đích lưu `offer_id`, consent, khóa yêu cầu consent hiện hành và quyền forward. Từ schema Node 5, `advance_relay` mặc định 0 và giữ nguyên lựa chọn ban đầu khi gửi lại cùng khóa. Manifest canonical, digest, root riêng của job, đường dẫn snapshot bất biến của nguồn, thời điểm tạo/đóng. |
 | `local_batches` | PK `(job_id, batch_id)`, FK job. `MISSING`, `CORRUPT` hoặc `AVAILABLE`, vị trí lưu và mốc cập nhật. Nguồn có thể trỏ vào snapshot và lấy offset từ manifest. Đích trỏ vào file batch đã publish. Batch tạm thời không đọc được có thể giữ đường dẫn ở trạng thái `MISSING` để đối chiếu lại. Chỉ batch `AVAILABLE` được đưa vào inventory. |
 | `local_attempts` | PK `assignment_id`, FK batch, boot ID, vai trò `TX`/`RX`, đường dẫn staging, vòng đời và các mốc tạo/đóng. Hàng batch `MISSING` có thể tồn tại trước khi tạo RX. |
 | `delivery` | PK và FK `job_id`. Đường dẫn đích dự kiến, trạng thái publish và mốc công bố bền vững. |

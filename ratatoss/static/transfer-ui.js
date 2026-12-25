@@ -107,7 +107,7 @@
     return time;
   }
 
-  function consentControls(root, offerId) {
+  function consentControls(root, offerId, advanceRelay) {
     const group = element("div", "rt-transfer-consent");
     const label = element("label", "rt-transfer-forward");
     const forward = element("input", "rt-checkbox");
@@ -116,15 +116,26 @@
     forward.dataset.transferFocus = "forward";
     label.append(forward, "Cho phép chuyển tiếp trong lượt gửi này");
 
+    const relayLabel = element("label", "rt-transfer-forward");
+    const relay = element("input", "rt-checkbox");
+    relay.type = "checkbox";
+    relay.checked = advanceRelay === true;
+    relay.dataset.transferFocus = "advance-relay";
+    const note = element("p", "rt-transfer-note", "Dữ liệu relay đi qua máy chủ của bên thứ ba.");
+    note.id = `advance-relay-note-${offerId}`;
+    relay.setAttribute("aria-describedby", note.id);
+    relayLabel.append(relay, "Nếu 1 phút chưa nhận thêm được dữ liệu thì tự chuyển sang relay");
+
     const actions = element("div", "rt-actions");
     const decide = (decision) => emit(root, "ratatoss:offer-decision", {
       offer_id: offerId, decision, allow_forward: decision === "ACCEPT" && forward.checked,
+      ...(decision === "ACCEPT" ? { advance_relay: relay.checked } : {}),
     });
     actions.append(
       button("Chấp nhận", "accept", () => decide("ACCEPT"), true),
       button("Từ chối", "decline", () => decide("DECLINE")),
     );
-    group.append(label, actions);
+    group.append(label, relayLabel, note, actions);
     return group;
   }
 
@@ -196,7 +207,7 @@
         retainedControls = existing;
       }
       const controls = retainedControls ?? (view.state === "PENDING"
-        ? consentControls(root, view.offer_id) : withdrawControls(root, view.offer_id));
+        ? consentControls(root, view.offer_id, view.advance_relay) : withdrawControls(root, view.offer_id));
       if (view.state === "PENDING") {
         const accept = controls.querySelector('[data-transfer-focus="accept"]');
         accept.disabled = noSpace;

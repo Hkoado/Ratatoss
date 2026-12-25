@@ -861,7 +861,7 @@
       "post": {
         "operationId": "decideOffer",
         "summary": "Accept or decline an offer as its target",
-        "description": "A decision applies to PENDING before expiry. Before ACCEPT, persist local consent and the destination, and supply the matching canonical digest and explicit permission to forward. The local destination path stays on the node. Scope the key to device, method and concrete route. Store the payload digest and committed result while the linked job or pair exists; return 409 on a different payload for the same key.",
+        "description": "A decision applies to PENDING before expiry. Before ACCEPT, persist local consent and the destination, and supply the matching canonical digest and explicit permission to forward. Optional advance_relay applies to this target and offer only. Omit the field when unchecked for compatibility with older controllers. The local destination path stays on the node. Scope the key to device, method and concrete route. Store the payload digest and committed result while the linked job or pair exists; return 409 on a different payload for the same key.",
         "security": [
           {
             "DeviceBearer": []
@@ -902,6 +902,15 @@
                     "decision": "ACCEPT",
                     "manifest_sha256": "166d130902115c21f249e2432f4cf605926cfdff345f38d573f13fea37e6b756",
                     "allow_forward": true
+                  }
+                },
+                "offer-advance-relay-accept-request": {
+                  "x-example-file": "examples/offer-advance-relay-accept-request.json",
+                  "value": {
+                    "decision": "ACCEPT",
+                    "manifest_sha256": "166d130902115c21f249e2432f4cf605926cfdff345f38d573f13fea37e6b756",
+                    "allow_forward": false,
+                    "advance_relay": true
                   }
                 },
                 "offer-decline-request": {
@@ -1989,7 +1998,7 @@
       "post": {
         "operationId": "confirmOfferRelay",
         "summary": "Confirm that a relay may carry the target's missing batches",
-        "description": "Only the target of an ACCEPTED offer in an OPEN job may confirm, and its first confirmation must match the current relay proposal in the write transaction. Other devices get 404. A missing or changed proposal gets 409. A repeat returns the same confirmed_at. The scheduler issues relay leases, lists them and accepts ready only after this confirmation (ADR 0003).",
+        "description": "Only the target of an ACCEPTED offer in an OPEN job may confirm, and its first manual confirmation must match the current relay proposal in the write transaction. Other devices get 404. A missing or changed proposal gets 409. A repeat returns the same confirmed_at. Relay leases require manual confirmation or advance consent activated for the same offer and profile (ADRs 0003 and 0007).",
         "security": [
           {
             "DeviceBearer": []
@@ -2626,6 +2635,11 @@
               },
               "allow_forward": {
                 "type": "boolean"
+              },
+              "advance_relay": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt in to activating relay for the profile bound at acceptance after 60 s without a newly verified batch, when a permitted relay route is available. A changed profile requires manual confirmation."
               }
             },
             "required": [
@@ -3818,7 +3832,7 @@
           },
           "reason": {
             "type": "string",
-            "description": "NO_DIRECT_ROUTE, the observed reason of the latest direct attempt, or NO_PROGRESS after 90 s without a new batch."
+            "description": "NO_DIRECT_ROUTE, the observed reason of the latest direct attempt, or NO_PROGRESS after 30 s without a newly verified batch. Advance consent can activate without an invitation after 60 s without such progress."
           },
           "confirmed": {
             "type": "boolean"

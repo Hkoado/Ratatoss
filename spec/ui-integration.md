@@ -93,11 +93,16 @@ loại thao tác, gửi xác nhận hoặc mất quyền thao tác sẽ xóa ph�
 và đóng hộp thoại. Khi thử lại sau khi gửi, #9 truyền `allow_forward` đã chọn
 trong snapshot mới nếu muốn khôi phục lựa chọn đó.
 
+Offer đang chờ có checkbox **Nếu 1 phút chưa nhận thêm được dữ liệu thì tự chuyển sang relay**, mặc định tắt.
+Nhãn trợ giúp cho biết dữ liệu relay đi qua máy chủ của bên thứ ba. Checkbox giữ lựa chọn và
+tiêu điểm khi làm mới cùng offer. Khi thử lại, snapshot hoặc trạng thái lỗi có thể cấp lại
+`advance_relay` cho offer đó. [ADR 0007](governance/adr/0007-advance-relay-consent.md)
+
 | View | Trường | Ý nghĩa |
 | --- | --- | --- |
 | `OfferView` | `offer_id`, `source_name`, `file_name`, `size_bytes`, `expires_at` | ID offer, tên nguồn công bố, tên tệp, số byte và thời hạn ISO. Hiển thị thời hạn theo múi giờ của trình duyệt. |
 | `OfferView` | `save_location`, `reason` | Vị trí lưu do Node quản lý và lý do hiển thị đã lọc bí mật. Chưa có giá trị thì truyền `null`. |
-| `OfferView` | `state`, `ui`, `allow_forward` | Trạng thái offer `PENDING\|ACCEPTED\|DECLINED\|EXPIRED\|REVOKED`, trạng thái UI `idle\|sending\|error` và tùy chọn chuyển tiếp mặc định `false`. |
+| `OfferView` | `state`, `ui`, `allow_forward`, `advance_relay` | Trạng thái offer `PENDING\|ACCEPTED\|DECLINED\|EXPIRED\|REVOKED`, trạng thái UI `idle\|sending\|error`, tùy chọn chuyển tiếp và lựa chọn relay của offer đã lưu để thử lại. Thiếu `advance_relay` thì checkbox relay mặc định tắt. |
 | `OfferView` | `can_act` (tùy chọn) | Mặc định `true`. Truyền `false` khi Node xác định offer `PENDING` đã mất quyền quyết định hoặc offer `ACCEPTED` đã mất quyền rút. |
 | `ProgressView` | `job_id`, `total_bytes`, `verified_bytes` | ID job, tổng byte và byte đã xác minh. Sau đối chiếu, snapshot có thể trả ít byte đã xác minh hơn snapshot trước. |
 | `ProgressView` | `activity`, `connection`, `rechecking` | Danh sách hoạt động từ `downloading\|verifying\|forwarding\|assembling`, trạng thái kết nối `ok\|peer_offline\|controller_offline\|waiting_source` và cờ đang kiểm tra lại dữ liệu. |
@@ -107,7 +112,7 @@ trong snapshot mới nếu muốn khôi phục lựa chọn đó.
 
 | Sự kiện phát từ `root`, có bubble | `event.detail` | Xử lý tại #9 |
 | --- | --- | --- |
-| `ratatoss:offer-decision` | `{offer_id, decision, allow_forward}` | `decision` là `ACCEPT` hoặc `DECLINE`. Khi chấp nhận, Node lưu vị trí và quyết định, lấy hash manifest theo offer và gửi `allow_forward`. Khi từ chối, Node chỉ gửi `decision` trong body controller. |
+| `ratatoss:offer-decision` | `{offer_id, decision, allow_forward, advance_relay?}` | `decision` là `ACCEPT` hoặc `DECLINE`. Khi chấp nhận, Node lưu vị trí và lựa chọn, lấy hash manifest theo offer, gửi `allow_forward` và chỉ gửi `advance_relay` khi đã chọn. Khi từ chối, Node chỉ gửi `decision` trong body controller. |
 | `ratatoss:offer-withdraw` | `{offer_id}` | Phát sau khi xác nhận rút. Node xử lý dừng RX/TX và đồng bộ với điều phối theo giao thức. |
 
 ### CSP và đóng gói

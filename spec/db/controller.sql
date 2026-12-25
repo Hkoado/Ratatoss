@@ -222,4 +222,10 @@ CREATE TABLE relay_invitations (
 
 CREATE UNIQUE INDEX relay_invitations_one_open ON relay_invitations(offer_id) WHERE closed_at_ms IS NULL;
 
+-- Advance consent is scoped to the offer and its selected profile (ADR 0007).
+CREATE TABLE advance_relay_consents (
+    offer_id TEXT PRIMARY KEY REFERENCES offers(offer_id),
+    relay_profile TEXT NOT NULL CHECK (length(relay_profile) > 0)
+) STRICT;
+
 COMMIT;

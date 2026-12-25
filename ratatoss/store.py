@@ -170,7 +170,7 @@ class NodeStore:
 
     def register_target(self, job_id: str, source_device_id: str, offer_id: str,
                         manifest: Manifest | str | bytes, destination: Path, *,
-                        consent_request_key: str, allow_forward: bool = False) -> Manifest:
+                        consent_request_key: str, allow_forward: bool = False, advance_relay: bool = False) -> Manifest:
         """Persist an accepted offer and its delivery plan before sending consent."""
         job_id, source_device_id, offer_id = map(_uuid, (job_id, source_device_id, offer_id))
         manifest = _manifest(manifest)
@@ -186,8 +186,8 @@ class NodeStore:
                 if (
                     existing["closed_at_ms"] is not None or existing["role"] != "TARGET"
                     or (existing["source_device_id"], existing["offer_id"], existing["consent"],
-                        existing["consent_request_key"], existing["allow_forward"])
-                    != (source_device_id, offer_id, "ACCEPT", consent_request_key, allow_forward)
+                        existing["consent_request_key"], existing["allow_forward"], existing["advance_relay"])
+                    != (source_device_id, offer_id, "ACCEPT", consent_request_key, allow_forward, advance_relay)
                     or self._stored_manifest(existing) != manifest
                     or delivery is None or delivery["intended_path"] != str(destination)
                 ):
@@ -197,10 +197,10 @@ class NodeStore:
                 db.execute(
                     """INSERT INTO local_jobs
                        (job_id, role, source_device_id, offer_id, manifest_canonical, manifest_sha256,
-                        private_job_path, consent, consent_request_key, allow_forward, created_at_ms)
-                       VALUES (?, 'TARGET', ?, ?, ?, ?, ?, 'ACCEPT', ?, ?, ?)""",
+                        private_job_path, consent, consent_request_key, allow_forward, advance_relay, created_at_ms)
+                       VALUES (?, 'TARGET', ?, ?, ?, ?, ?, 'ACCEPT', ?, ?, ?, ?)""",
                     (job_id, source_device_id, offer_id, canonical, digest, str(directory),
-                     consent_request_key, allow_forward, _now()),
+                     consent_request_key, allow_forward, advance_relay, _now()),
                 )
                 self._set_delivery(db, job_id, destination, "PLANNED")
         return manifest
@@ -962,6 +962,7 @@ class NodeStore:
             "source_device_id": job["source_device_id"], "consent": job["consent"],
             "consent_request_key": job["consent_request_key"],
             "allow_forward": bool(job["allow_forward"]), "manifest": manifest,
+            "advance_relay": bool(job["advance_relay"]),
             "closed": job["closed_at_ms"] is not None, "inventory": inventory,
             "verified_bytes": sum(manifest.batches[index].size for index in inventory
                                   if index < len(manifest.batches)),

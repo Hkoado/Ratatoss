@@ -86,14 +86,14 @@ class ControllerRuntime:
     def tick(self) -> list[str]:
         with self._tick_lock:
             with self.transaction() as registry:
+                # Recheck consent before either scheduler can offer a relay lease.
+                sync_relay_invitations(registry, self.config.schedule, self.config.lease_profiles)
                 if self._plars is None:
                     issued = issue_assignments(registry, self.config.schedule, self.config.lease_profiles)
                 else:
                     issued, decisions, reservations, modes, receipt_cursor = self._plars.dispatch(
                         registry, self.monotonic_clock(),
                     )
-                # Status reads are read-only, so invitations open and close here (issue #179).
-                sync_relay_invitations(registry, self.config.schedule, self.config.lease_profiles)
                 self.codes.discard_expired(registry.now_ms)
             if self._plars is not None:
                 self._plars.reservations = reservations
