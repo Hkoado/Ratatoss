@@ -86,8 +86,10 @@ Adapter chỉ chấp nhận lượt có `direct_only=true` và `derp_data_bytes=
 | --- | --- |
 | `DIRECT_ONLY_UNSUPPORTED` | Peer không có hoặc không bật chính sách. Phiên dừng ở bước PAKE. |
 | `DIRECT_PATH_UNAVAILABLE` | Chưa thiết lập được đường trực tiếp trong hạn thiết lập Tailcat, hoặc lượt thiếu bằng chứng đi trực tiếp. |
-| `DIRECT_PATH_LOST` | Đường trực tiếp mất giữa phiên quá thời gian ân hạn. Gói bị giữ lại, không đi qua relay. |
+| `DIRECT_PATH_LOST` | Croc báo mất đường trực tiếp quá thời gian ân hạn, hoặc adapter RX dừng phiên direct-only sau 20 giây kể từ mốc `path=direct` mà chưa thấy byte dữ liệu đã giải mã. Gói bị giữ lại, không đi qua relay. |
 | `RELAY_PAYLOAD_DETECTED` | Tóm tắt báo có byte WireGuard giao cho DERP. Lượt bị loại. |
+
+Nhật ký phiên ghi `loss_source=croc` khi Croc báo mất đường và `loss_source=first_byte_timeout` khi adapter dừng vì chờ byte đầu. Mốc byte đầu tắt bộ đếm này. Sau đó phiên dùng các giới hạn hiện có của batch và lease.
 
 #9 ánh xạ các mã này sang lý do hiển thị cho đúng đích và báo `DIRECT_PATH_UNAVAILABLE` lên controller. Tái sử dụng kết nối theo cặp và các ca lab LAN/WAN của #89 chưa chạy.
 

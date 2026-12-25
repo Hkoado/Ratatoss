@@ -38,6 +38,7 @@ DIRECT_ONLY_REASONS = ("DIRECT_ONLY_UNSUPPORTED", "DIRECT_PATH_UNAVAILABLE", "DI
                        "RELAY_PAYLOAD_DETECTED")
 COMMON_FLAGS = ("--disable-clipboard", "--no-update-check")
 MAX_BATCH_BYTES = 128 * 1024 * 1024
+DIRECT_FIRST_BYTE_TIMEOUT = 20
 CrocTransport = Literal["relay", "derp", "auto"]
 
 
@@ -102,7 +103,9 @@ class SessionTrace:
         self.reached: dict[str, int] = {}
         self.failed: dict[str, int] = {}
         self.family = "unknown"
+        self.direct_at: float | None = None
         self.lost_ms: int | None = None
+        self.loss_source = "unknown"
         self.derp_data_bytes: int | None = None
         self.relay_blocked_packets: int | None = None
 
@@ -114,15 +117,26 @@ class SessionTrace:
         for pattern, name in self._reached:
             if name not in self.reached and pattern.search(frame):
                 self.reached[name] = at
+                if name == "direct":
+                    self.direct_at = observed
         for pattern, name in self._failed:
             if name not in self.failed and pattern.search(frame):
                 self.failed[name] = at
         if self.lost_ms is None and self._lost.search(frame):
             self.lost_ms = at
+            self.loss_source = "croc"
         if family := self._family.search(frame):
             self.family = family[1].decode("ascii")
         if "first_byte" not in self.reached and (progress := self._progress.match(frame)) and int(progress[1]) > 0:
             self.reached["first_byte"] = at
+
+    def first_byte_timed_out(self, now: float) -> bool:
+        if (self.direct_at is None or now < self.direct_at + DIRECT_FIRST_BYTE_TIMEOUT
+                or self.lost_ms is not None or "first_byte" in self.reached or "first_ack" in self.reached):
+            return False
+        self.lost_ms = self._offset(now)
+        self.loss_source = "first_byte_timeout"
+        return True
 
     def counters(self, summary: "TailcatSummary | None") -> None:
         if summary is not None:
@@ -152,7 +166,7 @@ class SessionTrace:
         return max(0, stop - start)
 
     def lost_after_ms(self) -> int | None:
-        """How long an open direct path lasted before Croc reported it lost (10 s grace)."""
+        """Time from the first direct milestone to detection of a loss."""
         direct = self.reached.get("direct")
         if self.lost_ms is None or direct is None:
             return None
@@ -174,6 +188,7 @@ class SessionTrace:
         stage = "end" if outcome == "OK" else self.stage()
         return (f"direct session {session} {role}: outcome={outcome} stage={stage} family={self.family} "
                 f"probe_ms={number(self.probe_ms(end_ms))} lost_after_ms={number(self.lost_after_ms())} "
+                f"loss_source={self.loss_source} "
                 f"relay_blocked_packets={number(self.relay_blocked_packets)} "
                 f"derp_data_bytes={number(self.derp_data_bytes)} "
                 + " ".join(mark(name) for name in SESSION_MILESTONES))
@@ -892,6 +907,8 @@ class CrocAdapter:
         output = _PayloadProgress(observe_progress=observe_progress, observe_tailcat=observe_tailcat,
                                   observe_measurement=observe_measurement, observe_batches=on_complete is not None,
                                   rendezvous=self.relay.endpoint, started=started)
+        # Only RX sees Croc's first decrypted byte, before it writes to disk.
+        first_byte_trace = output.trace if self.relay.direct_only and role == "rx" else None
 
         # Allow two intervals for rendezvous and the first verified batch.
         run_deadline = deadline
@@ -939,7 +956,11 @@ class CrocAdapter:
                 if exit_code is not None:
                     break
                 await drain_batches()
-                await asyncio.sleep(min(0.025, max(0, run_deadline - time.monotonic())))
+                now = time.monotonic()
+                if first_byte_trace is not None and now < run_deadline and first_byte_trace.first_byte_timed_out(now):
+                    output.reason = "DIRECT_PATH_LOST"
+                    break
+                await asyncio.sleep(min(0.025, max(0, run_deadline - now)))
             if exit_code is None:
                 error = CrocError("TRANSPORT_TIMEOUT")
             elif exit_code:
