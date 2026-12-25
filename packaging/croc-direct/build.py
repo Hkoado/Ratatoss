@@ -31,7 +31,7 @@ CROC_REPOSITORY = "https://github.com/schollz/croc.git"
 CROC_TAG = "v11.6.5"
 CROC_COMMIT = "b97d50e03ed0afd54226052365fe9f5d4f96f5ad"
 GO_VERSION = "go1.27.3"
-VERSION = "11.6.5-ratatoss.direct.4"
+VERSION = "11.6.5-ratatoss.direct.5"
 TAILSCALE_MODULE = "tailscale.com"
 PATCHES = HERE / "patches"
 TARGETS = {
@@ -41,9 +41,9 @@ TARGETS = {
 }
 # Digests of the reproducible build, first produced by CI for PR #92.
 PINNED_SHA256 = {
-    "windows-amd64": "96f2b923e502a5a78b661c02f9e4e9345a3a7a5618c08b1d9afc9432982a99fb",
-    "linux-amd64": "f0c5265e660fabe4e2f229cd03c2280e9c6fe50bc29fb13c4f7c56c83ad67e1f",
-    "darwin-arm64": "ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5",
+    "windows-amd64": "79502767ac5effccc52fe107a006e043766a4220e2fd7ca804d0adef75920f9f",
+    "linux-amd64": "f7e6d0eb9741ac46e29a094048e0a93b9867f33c70a20ebfbef53b31053f8cd9",
+    "darwin-arm64": "386f28aaf63656c7eb1fb2e0d65b16f81fada6bb7516512637a49c2fde348e6f",
 }
 LINK_SOURCE = HERE / "ratatoss-link"
 LINK_VERSION = "1.0.0-ratatoss.1"
@@ -60,7 +60,7 @@ PINNED_LINK_SHA256 = {
 }
 # Packages the patches touch. vet compiles their tests too.
 PATCHED_PACKAGES = ("./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")
-TESTS = (("./src/pakekey", "TestRatatoss"), ("./src/tailcattransport", "TestDirectPathLost"),
+TESTS = (("./src/pakekey", "TestRatatoss"), ("./src/tailcattransport", "TestDirectPath"),
          ("tailscale.com/wgengine/magicsock", "TestRatatossRXRoute"))
 BUILD_FLAGS = ("-mod=vendor", "-buildvcs=false", "-trimpath", "-tags", "netgo,osusergo",
                "-ldflags=-s -w -buildid=")

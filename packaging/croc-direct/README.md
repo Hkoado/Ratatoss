@@ -8,7 +8,7 @@ Bản dựng Croc v11.6.5 có thêm chính sách chỉ truyền trực tiếp th
 
 | Tệp | Áp vào | Thay đổi |
 | --- | --- | --- |
-| [croc-direct-only.patch](patches/croc-direct-only.patch) | Nguồn Croc tại tag `v11.6.5` (commit `b97d50e`) | Cờ `--direct-only` cho cả hai đầu. Bên gửi bắt buộc dùng `--transport derp`. Feature `ratatoss-direct-only-v1` đi trong gói PAKE để báo `direct-only unsupported by peer` khi peer thiếu khả năng. Chính sách được ràng buộc vào transcript xác nhận khóa PAKE, nên peer không bật cùng chính sách sẽ thất bại trước khi mở kênh dữ liệu. Tắt mọi fallback sang croc relay. Bundle Tailcat dừng phiên khi thiếu đường trực tiếp quá 10 giây và ghi `Tailcat transport: direct path lost`. Dòng tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`. Phiên bản báo `11.6.5-ratatoss.direct.4`. |
+| [croc-direct-only.patch](patches/croc-direct-only.patch) | Nguồn Croc tại tag `v11.6.5` (commit `b97d50e`) | Cờ `--direct-only` cho cả hai đầu. Bên gửi bắt buộc dùng `--transport derp`. Feature `ratatoss-direct-only-v1` đi trong gói PAKE để báo `direct-only unsupported by peer` khi peer thiếu khả năng. Chính sách được ràng buộc vào transcript xác nhận khóa PAKE, nên peer không bật cùng chính sách sẽ thất bại trước khi mở kênh dữ liệu. Tắt mọi fallback sang croc relay. Bundle Tailcat dừng phiên khi thiếu đường trực tiếp quá 10 giây và ghi `Tailcat transport: direct path lost`. Khi có hoặc đổi đường trực tiếp, bundle ghi `Tailcat transport: path=direct family=v4` hoặc `family=v6`, không ghi địa chỉ. Dòng tóm tắt Tailcat thêm `derp_data_bytes`, `relay_blocked_packets` và `direct_only`. Phiên bản báo `11.6.5-ratatoss.direct.5`. |
 | [magicsock-direct-only.patch](patches/magicsock-direct-only.patch) | `vendor/tailscale.com` sau `go mod vendor` | Khi bật chính sách, `endpoint.send()` chỉ gửi gói WireGuard tới địa chỉ UDP trực tiếp. Nhánh DERP và peer relay bị bỏ như mất gói, đồng thời đếm số gói bị chặn. Disco vẫn dùng DERP để dò đường. Bộ đếm `derp_data_bytes` ghi số byte WireGuard thực sự giao cho DERP, không gồm disco. |
 
 Mỗi đầu tự thực thi chính sách trong tiến trình của mình. TX không gửi gói tệp qua relay, RX không gửi gói phản hồi qua relay. Kênh điều khiển và PAKE của Croc vẫn đi qua điểm ghép phiên TCP 9009, như ADR 0003 cho phép.
@@ -27,9 +27,9 @@ Digest đã ghim của bản dựng hiện tại:
 
 | Binary | SHA-256 | Byte |
 | --- | --- | --- |
-| `windows-amd64/croc.exe` | `96f2b923e502a5a78b661c02f9e4e9345a3a7a5618c08b1d9afc9432982a99fb` | 24.088.576 |
-| `linux-amd64/croc` | `f0c5265e660fabe4e2f229cd03c2280e9c6fe50bc29fb13c4f7c56c83ad67e1f` | 24.006.780 |
-| `darwin-arm64/croc` | `ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5` | 22.224.866 |
+| `windows-amd64/croc.exe` | `79502767ac5effccc52fe107a006e043766a4220e2fd7ca804d0adef75920f9f` | 24.090.624 |
+| `linux-amd64/croc` | `f7e6d0eb9741ac46e29a094048e0a93b9867f33c70a20ebfbef53b31053f8cd9` | 24.006.780 |
+| `darwin-arm64/croc` | `386f28aaf63656c7eb1fb2e0d65b16f81fada6bb7516512637a49c2fde348e6f` | 22.224.882 |
 | `ratatoss-link/windows-amd64/ratatoss-link.exe` | `3da1b27523e1c1df4f5b999b9298637a5f1ae478d4a683e4b04e48f03a94ad66` | 20.650.496 |
 | `ratatoss-link/linux-amd64/ratatoss-link` | `97e386da1b5b1cdac3336f63172ae5d565cf9528efac85329f758528f9f367a1` | 20.611.196 |
 | `ratatoss-link/darwin-arm64/ratatoss-link` | `fd72dd1fd98ac0f969b9692a09c58e669b59432dd067f1cfede3c7a1982b4622` | 18.986.834 |
