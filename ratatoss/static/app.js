@@ -746,12 +746,40 @@
     DIRECT_PATH_UNAVAILABLE: "Hai máy không thiết lập được kết nối trực tiếp.",
     TRANSPORT_TIMEOUT: "Các lần thử trực tiếp hết thời gian.",
     LEASE_EXPIRED: "Các lần thử trực tiếp hết hạn trước khi hoàn tất.",
+    NO_PROGRESS: "Đã lâu chưa xác minh được phần mới của tệp.",
   };
+
+  // One notification per invitation wave, also across reloads (issue #179).
+  const relayNoticeKey = "ratatoss.relay-invitations-notified";
+  const relayNoticeLimit = 100;
+  const notifiedRelayInvitations = new Set();
+  function relayNoticeSeen() {
+    try {
+      const seen = JSON.parse(localStorage.getItem(relayNoticeKey) || "[]");
+      return Array.isArray(seen) ? seen : [];
+    } catch {
+      return [];
+    }
+  }
+  function notifyRelayInvitation(job) {
+    if (job.relay_invitation_id === null || job.relay_invitation_id === undefined) return;
+    const id = `${job.job_id}:${job.relay_invitation_id}`;
+    const seen = relayNoticeSeen();
+    if (seen.includes(id) || notifiedRelayInvitations.has(id)) return;
+    try {
+      localStorage.setItem(relayNoticeKey, JSON.stringify([...seen, id].slice(-relayNoticeLimit)));
+    } catch {
+      // Without storage the in-memory list below still avoids repeats until reload.
+    }
+    notifiedRelayInvitations.add(id);
+    notify("receive", "Cần xác nhận chuyển đường truyền", job.file_name);
+  }
 
   // Rebuild only when the proposal changes so an open dialog keeps its step and focus.
   function renderRelay(box, job) {
     const proposal = job.role === "TARGET" ? job.relay_proposal : null;
-    const key = proposal ? `${proposal.relay_profile}|${proposal.reason}|${proposal.confirmed}` : "";
+    const key = proposal
+      ? `${proposal.relay_profile}|${proposal.reason}|${proposal.confirmed}|${job.relay_invitation_id ?? ""}` : "";
     if (box.dataset.key === key) return;
     box.dataset.key = key;
     box.replaceChildren();
@@ -760,7 +788,10 @@
       box.append(element("p", "rt-hint", `Đã xác nhận chuyển qua đường ${proposal.relay_profile}.`));
       return;
     }
-    box.append(element("p", null, "Chưa thiết lập được đường trực tiếp"),
+    notifyRelayInvitation(job);
+    const title = proposal.reason === "NO_PROGRESS"
+      ? "Đang chờ thêm dữ liệu" : "Chưa thiết lập được đường trực tiếp";
+    box.append(element("p", null, title),
       element("p", "rt-hint", relayReasons[proposal.reason] || `Lý do: ${proposal.reason}`));
     const open = element("button", "rt-button", "Chuyển đường truyền");
     open.type = "button";
@@ -1383,11 +1414,11 @@
     });
     const offers = $("danh-sach-nhan");
     offers.addEventListener("ratatoss:offer-decision", (event) => {
-      const { offer_id: offerId, decision, allow_forward: allowForward } = event.detail;
+      const { offer_id: offerId, decision, ...choices } = event.detail;
       const fileName = lastState?.offers.find((offer) => offer.offer_id === offerId)?.file_name;
-      pending.set(offerId, { ui: "sending", allow_forward: allowForward });
+      pending.set(offerId, { ui: "sending", ...choices });
       if (lastState) renderOffers(lastState.offers);
-      post(`/api/offers/${offerId}/decision`, { decision, allow_forward: allowForward })
+      post(`/api/offers/${offerId}/decision`, { decision, ...choices })
         .then(() => {
           pending.delete(offerId);
           if (demo) render(demo.snapshot());
@@ -1397,7 +1428,7 @@
         })
         .catch((error) => {
           const reason = friendlyError(error.code, "Chưa gửi được quyết định. Hãy thử lại.");
-          pending.set(offerId, { ui: "error", allow_forward: allowForward, reason });
+          pending.set(offerId, { ui: "error", ...choices, reason });
           if (lastState) renderOffers(lastState.offers);
           notify("receive", "Chưa cập nhật được lời mời nhận tệp", reason);
         });

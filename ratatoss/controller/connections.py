@@ -1,5 +1,7 @@
 """Heartbeat and boot-scoped replacement of verified controller inventory."""
 
+import json
+
 from .registry import Registry, RegistryError, SlotReport, online, utc
 
 
@@ -65,9 +67,13 @@ def reconcile(registry: Registry, device_id: str, job_id: str, boot_id: str,
     if replay:
         return result
 
-    registry.db.execute("DELETE FROM inventory WHERE job_id = ? AND device_id = ?", (job_id, device_id))
+    # Keep verification times when a reconnect reports batches we already knew about.
+    registry.db.execute(
+        "DELETE FROM inventory WHERE job_id = ? AND device_id = ? "
+        "AND batch_id NOT IN (SELECT value FROM json_each(?))", (job_id, device_id, json.dumps(batch_ids)),
+    )
     registry.db.executemany(
-        "INSERT INTO inventory VALUES (?, ?, ?, ?)",
+        "INSERT INTO inventory VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
         ((job_id, device_id, batch_id, registry.now_ms) for batch_id in batch_ids),
     )
     registry.db.execute(

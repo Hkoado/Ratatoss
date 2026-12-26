@@ -45,8 +45,13 @@ class Mode:
 
 
 def paths_for_mode(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str], *,
-                   allow_relay_fallback: bool) -> tuple[Snapshot, set[tuple[str, str, str]]]:
-    """Keep authorized direct paths and let Auto use a confirmed last-resort relay."""
+                   allow_relay_fallback: bool, broken: frozenset[tuple[str, str]] = frozenset(),
+                   ) -> tuple[Snapshot, set[tuple[str, str, str]]]:
+    """Keep authorized direct paths and let Auto use a confirmed last-resort relay.
+
+    A ``broken`` pair may be tried again, but it holds back neither other direct
+    paths nor a relay the receiver has allowed.
+    """
     allowed = mode.snapshot(snapshot)
     covered, dispatchable = defaultdict(set), defaultdict(set)
     devices = {device.device_id: device for device in snapshot.devices}
@@ -54,11 +59,13 @@ def paths_for_mode(snapshot: Snapshot, mode: Mode, relay_links: frozenset[str], 
     available = {item.resource_id: item.available_bps for item in snapshot.resources}
     link_slots = dict(snapshot.link_slots)
     for route in snapshot.routes:
-        if route.link not in relay_links:
+        if route.link not in relay_links and (route.source_id, route.target_id) not in broken:
             covered[route.target_id].update(route.eligible_batches & devices[route.source_id].verified_batches)
     if len(allowed.routes) < len(snapshot.routes):
         for route in allowed.routes:
             sender = devices[route.source_id]
+            if (route.source_id, route.target_id) in broken:
+                continue
             if route.link in relay_links or not link_slots[route.link] or 0 not in sender.tx_slot_free_in_ms:
                 continue
             _, rate = route_rates(route, available)

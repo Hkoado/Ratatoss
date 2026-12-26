@@ -38,6 +38,7 @@ SUMMARY = re.compile(
     r"Tailcat transport summary: path=(\w+) streams=(\d+) setup=\S+ sent=(\d+) received=(\d+) "
     r"derp_data_bytes=(\d+) relay_blocked_packets=(\d+) direct_only=(true|false)"
 )
+FAMILY = re.compile(r"Tailcat transport: path=direct family=(v4|v6)\b")
 COUNTERS = re.compile(
     r"Tailcat relay counters: derp_data_bytes=(\d+) relay_blocked_packets=(\d+) direct_only=(true|false)"
 )
@@ -69,6 +70,7 @@ class Peer:
     def __init__(self, argv: list[str], cwd: Path, env: dict):
         self.summary = None
         self.counters = None
+        self.families = set()
         self.max_derp_bytes = 0
         self.markers = set()
         self.measured_batches = set()
@@ -86,6 +88,8 @@ class Peer:
                     self.summary = {"path": path, "streams": int(streams), "sent": int(sent),
                                     "received": int(received), "derp_data_bytes": int(derp),
                                     "relay_blocked_packets": int(blocked), "direct_only": enabled == "true"}
+                if match := FAMILY.search(line):
+                    self.families.add(match[1])
                 if match := COUNTERS.search(line):
                     derp, blocked, enabled = match.groups()
                     self.max_derp_bytes = max(self.max_derp_bytes, int(derp))
@@ -117,6 +121,7 @@ class Peer:
         if counters is not None:
             counters = dict(counters, derp_data_bytes=self.max_derp_bytes)
         return {"exit_code": exit_code, "summary": self.summary, "counters": counters,
+                "families": sorted(self.families),
                 "markers": sorted(self.markers)}
 
 
@@ -233,6 +238,7 @@ def expectations(name: str, result: dict, digest: str) -> dict[str, bool]:
             "path_direct": all(side["summary"] and side["summary"]["path"] == "direct" for side in (tx, rx)),
             "zero_relay_bytes": no_relay_bytes,
             "direct_only_enabled": all(side["summary"] and side["summary"]["direct_only"] for side in (tx, rx)),
+            "family_reported": all(side["families"] for side in (tx, rx)),
         }
         if name == "direct-group":
             checks["both_batches_measured"] = result["batches_measured"] == 2

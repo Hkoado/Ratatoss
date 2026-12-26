@@ -15,7 +15,7 @@ from .config import ControllerConfig
 from .leases import SessionCodes, reset_connections
 from .plars import PlarsScheduler
 from .registry import Registry, SlotReport
-from .schedule import issue_assignments, relay_confirmed, with_relay_state
+from .schedule import issue_assignments, relay_confirmed, sync_relay_invitations, with_relay_state
 
 LOGGER = logging.getLogger(__name__)
 
@@ -86,6 +86,8 @@ class ControllerRuntime:
     def tick(self) -> list[str]:
         with self._tick_lock:
             with self.transaction() as registry:
+                # Recheck consent before either scheduler can offer a relay lease.
+                sync_relay_invitations(registry, self.config.schedule, self.config.lease_profiles)
                 if self._plars is None:
                     issued = issue_assignments(registry, self.config.schedule, self.config.lease_profiles)
                 else:
