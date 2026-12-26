@@ -31,7 +31,7 @@ CROC_REPOSITORY = "https://github.com/schollz/croc.git"
 CROC_TAG = "v11.6.5"
 CROC_COMMIT = "b97d50e03ed0afd54226052365fe9f5d4f96f5ad"
 GO_VERSION = "go1.27.3"
-VERSION = "11.6.5-ratatoss.direct.4"
+VERSION = "11.6.5-ratatoss.direct.6"
 TAILSCALE_MODULE = "tailscale.com"
 PATCHES = HERE / "patches"
 TARGETS = {
@@ -41,26 +41,26 @@ TARGETS = {
 }
 # Digests of the reproducible build, first produced by CI for PR #92.
 PINNED_SHA256 = {
-    "windows-amd64": "96f2b923e502a5a78b661c02f9e4e9345a3a7a5618c08b1d9afc9432982a99fb",
-    "linux-amd64": "f0c5265e660fabe4e2f229cd03c2280e9c6fe50bc29fb13c4f7c56c83ad67e1f",
-    "darwin-arm64": "ec8c4a0e802ad8b16c0c92030ff786e4e317856cd463053e1bac846e978b94f5",
+    "windows-amd64": "ada16913caaa225c2718dbda4879edb4087def4e2d3a252abca738530d06bb9b",
+    "linux-amd64": "801f1107658f8ad42888f5588a0b3adb46b84c2a67179820f847954cd430937d",
+    "darwin-arm64": "659e4bdb7414cfe10bc6dc721e851ceaac1aea5e6c11d8763c6616776ab5dd97",
 }
 LINK_SOURCE = HERE / "ratatoss-link"
-LINK_VERSION = "1.0.0-ratatoss.1"
+LINK_VERSION = "1.0.0-ratatoss.3"
 LINK_TARGETS = {
     "windows-amd64": ("windows", "amd64", "ratatoss-link.exe"),
     "linux-amd64": ("linux", "amd64", "ratatoss-link"),
     "darwin-arm64": ("darwin", "arm64", "ratatoss-link"),
 }
-# Reproducible ratatoss-link digests, first produced for #98 PR 2.
+# Reproducible ratatoss-link digests, last rebuilt for #179.
 PINNED_LINK_SHA256 = {
-    "windows-amd64": "3da1b27523e1c1df4f5b999b9298637a5f1ae478d4a683e4b04e48f03a94ad66",
-    "linux-amd64": "97e386da1b5b1cdac3336f63172ae5d565cf9528efac85329f758528f9f367a1",
-    "darwin-arm64": "fd72dd1fd98ac0f969b9692a09c58e669b59432dd067f1cfede3c7a1982b4622",
+    "windows-amd64": "bdfc61cb55796d990ea24e8b0f7288e3693e99e70fb461c27a93dbd598e23995",
+    "linux-amd64": "dd470ee9bbeff81c945761b054088d271000333eb4d3c5f0f0eb72880431c716",
+    "darwin-arm64": "80aa829944106cd43cd253528ed14efa74e409e8034cfa8d6025d92575626777",
 }
 # Packages the patches touch. vet compiles their tests too.
-PATCHED_PACKAGES = ("./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")
-TESTS = (("./src/pakekey", "TestRatatoss"), ("./src/tailcattransport", "TestDirectPathLost"),
+PATCHED_PACKAGES = ("./internal/tailcat", "./src/pakekey", "./src/tailcattransport", "./src/croc", "./src/cli")
+TESTS = (("./internal/tailcat", "TestRatatoss"), ("./src/pakekey", "TestRatatoss"), ("./src/tailcattransport", "TestDirectPath"),
          ("tailscale.com/wgengine/magicsock", "TestRatatossRXRoute"))
 BUILD_FLAGS = ("-mod=vendor", "-buildvcs=false", "-trimpath", "-tags", "netgo,osusergo",
                "-ldflags=-s -w -buildid=")

@@ -18,6 +18,7 @@ CREATE TABLE local_jobs (
     consent TEXT CHECK (consent IN ('ACCEPT','DECLINE','WITHDRAW')),
     consent_request_key TEXT UNIQUE,
     allow_forward INTEGER NOT NULL DEFAULT 0 CHECK (allow_forward IN (0,1)),
+    advance_relay INTEGER NOT NULL DEFAULT 0 CHECK (advance_relay IN (0,1)),
     created_at_ms INTEGER NOT NULL,
     closed_at_ms INTEGER CHECK (closed_at_ms >= created_at_ms),
     CHECK (role <> 'SOURCE' OR (source_snapshot_path IS NOT NULL AND offer_id IS NULL AND consent IS NULL)),

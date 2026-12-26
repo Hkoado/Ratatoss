@@ -304,6 +304,29 @@ budget = {{ min_goodput_bps = 4000000, setup_budget_ms = 50, verify_commit_ms = 
             self.assertEqual(row["source_device_id"], self.peer)
         self.assertTrue(any(item["reason"] == "DIRECT_RETRY_COOLDOWN" for item in self.trace()[-1]["rejected"]))
 
+    def waited_after_failures(self, routes, failures):
+        """Fail each dispatch to the target, then return seconds until the next one."""
+        runtime = self.runtime_with_routes(routes)
+        with runtime.transaction() as registry:
+            self.add_job(registry, (self.target,))
+        waits = []
+        for _ in range(failures + 1):
+            started = self.now
+            while not (assignments := runtime.tick()):
+                self.now += 5_000
+                self.assertLess(self.now - started, 120_000)
+                with runtime.transaction() as registry:
+                    self.connect(registry, self.source)
+                    self.connect(registry, self.target)
+            waits.append((self.now - started) // 1_000)
+            with runtime.transaction() as registry:
+                leases.fail(registry, self.target, assignments[0], "DIRECT_PATH_UNAVAILABLE")
+        return waits[1:]
+
+    def test_a_target_without_any_other_source_waits_at_most_fifteen_seconds(self):
+        waits = self.waited_after_failures([(self.source, self.target, "lan", [])], 5)
+        self.assertEqual(waits, [5, 15, 15, 15, 15])
+
     def test_independent_links_dispatch_while_shared_wan_is_saturated(self):
         runtime = self.runtime_with_routes([
             (self.source, self.target, "wan", ["uplink"]),

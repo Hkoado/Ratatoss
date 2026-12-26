@@ -7,7 +7,7 @@ from itertools import groupby, takewhile
 from types import SimpleNamespace
 from uuid import uuid4
 
-from .leases import LeaseProfile, maintain_dispatchable_leases
+from .leases import LeaseProfile, maintain_dispatchable_leases, maintain_leases
 from .plars_policy import fixed_gateway, may_forward
 from .registry import HEARTBEAT_TIMEOUT_MS, Registry, RegistryError, online, utc
 
@@ -15,7 +15,11 @@ PREPARE_LEASE_MS = 30_000
 DIRECT_ATTEMPTS = 3
 DIRECT_RETRY_MS = 60_000
 DIRECT_PATH_RETRY_MS = (5_000, 15_000, DIRECT_RETRY_MS)
+# A receiver that no other source can serve does not sit out the full cap.
+STRANDED_RETRY_MS = 15_000
 DIRECT_FAILURES = {"DIRECT_PATH_UNAVAILABLE", "TRANSPORT_TIMEOUT", "LEASE_EXPIRED"}
+RELAY_INVITE_AFTER_MS = 30_000
+RELAY_AUTO_AFTER_MS = 30_000
 
 
 @dataclass(frozen=True)
@@ -166,8 +170,9 @@ def reserve_session(registry: Registry, job_id: str, batch_ids: tuple[int, ...],
 
 def relay_confirmed(registry: Registry, job_id: str, target: str, link: str) -> bool:
     return registry.row(
-        "SELECT 1 FROM relay_consents c JOIN offers o USING (offer_id) WHERE o.job_id = ? "
-        "AND o.target_device_id = ? AND o.state = 'ACCEPTED' AND c.relay_profile = ?",
+        "SELECT 1 FROM relay_consents c JOIN offers o USING (offer_id) JOIN jobs j USING (job_id) "
+        "JOIN devices d ON d.device_id = o.target_device_id WHERE o.job_id = ? AND o.target_device_id = ? "
+        "AND o.state = 'ACCEPTED' AND j.state = 'OPEN' AND d.revoked_at_ms IS NULL AND c.relay_profile = ?",
         (job_id, target, link),
     ) is not None
 
@@ -188,7 +193,7 @@ class _RouteChooser:
         return profile is not None and self.schedule.route_budget(source, target, link, profile).fits(batch_bytes)
 
     def pause_reason(self, job_id: str, source: str, target: str, link: str, *,
-                     for_relay: bool = False) -> str | None:
+                     for_relay: bool = False, stranded: bool = False) -> str | None:
         key = (job_id, source, target, link)
         if key not in self._failures:
             rows = self.registry.rows(
@@ -221,6 +226,8 @@ class _RouteChooser:
             # Let direct retry earlier while keeping time for the recipient to decide about relay.
             if not for_relay:
                 delay = DIRECT_PATH_RETRY_MS[count - 1]
+                if stranded:
+                    delay = min(delay, STRANDED_RETRY_MS)
         elif count < DIRECT_ATTEMPTS:
             return None
         return code if self.registry.now_ms - closed_at < delay else None
@@ -335,31 +342,275 @@ def relay_proposal(registry: Registry, schedule: FixedSchedule, profiles: Mappin
     return {"relay_profile": profile, "reason": proposals[profile], "confirmed": profile in confirmed}
 
 
+# Holders that may still send a batch to the target, online or not (permission only).
+_PERMITTED_INVENTORY = """
+    FROM inventory i JOIN devices d ON d.device_id = i.device_id JOIN jobs j USING (job_id)
+    JOIN job_batches b ON b.job_id = i.job_id AND b.batch_id = i.batch_id
+    LEFT JOIN offers o ON o.job_id = i.job_id AND o.target_device_id = i.device_id
+    WHERE i.job_id = ? AND d.revoked_at_ms IS NULL
+    AND (j.source_device_id = i.device_id OR (o.state IN ('ACCEPTED','VERIFIED') AND o.allow_forward = 1))
+"""
+
+
+def _relay_reach(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
+                 job_id: str, target: str, *, online_only: bool) -> set[str]:
+    """Relay links that could carry a batch the target misses, ignoring direct routes."""
+    inventory, params = (
+        (_SENDABLE_INVENTORY, (job_id, registry.now_ms - HEARTBEAT_TIMEOUT_MS, registry.now_ms))
+        if online_only else (_PERMITTED_INVENTORY, (job_id,))
+    )
+    holders = registry.rows(
+        "SELECT i.device_id, j.source_device_id AS origin, i.batch_id, b.size_bytes " + inventory +
+        " AND NOT EXISTS (SELECT 1 FROM inventory t WHERE t.job_id = i.job_id "
+        "AND t.batch_id = i.batch_id AND t.device_id = ?) ORDER BY i.batch_id, i.device_id",
+        (*params, target),
+    )
+    if not holders:
+        return set()
+    chooser = _RouteChooser(registry, schedule, profiles)
+    # An offline gateway can be eligible again after reconnecting.
+    senders = (None if not online_only and schedule.plars_mode == "gateway"
+               else plars_mode_senders(registry, schedule, job_id, holders[0]["origin"]))
+    relays = set()
+    for row in holders:
+        source = row["device_id"]
+        if schedule.plars_mode is None and source not in schedule.job_sources(
+                registry, job_id, row["origin"], target, row["batch_id"]):
+            continue
+        relay = schedule.relay_link(source, target)
+        if (senders is None or source in senders) and chooser.fits(source, target, relay, row["size_bytes"]):
+            relays.add(relay)
+    return relays
+
+
+def _advance_relay_profiles(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
+                            job_id: str, target: str) -> set[str]:
+    relays = _relay_reach(registry, schedule, profiles, job_id, target, online_only=False)
+    origin = registry.row(
+        "SELECT j.source_device_id, (SELECT min(size_bytes) FROM job_batches WHERE job_id = j.job_id) AS size "
+        "FROM jobs j JOIN job_members m ON m.job_id = j.job_id AND m.device_id = j.source_device_id "
+        "JOIN devices d ON d.device_id = m.device_id WHERE j.job_id = ? AND m.reconciled_epoch IS NULL "
+        "AND d.revoked_at_ms IS NULL", (job_id,),
+    )
+    if origin is not None and origin["size"] is not None:
+        # An offer can be accepted before the origin reports its source snapshot.
+        source = origin["source_device_id"]
+        link = schedule.relay_link(source, target)
+        if _RouteChooser(registry, schedule, profiles).fits(source, target, link, origin["size"]):
+            relays.add(link)
+    return relays & schedule.relay_links
+
+
+def decide_offer(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
+                 device_id: str, offer_id: str, body: dict) -> dict:
+    payload = dict(body)
+    advance = payload.pop("advance_relay", False)
+    if "advance_relay" in body and (payload.get("decision") != "ACCEPT" or type(advance) is not bool):
+        raise RegistryError(400)
+    result = registry.offer_decision(device_id, offer_id, payload)
+    if advance:
+        job_id = registry.row("SELECT job_id FROM offers WHERE offer_id = ?", (offer_id,))["job_id"]
+        relays = _advance_relay_profiles(registry, schedule, profiles, job_id, device_id)
+        if relays:
+            proposal = relay_proposal(registry, schedule, profiles, job_id, device_id)
+            profile = proposal["relay_profile"] if proposal is not None else min(relays)
+            registry.db.execute("INSERT INTO advance_relay_consents VALUES (?, ?)", (offer_id, profile))
+            _audit_relay(registry, job_id, device_id, "RELAY_CONSENT_ADVANCE")
+    return result
+
+
+def _audit_relay(registry: Registry, job_id: str, target: str, result: str) -> None:
+    registry.db.execute(
+        "INSERT INTO audit (job_id, target_device_id, result_code, occurred_at_ms) VALUES (?, ?, ?, ?)",
+        (job_id, target, result, registry.now_ms),
+    )
+
+
+def _open_invitation(registry: Registry, offer_id: str):
+    return registry.row(
+        "SELECT invitation_id, relay_profile, reason, opened_at_ms FROM relay_invitations "
+        "WHERE offer_id = ? AND closed_at_ms IS NULL", (offer_id,),
+    )
+
+
+def _close_invitation(registry: Registry, invitation_id: int, reason: str) -> None:
+    registry.db.execute(
+        "UPDATE relay_invitations SET closed_at_ms = max(opened_at_ms, ?), close_reason = ? "
+        "WHERE invitation_id = ? AND closed_at_ms IS NULL", (registry.now_ms, reason, invitation_id),
+    )
+
+
+def _direct_ack_since(registry: Registry, schedule: FixedSchedule, job_id: str, target: str,
+                      since_ms: int) -> bool:
+    links = registry.rows(
+        "SELECT DISTINCT relay_profile FROM audit u JOIN assignments a USING (assignment_id) "
+        "WHERE u.job_id = ? AND u.target_device_id = ? AND u.occurred_at_ms >= ? "
+        "AND u.result_code IN ('ACKED', 'LATE_ACKNOWLEDGED')", (job_id, target, since_ms),
+    )
+    return any(row["relay_profile"] not in schedule.relay_links for row in links)
+
+
+def _last_verified_at(registry: Registry, job_id: str, target: str) -> int:
+    return registry.row(
+        "SELECT max(coalesce((SELECT max(occurred_at_ms) FROM audit WHERE job_id = ? AND target_device_id = ? "
+        "AND result_code IN ('ACKED','LATE_ACKNOWLEDGED')), 0), "
+        "coalesce((SELECT max(verified_at_ms) FROM inventory WHERE job_id = ? AND device_id = ?), 0)) AS at",
+        (job_id, target, job_id, target),
+    )["at"]
+
+
+def _discard_advance_relay(registry: Registry, offer_id: str, job_id: str, target: str, profile: str) -> None:
+    registry.db.execute("DELETE FROM advance_relay_consents WHERE offer_id = ?", (offer_id,))
+    registry.db.execute("DELETE FROM relay_consents WHERE offer_id = ? AND relay_profile = ?", (offer_id, profile))
+    registry.db.execute(
+        "UPDATE assignments SET state = 'CANCELED', closed_at_ms = max(created_at_ms, ?) "
+        "WHERE job_id = ? AND target_device_id = ? AND relay_profile = ? AND state IN ('OFFERED','RUNNING')",
+        (registry.now_ms, job_id, target, profile),
+    )
+
+
+def _invalidate_advance_relay(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
+                              job_id: str | None) -> None:
+    for row in registry.rows(
+        "SELECT c.*, o.job_id, o.target_device_id, o.state, j.state AS job_state, d.revoked_at_ms "
+        "FROM advance_relay_consents c JOIN offers o USING (offer_id) JOIN jobs j USING (job_id) "
+        "JOIN devices d ON d.device_id = o.target_device_id WHERE (? IS NULL OR o.job_id = ?)",
+        (job_id, job_id),
+    ):
+        offer_id, profile = row["offer_id"], row["relay_profile"]
+        target, offer_job = row["target_device_id"], row["job_id"]
+        if (row["state"] == "ACCEPTED" and row["job_state"] == "OPEN" and row["revoked_at_ms"] is None
+                and profile in _advance_relay_profiles(registry, schedule, profiles, offer_job, target)):
+            continue
+        _discard_advance_relay(registry, offer_id, offer_job, target, profile)
+
+
+def sync_relay_invitations(registry: Registry, schedule: FixedSchedule,
+                           profiles: Mapping[str, LeaseProfile], job_id: str | None = None) -> None:
+    """Apply the target's relay choice when a permitted holder can send missing batches."""
+    if schedule.relay_links:
+        maintain_leases(registry)
+    _invalidate_advance_relay(registry, schedule, profiles, job_id)
+    open_rows = registry.rows(
+        "SELECT r.invitation_id, r.relay_profile, r.opened_at_ms, o.state, o.job_id, o.target_device_id, "
+        "j.state AS job_state, d.revoked_at_ms FROM relay_invitations r JOIN offers o USING (offer_id) "
+        "JOIN jobs j USING (job_id) JOIN devices d ON d.device_id = o.target_device_id WHERE r.closed_at_ms IS NULL"
+        + (" AND o.job_id = ?" if job_id is not None else ""),
+        (job_id,) if job_id is not None else (),
+    )
+    for row in open_rows:
+        if row["state"] != "ACCEPTED" or row["job_state"] != "OPEN" or row["revoked_at_ms"] is not None:
+            _close_invitation(registry, row["invitation_id"], "ENDED")
+        elif _direct_ack_since(registry, schedule, row["job_id"], row["target_device_id"], row["opened_at_ms"]):
+            _close_invitation(registry, row["invitation_id"], "DIRECT_PROGRESS")
+        elif row["relay_profile"] not in _relay_reach(
+            registry, schedule, profiles, row["job_id"], row["target_device_id"], online_only=False,
+        ):
+            _close_invitation(registry, row["invitation_id"], "ENDED")
+    if not schedule.relay_links:
+        return
+    offers = registry.rows(
+        "SELECT o.offer_id, o.job_id, o.target_device_id, o.accepted_at_ms, c.relay_profile AS advance_profile "
+        "FROM offers o JOIN jobs j USING (job_id) JOIN devices d ON d.device_id = o.target_device_id "
+        "LEFT JOIN advance_relay_consents c USING (offer_id) "
+        "WHERE o.state = 'ACCEPTED' AND j.state = 'OPEN' AND d.revoked_at_ms IS NULL"
+        + (" AND o.job_id = ?" if job_id is not None else ""),
+        (job_id,) if job_id is not None else (),
+    )
+    for offer in offers:
+        offer_id = offer["offer_id"]
+        target, offer_job = offer["target_device_id"], offer["job_id"]
+        relays = _relay_reach(registry, schedule, profiles, offer_job, target, online_only=True)
+        if not relays:
+            continue
+        invitation = _open_invitation(registry, offer_id)
+        advance = offer["advance_profile"]
+        if advance in relays and invitation is not None:
+            _close_invitation(registry, invitation["invitation_id"], "ENDED")
+            invitation = None
+        if invitation is not None or any(relay_confirmed(registry, offer_job, target, link) for link in relays):
+            continue
+        idle = registry.now_ms - max(offer["accepted_at_ms"], _last_verified_at(registry, offer_job, target))
+        if advance in relays:
+            if idle >= RELAY_AUTO_AFTER_MS:
+                registry.db.execute("INSERT INTO relay_consents VALUES (?, ?, ?)",
+                                    (offer_id, advance, registry.now_ms))
+                _audit_relay(registry, offer_job, target, "RELAY_CONSENT_AUTO_ACTIVATED")
+            continue
+        proposal = relay_proposal(registry, schedule, profiles, offer_job, target)
+        if proposal is not None and not proposal["confirmed"]:
+            profile, reason = proposal["relay_profile"], proposal["reason"]
+        else:
+            if idle < RELAY_INVITE_AFTER_MS:
+                continue
+            profile, reason = min(relays), "NO_PROGRESS"
+        registry.db.execute(
+            "INSERT INTO relay_invitations (offer_id, relay_profile, reason, opened_at_ms) VALUES (?, ?, ?, ?)",
+            (offer_id, profile, reason, registry.now_ms),
+        )
+
+
 def confirm_relay(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
                   device_id: str, offer_id: str, relay_profile: object) -> dict:
-    """Record the target's own confirmation for one relay link of an accepted offer."""
+    """Record the target's own confirmation for the relay link of its open invitation."""
     offer = registry.row(
-        "SELECT o.offer_id, o.job_id, o.state, j.state AS job_state FROM offers o JOIN jobs j USING (job_id) "
+        "SELECT o.job_id, o.state, j.state AS job_state, d.revoked_at_ms "
+        "FROM offers o JOIN jobs j USING (job_id) JOIN devices d ON d.device_id = o.target_device_id "
         "WHERE o.offer_id = ? AND o.target_device_id = ?", (offer_id, device_id),
     )
     if offer is None:
         raise RegistryError(404)
-    if offer["state"] != "ACCEPTED" or offer["job_state"] != "OPEN":
+    if offer["state"] != "ACCEPTED" or offer["job_state"] != "OPEN" or offer["revoked_at_ms"] is not None:
         raise RegistryError(409)
     if not isinstance(relay_profile, str):
         raise RegistryError(409)
+    # Recheck under the write lock so a new batch or lost permission wins a concurrent confirmation.
+    sync_relay_invitations(registry, schedule, profiles, offer["job_id"])
     previous = registry.row("SELECT confirmed_at_ms FROM relay_consents WHERE offer_id = ? AND relay_profile = ?",
                             (offer_id, relay_profile))
     if previous is None:
-        proposal = relay_proposal(registry, schedule, profiles, offer["job_id"], device_id)
-        if proposal is None or proposal["relay_profile"] != relay_profile:
+        invitation = _open_invitation(registry, offer_id)
+        if invitation is None or invitation["relay_profile"] != relay_profile:
             raise RegistryError(409, "The relay profile is not currently proposed to this device.")
+        advance = registry.row("SELECT relay_profile FROM advance_relay_consents WHERE offer_id = ?", (offer_id,))
+        if advance is not None:
+            _discard_advance_relay(registry, offer_id, offer["job_id"], device_id, advance["relay_profile"])
         confirmed = registry.now_ms
         registry.db.execute("INSERT INTO relay_consents VALUES (?, ?, ?)", (offer_id, relay_profile, confirmed))
+        _close_invitation(registry, invitation["invitation_id"], "CONFIRMED")
     else:
         confirmed = previous["confirmed_at_ms"]
     return {"offer_id": offer_id, "job_id": offer["job_id"], "relay_profile": relay_profile,
             "state": "CONFIRMED", "confirmed_at": utc(confirmed)}
+
+
+def _target_relay_view(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
+                       job_id: str, offer_id: str, target: str) -> tuple[dict | None, int | None]:
+    """The relay proposal a target sees and the invitation behind it, from stored state only."""
+    invitation = _open_invitation(registry, offer_id)
+    if invitation is not None:
+        return ({"relay_profile": invitation["relay_profile"], "reason": invitation["reason"],
+                 "confirmed": False}, invitation["invitation_id"])
+    consented = {row["relay_profile"] for row in registry.rows(
+        "SELECT relay_profile FROM relay_consents WHERE offer_id = ?", (offer_id,))}
+    usable = consented & _relay_reach(registry, schedule, profiles, job_id, target, online_only=False)
+    if not usable:
+        return None, None
+    profile = min(usable)
+    if registry.row("SELECT 1 FROM advance_relay_consents WHERE offer_id = ? AND relay_profile = ?",
+                    (offer_id, profile)):
+        return {"relay_profile": profile, "reason": "NO_PROGRESS", "confirmed": True}, None
+    latest = registry.row(
+        "SELECT reason FROM relay_invitations WHERE offer_id = ? AND close_reason = 'CONFIRMED' "
+        "ORDER BY invitation_id DESC LIMIT 1", (offer_id,),
+    )
+    if latest is None:
+        # A consent recorded before schema 6 has no invitation; keep the live reason then.
+        proposal = relay_proposal(registry, schedule, profiles, job_id, target)
+        reason = proposal["reason"] if proposal is not None else "NO_DIRECT_ROUTE"
+    else:
+        reason = latest["reason"]
+    return {"relay_profile": profile, "reason": reason, "confirmed": True}, None
 
 
 def with_relay_state(registry: Registry, schedule: FixedSchedule, profiles: Mapping[str, LeaseProfile],
@@ -370,11 +621,13 @@ def with_relay_state(registry: Registry, schedule: FixedSchedule, profiles: Mapp
         target = status["target"]
         confirmations = sorted(row["relay_profile"] for row in registry.rows(
             "SELECT relay_profile FROM relay_consents WHERE offer_id = ?", (target["offer_id"],)))
-        target.update(relay_proposal=relay_proposal(registry, schedule, profiles, job_id, target["device_id"]),
-                      relay_confirmations=confirmations)
+        proposal, invitation = _target_relay_view(registry, schedule, profiles, job_id,
+                                                  target["offer_id"], target["device_id"])
+        target.update(relay_proposal=proposal, relay_invitation_id=invitation, relay_confirmations=confirmations)
         return status
     for target in status["targets"]:
-        proposal = relay_proposal(registry, schedule, profiles, job_id, target["device_id"])
+        proposal, _ = _target_relay_view(registry, schedule, profiles, job_id,
+                                         target["offer_id"], target["device_id"])
         target["relay"] = None if proposal is None else (
             "CONFIRMED" if proposal["confirmed"] else "WAITING_CONFIRMATION")
     return status

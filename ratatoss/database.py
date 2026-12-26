@@ -11,7 +11,7 @@ from .settings import local_absolute_path
 
 Role = Literal["node", "controller"]
 NODE_DATABASE_NAME = "node.sqlite3"
-SCHEMA_VERSIONS = {"node": 4, "controller": 5}
+SCHEMA_VERSIONS = {"node": 5, "controller": 7}
 BUSY_TIMEOUT_MS = 5000
 # Controller schema 2 adds the table below. Keep it identical to spec/db/controller.sql.
 RELAY_CONSENTS_DDL = """CREATE TABLE relay_consents (
@@ -40,6 +40,24 @@ ROUTE_SETUP_MEASUREMENTS_DDL = """CREATE TABLE route_setup_measurements (
     PRIMARY KEY (source_device_id, target_device_id, kind),
     FOREIGN KEY (source_device_id, target_device_id, kind)
         REFERENCES route_measurements(source_device_id, target_device_id, kind)
+) STRICT"""
+# Controller schema 6 keeps one relay invitation open per offer (issue #179).
+# Keep both statements identical to spec/db/controller.sql.
+RELAY_INVITATIONS_DDL = """CREATE TABLE relay_invitations (
+    invitation_id INTEGER PRIMARY KEY,
+    offer_id TEXT NOT NULL REFERENCES offers(offer_id),
+    relay_profile TEXT NOT NULL CHECK (length(relay_profile) > 0),
+    reason TEXT NOT NULL CHECK (length(reason) > 0),
+    opened_at_ms INTEGER NOT NULL,
+    closed_at_ms INTEGER CHECK (closed_at_ms >= opened_at_ms),
+    close_reason TEXT CHECK (close_reason IN ('CONFIRMED','DIRECT_PROGRESS','ENDED')),
+    CHECK ((closed_at_ms IS NULL) = (close_reason IS NULL))
+) STRICT"""
+RELAY_INVITATIONS_INDEX = "CREATE UNIQUE INDEX relay_invitations_one_open ON relay_invitations(offer_id) WHERE closed_at_ms IS NULL"
+
+ADVANCE_RELAY_CONSENTS_DDL = """CREATE TABLE advance_relay_consents (
+    offer_id TEXT PRIMARY KEY REFERENCES offers(offer_id),
+    relay_profile TEXT NOT NULL CHECK (length(relay_profile) > 0)
 ) STRICT"""
 # Node schema 3 adds the local pair store (ADR 0004). Keep it identical to spec/db/node.sql.
 NODE_PAIRS_DDL = """CREATE TABLE pairs (
@@ -167,6 +185,11 @@ def open_database(path: Path, role: Role) -> sqlite3.Connection:
                     connection.execute("CREATE INDEX assignments_session ON assignments(session_id) WHERE session_id IS NOT NULL")
                 if version < 5:
                     connection.execute(ROUTE_SETUP_MEASUREMENTS_DDL)
+                if version < 6:
+                    connection.execute(RELAY_INVITATIONS_DDL)
+                    connection.execute(RELAY_INVITATIONS_INDEX)
+                if version < 7:
+                    connection.execute(ADVANCE_RELAY_CONSENTS_DDL)
             elif role == "node" and version < target_version:
                 if version < 2:
                     connection.execute(
@@ -177,6 +200,11 @@ def open_database(path: Path, role: Role) -> sqlite3.Connection:
                     connection.execute(NODE_PAIRS_DDL)
                 if version < 4:
                     connection.execute(NODE_PAIR_TOKENS_DDL)
+                if version < 5:
+                    connection.execute(
+                        """ALTER TABLE local_jobs ADD COLUMN advance_relay INTEGER NOT NULL DEFAULT 0
+                           CHECK (advance_relay IN (0,1))"""
+                    )
             if version < target_version:
                 connection.execute(f"PRAGMA user_version = {target_version}")
     except BaseException:

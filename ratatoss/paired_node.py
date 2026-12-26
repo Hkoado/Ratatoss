@@ -11,7 +11,7 @@ from uuid import uuid4
 
 import uvicorn
 
-from .agent import AgentError, NodeAgent, is_uuid4
+from .agent import AgentError, NodeAgent, is_uuid4, offer_acceptance
 from .controller_client import (
     ControllerClient, ControllerConnectionUnavailable, ControllerError, ControllerUnavailable, DerpUnavailable,
 )
@@ -27,6 +27,9 @@ from .transport import direct_only_sha256, sha256_file
 
 LOGGER = logging.getLogger(__name__)
 BATCH_SIZE = 8 * 1024**2
+# One session transfers per direction. The controller fills the second slot only
+# to open the next session early or to continue beside a slow device (#180).
+SESSION_SLOTS = 2
 CONTROLLER_IDLE_S = 8
 # Conservative planning inputs, not telemetry or goodput measurements.
 LINK_BUDGET = LinkBudget(1_000_000, 30_000, 5_000, 10_000, 180_000)
@@ -166,8 +169,8 @@ class TargetClient:
             # The local consent and its idempotency key were already committed
             # by NodeAgent. Retry the decision and package fetch after a crash.
             self.pair_request("POST", f"/v1/offers/{job['offer_id']}/decision", key=job["consent_request_key"],
-                              body={"decision": "ACCEPT", "allow_forward": job["allow_forward"],
-                                    "manifest_sha256": job["manifest"].manifest_sha256()})
+                              body=offer_acceptance(job["manifest"].manifest_sha256(), job["allow_forward"],
+                                                    job["advance_relay"]))
             response = self.pair_request("POST", f"/v1/jobs/{self.job_id}/credentials")
             package = CredentialPackage.parse(response.body)
             own = self.node.pairing.identity
@@ -257,7 +260,7 @@ class PairedNode:
         return (self.source, *self.targets.values())
 
     def free_slots(self, role):
-        return max(0, 1 - sum(worker.role == role for agent in self.agents() for worker in agent.workers.values()))
+        return max(0, SESSION_SLOTS - sum(worker.role == role for agent in self.agents() for worker in agent.workers.values()))
 
     def _db(self):
         return closing(open_database(self.store.root / NODE_DATABASE_NAME, "node"))
@@ -539,7 +542,7 @@ class PairedNode:
                     return self.target(peer, offer["job_id"]), None
         raise AgentError("NOT_FOUND", status=404)
 
-    async def decide_offer(self, offer_id, decision, allow_forward):
+    async def decide_offer(self, offer_id, decision, allow_forward, advance_relay=False):
         if decision == "ACCEPT" and "direct" not in self.budgets:
             raise AgentError("TRANSPORT_UNAVAILABLE", "Máy này chưa có bộ truyền tệp Croc.", 503)
         async with self._decisions:
@@ -556,7 +559,7 @@ class PairedNode:
                         raise AgentError("CONTROLLER_UNAVAILABLE", status=503) from None
                 return {"offer_id": offer_id, "job_id": job["job_id"], "state": "ACCEPTED"}
             async with agent.consent_lock:
-                return await agent.decide_offer(offer_id, decision, allow_forward)
+                return await agent.decide_offer(offer_id, decision, allow_forward, advance_relay)
 
     async def confirm_relay(self, offer_id, profile):
         agent, _job = await self._offer_agent(offer_id)
@@ -635,12 +638,14 @@ class PairedNode:
                     "size_bytes": offer["size"], "expires_at": offer["expires_at"], "state": state,
                     "save_location": local["delivery_path"] if local else None, "reason": None, "ui": "idle",
                     "allow_forward": bool(local and local["allow_forward"]), "can_act": state != "REVOKED",
+                    "advance_relay": bool(local and local["advance_relay"]),
                     "space": space,
                 })
         return {"mode": self.mode, "device": {
                     "device_id": self.pairing.identity.device_id, "identity_code": self.pairing.identity.identity_code,
                     "display_name": self.display_name(), "controller": "local",
                     "error": DerpUnavailable.code if active & self.derp_blocked_peers else self.controller_error,
-                    "rx_slots": 1, "tx_slots": 1, "rx_active": 1 - self.free_slots("RX"),
-                    "tx_active": 1 - self.free_slots("TX"), "links": sorted(self.budgets)},
+                    "rx_slots": SESSION_SLOTS, "tx_slots": SESSION_SLOTS,
+                    "rx_active": SESSION_SLOTS - self.free_slots("RX"),
+                    "tx_active": SESSION_SLOTS - self.free_slots("TX"), "links": sorted(self.budgets)},
                 "pairs": pair_view["pairs"], "offers": offers, "jobs": views}

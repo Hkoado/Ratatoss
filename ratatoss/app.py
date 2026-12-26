@@ -225,7 +225,7 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
             return _error(503, "CACHE_UNAVAILABLE", "Chưa dọn được bộ nhớ đệm của Node.")
         return {"freed_bytes": removed}
 
-    async def body_of(request: Request, fields: dict[str, type]) -> dict:
+    async def body_of(request: Request, fields: dict[str, type], optional: dict[str, type] | None = None) -> dict:
         content_types = request.headers.getlist("content-type")
         if len(content_types) != 1 or content_types[0].split(";")[0].strip().lower() != "application/json":
             raise _BadRequest()
@@ -236,18 +236,19 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
             body = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError):
             raise _BadRequest() from None
-        if not isinstance(body, dict) or body.keys() != fields.keys() or not all(
-            type(body[name]) is kind for name, kind in fields.items()
+        allowed = fields | (optional or {})
+        if not isinstance(body, dict) or not fields.keys() <= body.keys() <= allowed.keys() or not all(
+            type(value) is allowed[name] for name, value in body.items()
         ):
             raise _BadRequest()
         return body
 
-    def action(route: str, fields: dict[str, type] | None, handler):
+    def action(route: str, fields: dict[str, type] | None, handler, *, optional: dict[str, type] | None = None):
         async def endpoint(request: Request):
             if agent is None:
                 return _error(503, "NODE_NOT_CONFIGURED", "Chưa cấu hình controller cho Node.")
             try:
-                body = await body_of(request, fields) if fields is not None else {}
+                body = await body_of(request, fields, optional) if fields is not None else {}
                 result = await handler(request.path_params, body)
             except _BadRequest:
                 return _error(400, "INVALID_REQUEST")
@@ -345,8 +346,10 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
     async def decide_offer(params, body):
         if body["decision"] not in ("ACCEPT", "DECLINE"):
             raise _BadRequest()
+        if body["decision"] == "DECLINE" and "advance_relay" in body:
+            raise _BadRequest()
         return await agent.decide_offer(uuid_param(params, "offer_id"), body["decision"],
-                                        body["allow_forward"])
+                                        body["allow_forward"], body.get("advance_relay", False))
 
     # Direct pairing between Nodes (ADR 0004 §3). Works in starter mode: no controller needed.
     from .pairing import PairingError
@@ -397,7 +400,8 @@ def create_app(port: int = DEFAULT_NODE_PORT, agent=None, identity=None, pairing
            lambda params, _b: agent.cancel_job(uuid_param(params, "job_id")))
     action("/api/jobs/{job_id}/retry-delivery", {"file_name": str},
            lambda params, body: agent.retry_delivery(uuid_param(params, "job_id"), body["file_name"]))
-    action("/api/offers/{offer_id}/decision", {"decision": str, "allow_forward": bool}, decide_offer)
+    action("/api/offers/{offer_id}/decision", {"decision": str, "allow_forward": bool}, decide_offer,
+           optional={"advance_relay": bool})
     action("/api/offers/{offer_id}/relay", {"relay_profile": str},
            lambda params, body: agent.confirm_relay(uuid_param(params, "offer_id"), body["relay_profile"]))
     action("/api/offers/{offer_id}/withdraw", None,

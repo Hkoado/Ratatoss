@@ -159,6 +159,14 @@ def failure_code(exc: BaseException) -> str:
     return "TRANSPORT_TIMEOUT"
 
 
+def offer_acceptance(manifest_sha256: str, allow_forward: bool, advance_relay: bool) -> dict:
+    body = {"decision": "ACCEPT", "manifest_sha256": manifest_sha256, "allow_forward": allow_forward}
+    # Old controllers reject unknown fields.
+    if advance_relay:
+        body["advance_relay"] = True
+    return body
+
+
 class NodeAgent:
     def __init__(
         self, store: NodeStore, client: ControllerClient, *,
@@ -449,7 +457,7 @@ class NodeAgent:
     def _reap_expired_workers(self) -> None:
         now = self.clock()
         for assignment_id, worker in list(self.workers.items()):
-            if (worker.task is not None and worker.task.done()
+            if ((worker.task is None or worker.task.done())
                     and worker.lease_deadline is not None and worker.lease_deadline <= now):
                 del self.workers[assignment_id]
 
@@ -498,6 +506,15 @@ class NodeAgent:
         job = await asyncio.to_thread(self.store.local_job, job_id)
         if job is not None and self._active(job) and job_id not in self.reconciled:
             return  # Wait until this job's reconcile snapshot reached the controller.
+        if (role == "RX" and job is not None and job["role"] == "TARGET" and self._active(job)
+                and job["advance_relay"] and link in self.relay_links
+                and link not in self.relay_confirmed.get(job_id, ())):
+            # Automatic activation can issue a lease before the next status poll.
+            try:
+                status = await self._call("GET", f"/v1/jobs/{job_id}/status")
+            except (ControllerUnavailable, ControllerError):
+                return
+            self._record_status(job, status)
         members = assignment.get("batch_assignments")
         batches = ()
         if members is not None:
@@ -551,6 +568,9 @@ class NodeAgent:
             return
         code = assignment.get("croc_code")
         remaining = assignment.get("lease_remaining_ms")
+        if assignment.get("state") == "OFFERED" and type(remaining) is int:
+            # Track the offered lease so the reserved slot is freed if the controller goes away.
+            worker.lease_deadline = sent_at + remaining / 1000
         if assignment.get("state") != "RUNNING" or not isinstance(code, str) or type(remaining) is not int:
             return
         worker.croc_code = code
@@ -1098,15 +1118,19 @@ class NodeAgent:
                 if exc.status == 404:
                     await self._close_missing_job(job_id)
                 continue
-            self.statuses[job_id] = status
-            if job["role"] == "TARGET":
-                confirmations = (status.get("target") or {}).get("relay_confirmations") or []
-                self.relay_confirmed[job_id] = set(confirmations)
+            self._record_status(job, status)
             if status.get("state") != "OPEN":
                 await self._stop_job_workers(job_id)
                 await asyncio.to_thread(self.store.close_job, job_id)
             elif job["role"] == "TARGET":
                 await self._maybe_publish(job_id, automatic=True)
+
+    def _record_status(self, job: dict, status: dict) -> None:
+        job_id = job["job_id"]
+        self.statuses[job_id] = status
+        if job["role"] == "TARGET":
+            confirmations = (status.get("target") or {}).get("relay_confirmations") or []
+            self.relay_confirmed[job_id] = set(confirmations)
 
     async def _close_missing_job(self, job_id: str) -> None:
         await self._stop_job_workers(job_id, "JOB_NOT_FOUND")
@@ -1352,13 +1376,14 @@ class NodeAgent:
         self._publication_cancels.discard(job_id)
         self.job_errors.pop(job_id, None)
 
-    async def decide_offer(self, offer_id: str, decision: str, allow_forward: bool) -> dict:
+    async def decide_offer(self, offer_id: str, decision: str, allow_forward: bool,
+                           advance_relay: bool = False) -> dict:
         if decision == "DECLINE":
             result = await self._action("POST", f"/v1/offers/{offer_id}/decision",
                                         body={"decision": "DECLINE"}, key=str(uuid4()))
             self._next_status = 0
             return result
-        if decision != "ACCEPT" or not isinstance(allow_forward, bool):
+        if decision != "ACCEPT" or not isinstance(allow_forward, bool) or not isinstance(advance_relay, bool):
             raise AgentError("INVALID_REQUEST", status=400)
         try:
             response = await self._call("GET", f"/v1/offers/{offer_id}", raw=True)
@@ -1380,6 +1405,7 @@ class NodeAgent:
         if existing is not None and existing["consent"] == "ACCEPT":
             key = existing["consent_request_key"]
             allow_forward = existing["allow_forward"]
+            advance_relay = existing["advance_relay"]
             destination = Path(existing["delivery_path"])
         elif existing is not None:
             raise AgentError("STATE_CONFLICT", "Lượt gửi đã có quyết định khác trên máy này.")
@@ -1397,16 +1423,16 @@ class NodeAgent:
                 destination = free_destination(directory, verified.manifest.name)
             await asyncio.to_thread(
                 self.store.register_target, job_id, source_id, offer_id, verified.manifest, destination,
-                consent_request_key=key, allow_forward=allow_forward,
+                consent_request_key=key, allow_forward=allow_forward, advance_relay=advance_relay,
             )
         except (StoreError, ValueError, OSError) as exc:
             code = exc.args[0] if isinstance(exc, StoreError) else "DESTINATION_UNAVAILABLE"
             raise AgentError(code, "Không chuẩn bị được vị trí lưu.", 409) from None
         try:
-            result = await self._action("POST", f"/v1/offers/{offer_id}/decision", key=key, body={
-                "decision": "ACCEPT", "manifest_sha256": verified.manifest_sha256,
-                "allow_forward": allow_forward,
-            })
+            result = await self._action(
+                "POST", f"/v1/offers/{offer_id}/decision", key=key,
+                body=offer_acceptance(verified.manifest_sha256, allow_forward, advance_relay),
+            )
         except AgentError as exc:
             if exc.status in (404, 409, 410):
                 await asyncio.to_thread(self.store.withdraw_target, job_id)
@@ -1501,6 +1527,7 @@ class NodeAgent:
                 "save_location": local["delivery_path"] if local is not None else None,
                 "reason": None, "state": offer.get("state"), "ui": "idle",
                 "allow_forward": bool(local["allow_forward"]) if local is not None else False,
+                "advance_relay": bool(local and local["advance_relay"]),
                 "can_act": offer.get("state") == "PENDING" or accepted_here,
                 "space": space,
             })
@@ -1649,8 +1676,12 @@ class NodeAgent:
         elif state != "OPEN" and error == "CROC_RENDEZVOUS_UNREACHABLE":
             error = None
         if job["role"] == "TARGET":
-            proposal = (status.get("target") or {}).get("relay_proposal")
-            extra["relay_proposal"] = proposal if job["consent"] == "ACCEPT" and state == "OPEN" else None
+            target_status = status.get("target") or {}
+            proposal = target_status.get("relay_proposal")
+            visible = job["consent"] == "ACCEPT" and state == "OPEN"
+            extra["relay_proposal"] = proposal if visible else None
+            # One stable ID per invitation wave lets the UI notify exactly once (issue #179).
+            extra["relay_invitation_id"] = target_status.get("relay_invitation_id") if visible and proposal else None
             extra["offer_id"] = job["offer_id"]
             path_conflict = job["delivery_state"] == "PATH_CONFLICT"
             no_space = error == "NO_SPACE" and job["delivery_state"] in ("PLANNED", "PUBLISHING")
